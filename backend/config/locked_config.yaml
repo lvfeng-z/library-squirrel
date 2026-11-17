@@ -2,6 +2,9 @@
 # 由构建管线 task build:plugins 生成维护，勿手改（手改仅影响本地构建产物）
 officialPlugins:
   - publicId: com.lvfeng.localImport
+    buildId: 0d55616
+    contentDigest: 24d33ce08763511d7424a43b826f835085dfc974381b7dada945805fdcfaad4f
+  - publicId: com.lvfeng.localImport
     buildId: 180e7d7
     contentDigest: 0797c24c40ccad6ffdebe53d7412e1cb48f3490ac5a962e1e061fceb96e1d428
   - publicId: com.lvfeng.localImport
