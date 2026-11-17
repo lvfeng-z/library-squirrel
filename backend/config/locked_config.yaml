@@ -5,6 +5,9 @@ officialPlugins:
     buildId: 180e7d7
     contentDigest: 0797c24c40ccad6ffdebe53d7412e1cb48f3490ac5a962e1e061fceb96e1d428
   - publicId: com.lvfeng.localImport
+    buildId: 4255c89
+    contentDigest: da51870ec77d90231d13c65cb37960ca2f00c90b211ab6d8574fdd587e147c0a
+  - publicId: com.lvfeng.localImport
     buildId: "67365e1"
     contentDigest: e9f03d3e1e547077019b038f0b654da4782c21161411b5d2457509b1d0906e60
   - publicId: com.lvfeng.localImport
