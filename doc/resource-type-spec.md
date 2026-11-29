@@ -17,6 +17,7 @@ ResourceTypeSpec { Roles[](结构角色+基数), PrimaryRoles[](展示优先级)
 - `Resource.ResourceType` 由插件在创建任务时声明，主程序写入 `resource.resource_type` 列（NOT NULL）。
 - `ResourceTypeRegistry` 内置 6 种资源类型（image/video/article/document/audio/unknown）；插件可经 manifest `extensions.resourceTypes` 段声明自定义类型（**段存在即启用**——自契约 v9 起自顶层迁入 `extensions`，不再需要 `resourceTypeProvider` 通行证；注册时强校验，见第七节）。
 - 前端**纯消费**：渲染/外部打开按 ResourceType 分发，展示主体用后端派生的 `workStore`，零主体决策。
+- 作品与资源一比一：一件作品＝资源板块成员（一条资源）＋说明文件（说明文件是作品成员、不占规约角色）；这是用户裁定的设计意图，非代码强制。
 
 ## 二、store_type 八角色（内置封闭枚举）
 
