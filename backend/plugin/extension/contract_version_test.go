@@ -45,12 +45,13 @@ func TestValidateContractVersion(t *testing.T) {
 	}
 }
 
-// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 22（subtitle 存储角色常量 +
-// ListResourceTypes 资源类型注册表投影查询），主程序最低支持版本 20（破坏性分界保持：v19
-// 及以下插件包拒载），任一侧升版须同步更新本基线
+// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 23（作品集声明面开放
+// 站点侧元数据：TaskWorkSetDTO 五个可选字段 siteAuthorId/siteWorkSetDescription/
+// siteUploadTime/siteUpdateTime/coverSiteWorkId），主程序最低支持版本 20（破坏性分界
+// 保持：v19 及以下插件包拒载），任一侧升版须同步更新本基线
 func TestContractVersionBaseline(t *testing.T) {
-	if pluginsdktransport.ContractVersion != 22 {
-		t.Errorf("SDK 当前契约版本 = %d, 期望 22", pluginsdktransport.ContractVersion)
+	if pluginsdktransport.ContractVersion != 23 {
+		t.Errorf("SDK 当前契约版本 = %d, 期望 23", pluginsdktransport.ContractVersion)
 	}
 	if minSupportedContractVersion != 20 {
 		t.Errorf("最低支持契约版本 = %d, 期望 20", minSupportedContractVersion)

@@ -67,6 +67,10 @@ type fakeWorkSetWriter struct {
 
 func (f *fakeWorkSetWriter) BatchUpsert(_ context.Context, _ []*entity2.WorkSet) error { return nil }
 
+func (f *fakeWorkSetWriter) UpsertPartial(_ context.Context, _ *entity2.WorkSet, _ []string) error {
+	return nil
+}
+
 func (f *fakeWorkSetWriter) ListBySiteAndSiteWorkSetIDs(_ context.Context, _ int64, siteWorkSetIds []string) ([]*entity2.WorkSet, error) {
 	res := make([]*entity2.WorkSet, 0, len(siteWorkSetIds))
 	for _, swsid := range siteWorkSetIds {

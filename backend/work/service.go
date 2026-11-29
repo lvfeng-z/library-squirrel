@@ -248,8 +248,19 @@ type WorkSetWriter interface {
 	GetBySiteAndSiteWorkSetID(ctx context.Context, siteId int64, siteWorkSetId string) (*entity2.WorkSet, error)
 	// BatchUpsert 批量插入或更新（基于 site_id + site_work_set_id 唯一约束）
 	BatchUpsert(ctx context.Context, workSets []*entity2.WorkSet) error
+	// UpsertPartial 按列集插入或更新：仅 columns 列在键冲突时被赋值（未携带列保留库中原值），
+	// 新行走普通插入、未携带列为 NULL（作品集声明 proto3 optional 的落库载体）
+	UpsertPartial(ctx context.Context, ws *entity2.WorkSet, columns []string) error
 	// ListBySiteAndSiteWorkSetIDs 根据站点ID和站点作品集ID列表批量查询
 	ListBySiteAndSiteWorkSetIDs(ctx context.Context, siteId int64, siteWorkSetIds []string) ([]*entity2.WorkSet, error)
+}
+
+// WorkSetCoverWriter 作品集封面「未设置才写」写入接口（workSet.Service 实现）。
+// work 服务装配早于 workSet 服务（workSet 依赖 work 的 FullWorkReader/WorkReader），
+// 故经 SetWorkSetCoverWriter 延迟注入；nil（未注入）时跳过封面声明
+type WorkSetCoverWriter interface {
+	// SetCoverWorkIfEmpty 集当前无封面时写入并返回 true；已有封面或作品不在传递包含内返回 false、nil
+	SetCoverWorkIfEmpty(ctx context.Context, workSetId, workId int64) (bool, error)
 }
 
 // Transactor 数据库事务执行器
@@ -398,6 +409,10 @@ type Service struct {
 	workSetOrderFetcher    WorkSetOrderFetcher
 	workSetRelationFetcher WorkSetRelationFetcher
 
+	// 作品集封面「未设置才写」能力（nil 时跳过封面声明；经 SetWorkSetCoverWriter 延迟注入——
+	// workSet 服务依赖本服务，装配晚于本服务构造）
+	workSetCoverWriter WorkSetCoverWriter
+
 	// 站点作者信息刷新调度（入库后自动拉取，nil 时跳过；经 SetSiteAuthorRefreshScheduler 延迟注入）
 	siteAuthorRefreshScheduler SiteAuthorRefreshScheduler
 
@@ -496,6 +511,11 @@ func (s *Service) SetWorkSetOrderFetcher(f WorkSetOrderFetcher) {
 // SetWorkSetRelationFetcher 延迟注入作品集父集关系获取能力（同 SetWorkSetOrderFetcher 的延迟注入理由）
 func (s *Service) SetWorkSetRelationFetcher(f WorkSetRelationFetcher) {
 	s.workSetRelationFetcher = f
+}
+
+// SetWorkSetCoverWriter 延迟注入作品集封面「未设置才写」能力（workSet 服务装配晚于本服务，故延迟注入）
+func (s *Service) SetWorkSetCoverWriter(w WorkSetCoverWriter) {
+	s.workSetCoverWriter = w
 }
 
 // SetSiteAuthorRefreshScheduler 延迟注入站点作者信息刷新调度（authorInfo 模块在 work 之后
@@ -1244,8 +1264,8 @@ func (s *Service) applyWorkSetRelations(ctx context.Context, siteId, childWorkSe
 		return nil
 	}
 	return s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
-		// upsert 父集实体，回查 DB ID（与 validParents 顺序对齐）
-		parentIds, err := s.upsertWorkSets(txCtx, parentDTOs, siteId)
+		// upsert 父集实体，回查 DB ID（与 validParents 顺序对齐；父集声明只带名称，逐键按携带列更新）
+		parentIds, _, err := s.upsertWorkSets(txCtx, parentDTOs, siteId)
 		if err != nil {
 			return fmt.Errorf("upsert 父作品集失败: %w", err)
 		}
@@ -1312,7 +1332,7 @@ func (s *Service) saveWorkInfoInTx(ctx context.Context, task *entity2.Task, work
 		return 0, fmt.Errorf("upsert 站点标签失败: %w", err)
 	}
 
-	workSetDBIds, err := s.upsertWorkSets(ctx, workResp.WorkSets, siteId)
+	workSetDBIds, sameSiteWorkSetIdx, err := s.upsertWorkSets(ctx, workResp.WorkSets, siteId)
 	if err != nil {
 		return 0, fmt.Errorf("upsert 作品集失败: %w", err)
 	}
@@ -1424,6 +1444,12 @@ func (s *Service) saveWorkInfoInTx(ctx context.Context, task *entity2.Task, work
 			return 0, fmt.Errorf("保存作品作品集关联失败: %w", err)
 		}
 	}
+
+	// 作品集封面「集无封面才写」（决策2）：求值点在本作品落库与其作品集成员关联建立之后，
+	// 故封面指认声明者本作品时必可解析。仅处理本站声明（跨站引用只读挂联，不写新字段/封面）。
+	// 已知时序事实：封面指向「同任务中尚未入库的另一件作品」时解析不到 → 静默跳过——本阶段接受的
+	// 既有语义，不为封面引入跨作品延迟队列；插件应把封面声明挂在该封面作品自身的作品集声明上。
+	s.applyWorkSetCovers(ctx, siteId, workResp.WorkSets, sameSiteWorkSetIdx, workSetDBIds)
 
 	return workId, nil
 }
@@ -1605,17 +1631,18 @@ func (s *Service) batchUpsertSiteTags(ctx context.Context, dtos []*sdkdto.TaskSi
 	return ids, nil
 }
 
-// upsertWorkSets 批量处理作品集声明，返回 DB ID 列表（与 dtos 顺序一致）。
-// 站点键语义同 upsertSiteAuthors：缺省/等于作品站点键 = 本站批量 upsert，其他站点键 = 跨站 find-only
-func (s *Service) upsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWorkSetDTO, siteId int64) ([]int64, error) {
+// upsertWorkSets 批量处理作品集声明，返回 DB ID 列表（与 dtos 顺序一致）与本站声明的下标集
+// （封面「集无封面才写」只处理本站声明，跨站引用只读挂联、不写新字段/封面）。
+// 站点键语义同 upsertSiteAuthors：缺省/等于作品站点键 = 本站 upsert，其他站点键 = 跨站 find-only
+func (s *Service) upsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWorkSetDTO, siteId int64) ([]int64, []int, error) {
 	if len(dtos) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	sameDtos, sameIdx, cross, err := partitionCrossSite(ctx, s.siteReader, siteId, dtos,
 		func(d *sdkdto.TaskWorkSetDTO) string { return d.SiteKey },
 		func(d *sdkdto.TaskWorkSetDTO) string { return d.SiteWorkSetId })
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ids := make([]int64, len(dtos))
 	if len(cross) > 0 {
@@ -1634,7 +1661,7 @@ func (s *Service) upsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWorkSet
 				return idMap, nil
 			})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for i, id := range crossIds {
 			ids[i] = id
@@ -1643,36 +1670,48 @@ func (s *Service) upsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWorkSet
 	if len(sameDtos) > 0 {
 		sameIds, err := s.batchUpsertWorkSets(ctx, sameDtos, siteId)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for j, i := range sameIdx {
 			ids[i] = sameIds[j]
 		}
 	}
-	return ids, nil
+	return ids, sameIdx, nil
 }
 
-// batchUpsertWorkSets 批量 upsert 本站（作品站点）的作品集，返回 DB ID 列表（与 dtos 顺序一致）
+// batchUpsertWorkSets 逐去重键 upsert 本站（作品站点）的作品集，返回 DB ID 列表（与 dtos 顺序一致）。
+// 落法取方案『待实施期定』甲：每条声明按其实际携带的站点侧字段列更新（未携带列不进赋值、保留旧值），
+// 直白且不依赖数据库方言；声明条目通常个位数，逐条代价可忽略。
+// 同批重复键（同一 siteWorkSetId 在一条声明里出现多次）先合并再 upsert 一次：站点侧字段取第一个
+// 携带该字段的条目、名称取首次出现——与「按声明序逐条 upsert（后条未携带的列保留先条写入值）」
+// 等价，并天然满足方案边界条件的「第一个带该字段」。
 func (s *Service) batchUpsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWorkSetDTO, siteId int64) ([]int64, error) {
 	if len(dtos) == 0 {
 		return nil, nil
 	}
 
-	// 批量 DTO → 实体
-	entities := make([]*entity2.WorkSet, len(dtos))
-	siteWorkSetIds := make([]string, len(dtos))
-	for i, d := range dtos {
-		entities[i] = taskWorkSetDTOToEntity(d, siteId)
-		siteWorkSetIds[i] = d.SiteWorkSetId
+	// 按首次出现顺序收集去重键，重复键合并为一条声明
+	keys := make([]string, 0, len(dtos))
+	mergedByKey := make(map[string]*sdkdto.TaskWorkSetDTO, len(dtos))
+	for _, d := range dtos {
+		if merged, ok := mergedByKey[d.SiteWorkSetId]; ok {
+			mergeTaskWorkSetDeclaration(merged, d)
+			continue
+		}
+		keys = append(keys, d.SiteWorkSetId)
+		mergedByKey[d.SiteWorkSetId] = cloneTaskWorkSetDeclaration(d)
 	}
 
-	// 一次批量 upsert
-	if err := s.workSetWriter.BatchUpsert(ctx, entities); err != nil {
-		return nil, fmt.Errorf("批量 upsert 作品集失败: %w", err)
+	// 逐去重键 upsert（只更新该声明实际携带的列）
+	for _, key := range keys {
+		entity, columns := taskWorkSetDTOToEntity(mergedByKey[key], siteId)
+		if err := s.workSetWriter.UpsertPartial(ctx, entity, columns); err != nil {
+			return nil, fmt.Errorf("upsert 作品集失败 siteWorkSetId=%s: %w", key, err)
+		}
 	}
 
 	// 一次批量回查获取 DB ID
-	existing, err := s.workSetWriter.ListBySiteAndSiteWorkSetIDs(ctx, siteId, siteWorkSetIds)
+	existing, err := s.workSetWriter.ListBySiteAndSiteWorkSetIDs(ctx, siteId, keys)
 	if err != nil {
 		return nil, fmt.Errorf("批量回查作品集失败: %w", err)
 	}
@@ -1685,12 +1724,55 @@ func (s *Service) batchUpsertWorkSets(ctx context.Context, dtos []*sdkdto.TaskWo
 		}
 	}
 
-	// 按 DTO 原始顺序输出
+	// 按 DTO 原始顺序输出（重复键的多个下标映射到同一 DB ID）
 	ids := make([]int64, len(dtos))
 	for i, d := range dtos {
 		ids[i] = idMap[d.SiteWorkSetId]
 	}
 	return ids, nil
+}
+
+// applyWorkSetCovers 处理本站作品集声明里的封面（「集无封面才写」，决策2）。
+// 求值点由 saveWorkInfoInTx 放在本作品落库与其作品集成员关联建立之后，故封面指认声明者本作品时
+// 必可解析；封面指向的作品按（站点，站点作品标识）解析到库内行，解析不到或不在集内 → 记 debug、
+// 不报错、不中断入库（场景6）。同一集多条封面声明：首次写入后集已有封面，后续声明静默不写，
+// 天然满足「取第一个满足条件者」。封面是插件建议，任何失败都不回滚入库。
+func (s *Service) applyWorkSetCovers(ctx context.Context, siteId int64, dtos []*sdkdto.TaskWorkSetDTO, sameSiteIdx []int, ids []int64) {
+	if s.workSetCoverWriter == nil {
+		return // 未注入封面能力（精简装配/历史测试环境）：跳过
+	}
+	for _, i := range sameSiteIdx {
+		if i >= len(dtos) || i >= len(ids) {
+			continue
+		}
+		d := dtos[i]
+		// 空串＝未声明封面（封面列只能「未设置才写」，声明面不提供清空封面语义）
+		if d.CoverSiteWorkId == nil || *d.CoverSiteWorkId == "" {
+			continue
+		}
+		workSetId := ids[i]
+		if workSetId == 0 {
+			continue
+		}
+		coverWork, err := s.repo.GetBySiteAndSiteWorkID(ctx, siteId, *d.CoverSiteWorkId)
+		if err != nil || coverWork == nil {
+			// 解析不到（同任务中尚未入库/本站无此行）：静默跳过
+			logger.Log.Debugf("作品集封面声明解析不到作品，跳过 siteWorkSetId=%s coverSiteWorkId=%s: %v",
+				d.SiteWorkSetId, *d.CoverSiteWorkId, err)
+			continue
+		}
+		written, err := s.workSetCoverWriter.SetCoverWorkIfEmpty(ctx, workSetId, coverWork.GetID())
+		if err != nil {
+			logger.Log.Warnf("写入作品集封面失败（跳过） siteWorkSetId=%s coverSiteWorkId=%s: %v",
+				d.SiteWorkSetId, *d.CoverSiteWorkId, err)
+			continue
+		}
+		if !written {
+			// 集已有封面（场景5）或所指作品不在传递包含内（场景6）：均不写
+			logger.Log.Debugf("作品集封面未写入（已有封面或作品不在集内） siteWorkSetId=%s coverSiteWorkId=%s",
+				d.SiteWorkSetId, *d.CoverSiteWorkId)
+		}
+	}
 }
 
 // crossSiteRef 周边数据声明的跨站引用统一形态：dto 在原列表中的下标、声明的站点键与站点侧 ID
@@ -2077,12 +2159,91 @@ func taskSiteTagDTOToEntity(d *sdkdto.TaskSiteTagDTO, siteId int64) *entity2.Sit
 	}
 }
 
-func taskWorkSetDTOToEntity(d *sdkdto.TaskWorkSetDTO, siteId int64) *entity2.WorkSet {
-	return &entity2.WorkSet{
+// taskWorkSetDTOToEntity 作品集声明 → 实体，返回实体与本次声明携带的（键冲突时要更新的）列集。
+// 站点作者/简介/两个时间按 proto3 optional 的 presence 映射：指针 nil（不填）= 该列不进列集，
+// 本次 upsert 保留库中原值；指针非 nil（填了）= 该列进入列集，空串/0 落 NULL（清空）。
+// presence 只能看指针非 nil——GetXxx() 对「不填」与「填零值」返回相同零值，不能判 presence。
+// 名称每声明覆盖（既有行为），故名称列恒携带；封面不是本实体列，由 applyWorkSetCovers 单独处理。
+func taskWorkSetDTOToEntity(d *sdkdto.TaskWorkSetDTO, siteId int64) (*entity2.WorkSet, []string) {
+	ws := &entity2.WorkSet{
 		BaseEntity:      &model.BaseEntity{},
 		SiteID:          sql.NullInt64{Int64: siteId, Valid: true},
 		SiteWorkSetID:   sql.NullString{String: d.SiteWorkSetId, Valid: true},
 		SiteWorkSetName: sql.NullString{String: d.WorkSetName, Valid: true},
+	}
+	columns := []string{"site_work_set_name"}
+	if d.SiteAuthorId != nil {
+		ws.SiteAuthorID = sql.NullString{String: *d.SiteAuthorId, Valid: *d.SiteAuthorId != ""}
+		columns = append(columns, "site_author_id")
+	}
+	if d.SiteWorkSetDescription != nil {
+		ws.SiteWorkSetDescription = sql.NullString{String: *d.SiteWorkSetDescription, Valid: *d.SiteWorkSetDescription != ""}
+		columns = append(columns, "site_work_set_description")
+	}
+	if d.SiteUploadTime != nil {
+		ws.SiteUploadTime = sql.NullInt64{Int64: *d.SiteUploadTime, Valid: *d.SiteUploadTime != 0}
+		columns = append(columns, "site_upload_time")
+	}
+	if d.SiteUpdateTime != nil {
+		ws.SiteUpdateTime = sql.NullInt64{Int64: *d.SiteUpdateTime, Valid: *d.SiteUpdateTime != 0}
+		columns = append(columns, "site_update_time")
+	}
+	return ws, columns
+}
+
+// cloneTaskWorkSetDeclaration 复制一条作品集声明的标识与站点侧字段（合并重复键时不改调用方 DTO）
+func cloneTaskWorkSetDeclaration(d *sdkdto.TaskWorkSetDTO) *sdkdto.TaskWorkSetDTO {
+	out := &sdkdto.TaskWorkSetDTO{
+		SiteWorkSetId: d.SiteWorkSetId,
+		WorkSetName:   d.WorkSetName,
+		SiteKey:       d.SiteKey,
+	}
+	if d.SiteAuthorId != nil {
+		v := *d.SiteAuthorId
+		out.SiteAuthorId = &v
+	}
+	if d.SiteWorkSetDescription != nil {
+		v := *d.SiteWorkSetDescription
+		out.SiteWorkSetDescription = &v
+	}
+	if d.SiteUploadTime != nil {
+		v := *d.SiteUploadTime
+		out.SiteUploadTime = &v
+	}
+	if d.SiteUpdateTime != nil {
+		v := *d.SiteUpdateTime
+		out.SiteUpdateTime = &v
+	}
+	if d.CoverSiteWorkId != nil {
+		v := *d.CoverSiteWorkId
+		out.CoverSiteWorkId = &v
+	}
+	return out
+}
+
+// mergeTaskWorkSetDeclaration 同批重复键合并：各可选字段保留第一个携带者的值，名称保留首次出现
+// （方案边界条件「站点侧字段取本次声明中第一个带该字段的条目」）
+func mergeTaskWorkSetDeclaration(dst, src *sdkdto.TaskWorkSetDTO) {
+	if dst.SiteAuthorId == nil && src.SiteAuthorId != nil {
+		v := *src.SiteAuthorId
+		dst.SiteAuthorId = &v
+	}
+	if dst.SiteWorkSetDescription == nil && src.SiteWorkSetDescription != nil {
+		v := *src.SiteWorkSetDescription
+		dst.SiteWorkSetDescription = &v
+	}
+	if dst.SiteUploadTime == nil && src.SiteUploadTime != nil {
+		v := *src.SiteUploadTime
+		dst.SiteUploadTime = &v
+	}
+	if dst.SiteUpdateTime == nil && src.SiteUpdateTime != nil {
+		v := *src.SiteUpdateTime
+		dst.SiteUpdateTime = &v
+	}
+	// 封面取第一个携带该字段的条目（applyWorkSetCovers 按声明序求值，此处保持一致）
+	if dst.CoverSiteWorkId == nil && src.CoverSiteWorkId != nil {
+		v := *src.CoverSiteWorkId
+		dst.CoverSiteWorkId = &v
 	}
 }
 

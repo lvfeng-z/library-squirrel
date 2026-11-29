@@ -210,7 +210,7 @@ type MyWorkFetcher struct{}
 
 ### 契约版本协商
 
-`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 22，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:42`）与 `minSupportedContractVersion`（当前 20，`backend/plugin/extension/loader.go:48`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
+`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 23，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:42`）与 `minSupportedContractVersion`（当前 20，`backend/plugin/extension/loader.go:49`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
 
 **校验**（安装期预检 + 加载期终检，硬拒绝 + 清晰提示）：
 - 插件 `contractVersion` > 主程序 `current` → 插件太新，拒（提示升级主程序）。
@@ -242,6 +242,7 @@ type MyWorkFetcher struct{}
 - 20 — 库内作品集名全集分页查询（集名互证索引）：LibraryQuery 线级新增 `QueryLocalWorkSets` RPC（互证索引用：无过滤条件、按行 id 升序确定性分页，响应条目=集行 id+展示名〔site_work_set_name 缺省回退 nick_name、两名皆空不出条目〕+分页回执），SDK `PluginContext` 查询方法组配套 `QueryLocalWorkSets`。线级新增 RPC 本身非破坏（旧插件不调用、形态零变化），但按契约 19 先例裁定为破坏性分界升版：兼容矩阵维持硬边界、不留 19-20 混装载状态——主程序 `minSupportedContractVersion` 同步升 20（v19 及以下插件包在新宿主加载期拒载并提示升级，捆绑包随之重建）。
 - 21 — 任务创建流新增子行批次块 children_batch（CreateChunk oneof 第六变体，载荷 `TaskChildrenBatch`{plugin_task_id, items, last}）：大批次创建时父块 children 置空、子行拆多块发射，加法式、仅流式 mode 合法（批量 mode 流上出现即协议违规、宿主按 error 收流）、聚合按父 ID `plugin_task_id` 指称（不依赖块位置；task 块 children 内联在两种 mode 下继续有效，同一父内联与批次混用=都计入该父；四条不变量入 proto 契约注释（不变量④收尾语义后经同代修订，见条末修订记录））；SDK `TaskCreateResult` 配套条目形态流产物（`StreamItemsResult`/`CreateStreamItem`，旧「纯应答 channel」形态保留兼容）。加 oneof 变体向前兼容（旧插件不发该块线形态零变化），作为分帧新能力标识升版——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 21 的插件包对 current<21 的旧宿主仍在加载期被拒。同代修订记录（2026-10-30，大选择集创建链决策4=统一回滚）：不变量④由「error 收流时已到子行与父行保留（部分完成语义）」修订为「未收批统一回滚」——流结束时已开批父任务未收到 last=true 末批声明（流异常中断〔插件死亡/通道断〕、显式取消提前收流、error 收流一律同路径），宿主删除该父任务及已落库子行，显式取消仅终态文案区分；收批（last=true 已到）为原子提交点、其后不回滚。纯行为语义修订、wire 协议零变化（无消息结构与字段变更），故契约版本号不升。
 - 22 — subtitle 存储角色与资源类型注册表投影查询：contract 包新增 `StoreTypeSubtitle` 常量（字幕轨角色：video 规约的可选轨、多语言字幕多例——语言维度由文件名承载，规约无语言字段）；LibraryQuery 线级新增 `ListResourceTypes` RPC（资源类型注册表投影，沿 ListSites 投影先例：内置 6 类+插件运行时注册的自定义类型，类型规约〔结构角色与必含/数量界、展示主体优先级链、各角色文件标准〕一并下发，插件一次拉取缓存消费），SDK `PluginContext` 查询方法组配套 `ListResourceTypes`。线级新增、纯加法（旧插件不调用、形态零变化）——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 22 的插件包对 current<22 的旧宿主仍在加载期被拒。
+- 23 — 作品集声明面开放站点侧元数据：`TaskWorkSetDTO` 加五个可选字段——`siteAuthorId`(4)/`siteWorkSetDescription`(5)/`siteUploadTime`(6)/`siteUpdateTime`(7)/`coverSiteWorkId`(8)，语义=站点作者标识/站点简介/站点侧上传时间/站点侧更新时间（毫秒时间戳）/封面作品（集内某件成员的站点作品标识）；全部 optional：不填=不写该列、填空串=清空（时间填 0=清空），作为「作品集站点侧元数据声明面已开放」的能力标识。加字段向前兼容（旧插件不填、线形态零变化），作为该能力标识升版——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 23 的插件包对 current<23 的旧宿主仍在加载期被拒。
 <!-- contract-history:end -->
 
 **填法（注意：手填，不自动跟随）**：插件作者须把 SDK 的 `ContractVersion` 常量（`github.com/lvfeng-z/library-squirrel-sdk/transport.ContractVersion`）**显式写进 plugin.json 的 `contractVersion` 字段**——该字段不会随 SDK 升版自动变化，SDK bump 后漏改即被主程序按「过旧」拒载。bump（提升契约版本）只在破坏性变更或新能力族标识时由 SDK 侧发起（删/改字段、删 RPC、改 DTO 结构/RPC 签名/前端 props 契约必 bump；proto 加字段、加 RPC 通常不 bump，但当其**开启一族新能力**（宿主/插件按契约版本识别该能力是否可用，如 v7 周边写面、v13 偏好域）时作为能力标识 bump）。加 RPC 不必然 bump 意味着版本门可能拦不住「同代宿主缺某端点」的组合——运行期探测约定见 5.1「Unimplemented 降级」。
@@ -627,7 +628,7 @@ CreateWorkInfo(task) → 反序列化 task.PluginData
 - `TaskSiteAuthorDTO`:`SiteAuthorID`、`AuthorName`、`Introduce`(作者简介/签名)、`Homepage`、`FixedAuthorName`、`RoleName`(关联级角色:本作品上该作者的分工,空串=无 role,直写关联行不写作者实体)、`SiteKey`(周边跨站寻址,见下「作品及周边数据写面契约」)。
 - `TaskSiteTagDTO`:`SiteTagID`、`TagName`、`Description`(标签简介)、`Namespace`(关联级值:本作品上该标签的 ns,空串=无 ns,直写关联行不写 site_tag 实体行)、`SiteKey`。
 - `LocalAuthorDTO`/`LocalTagDTO`:`Id`(引用既有本地行)或 `AuthorName`/`LocalTagName`(按名 find-or-create)。
-- `TaskWorkSetDTO`:`SiteWorkSetId`、`WorkSetName`、`SiteKey`。
+- `TaskWorkSetDTO`:`SiteWorkSetId`、`WorkSetName`、`SiteKey`;契约 23 起另五个 `optional` 字段 `siteAuthorId`/`siteWorkSetDescription`/`siteUploadTime`/`siteUpdateTime`/`coverSiteWorkId`(站点作者/站点简介/站点侧上传·更新时间〔毫秒时间戳〕/封面作品)——不填=不写该列(保留库中原值)、填空串或时间填 0=清空;封面=集内某件成员的站点作品标识且「集已有封面不覆盖」;跨站引用的集不写这些字段。
 
 **兜底原则**:作者/标签的富信息(简介/等级)获取失败时(站点风控、字段不存在等),回退基本字段(name + homepage),标记为非致命——`CreateWorkInfo` 不应因富信息缺失而整体失败。站点返回的字段名/结构务必先 curl 确认(见第十五节),勿盲猜字段名。
 
@@ -697,7 +698,7 @@ resp.LocalAuthors = append(resp.LocalAuthors, &sdkdto.LocalAuthorDTO{AuthorName:
 
 重复入库（重拉）同一作品时，周边行与关联的覆盖语义按「行面只写插件独占权威字段 + 关联面权威随来源」收口：
 
-1. **行面只写插件独占权威字段**：site_tag/site_author/work_set 行 upsert 冲突只更新站点侧权威列（名称/简介等插件 DTO 携带的字段，`backend/siteTag/repository.go:57`、`backend/siteAuthor/repository.go`、`backend/workSet/repository.go:65`）；用户策展列（站点↔本地桥接 local_tag_id/local_author_id、作品集改名 nick_name、浏览/使用痕迹 last_view/last_use）不在冲突更新列，重拉永不覆盖。work 行同族——用户字段（nick_name/last_view/local_author_id）依赖「插件在 `WorkResponse.Work` 不填 + 结构体 Updates 跳零值」双层约定保留（`backend/work/service.go:1981`）；插件填了用户字段即写入（写面契约约束，无代码防线）——插件不应填这三个字段。
+1. **行面只写插件独占权威字段**：site_tag/site_author/work_set 行 upsert 冲突只更新站点侧权威列（`backend/siteTag/repository.go:57`、`backend/siteAuthor/repository.go`、`backend/workSet/repository.go:107`）——work_set 的冲突更新列＝名称＋契约 23 新开的四列（站点作者/简介/上传时间/更新时间，按 optional 逐列决定本次是否更新）；封面不经 upsert 列、走「集未设置封面才写」入口。用户策展列（站点↔本地桥接 local_tag_id/local_author_id、作品集改名 nick_name、浏览/使用痕迹 last_view/last_use）不在冲突更新列，重拉永不覆盖。work 行同族——用户字段（nick_name/last_view/local_author_id）依赖「插件在 `WorkResponse.Work` 不填 + 结构体 Updates 跳零值」双层约定保留（`backend/work/service.go:1981`）；插件填了用户字段即写入（写面契约约束，无代码防线）——插件不应填这三个字段。
 2. **关联面权威随来源（source 列）**：三类作品关联（标签/作者/作品集成员）行带写入来源（库内 source 列：插件声明=PLUGIN / 用户手动=MANUAL，DTO 不透出、插件无感知）。重拉只窄域重建插件来源的关联——「source=PLUGIN 且本次未声明」被清理（SITE 标签轨/SITE 作者轨/作品集成员轨，`backend/work/service.go:1285`）：站点移除标签/移出合集时库自动对齐插件声明面；插件自己的跨站引用声明史也归该插件管辖（本次不再声明即清理）。LOCAL 关联（标签/作者）不走删除、维持增量追加——插件按名声明挂的与用户手动挂的并存。用户来源的关联（前端手动挂联、作品集物理纳入复制的成员关联）重拉**永不触碰**（不增不删不改）。
 3. **冲突所有权**：插件再声明用户已手动挂的关联——不翻转来源（保持 MANUAL）、不重复建行，仅刷 update_time（`backend/reWorkTag/service.go:104`）；PLUGIN 关联已随窄域重建按本次声明刷新（关联级 ns/role 随重建自然更新，`backend/work/service.go:1287`）；sort_order 属用户策展不动。
 4. **导出回灌**：导出包（manifest）三 Link 条目携带 `source` 字段，回灌按携带值落库（`backend/export/manifest.go:175`、`backend/import/ingest.go:1265`）；旧版导出包缺该字段反序列化得零值恰为 PLUGIN，回灌缺省天然成立。Link 条目的关联级维度（TagLink 的 namespace / AuthorLink 的 role）随关联行往返保真——旧包 `TagRecord.Namespace`（site_tag 行级字段）回灌被忽略，关联侧 ns 由 `TagLink` 承载。

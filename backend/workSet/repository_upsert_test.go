@@ -165,3 +165,106 @@ func TestBatchUpsertMixed(t *testing.T) {
 		t.Fatalf("k1 活行应更新为 k1 新名，实际 %q", k1Name)
 	}
 }
+
+// TestUpsertPartialCarriedColumns 按列集 upsert（作品集声明 proto3 optional 的落库锚点）：
+// 新行只写携带列、未携带列为 NULL；键冲突时只覆盖携带列（未携带列保留库中原值）；
+// 携带空串/0（Valid=false 的同列实体）落 NULL 清空
+func TestUpsertPartialCarriedColumns(t *testing.T) {
+	repo := newUpsertTestRepo(t)
+	ctx := context.Background()
+
+	// 首插：携带名称、作者、简介；两个时间不携带 → 新行为 NULL
+	first := newKeyedWorkSet(1, "abc", "v1")
+	first.SiteAuthorID = sql.NullString{String: "author-1", Valid: true}
+	first.SiteWorkSetDescription = sql.NullString{String: "desc-1", Valid: true}
+	if err := repo.UpsertPartial(ctx, first, []string{"site_work_set_name", "site_author_id", "site_work_set_description"}); err != nil {
+		t.Fatalf("首插失败: %v", err)
+	}
+	var upload, update sql.NullInt64
+	repo.GORM().Raw(`SELECT site_upload_time, site_update_time FROM work_set WHERE site_work_set_id = 'abc' AND deleted_at = 0`).Row().Scan(&upload, &update)
+	if upload.Valid || update.Valid {
+		t.Fatalf("未携带的时间列应为 NULL，实际 upload=%+v update=%+v", upload, update)
+	}
+
+	// 第二次：只携带名称 → 作者/简介保留旧值（不填＝不写该列）
+	second := newKeyedWorkSet(1, "abc", "v2")
+	if err := repo.UpsertPartial(ctx, second, []string{"site_work_set_name"}); err != nil {
+		t.Fatalf("第二次 upsert 失败: %v", err)
+	}
+	var got entity2.WorkSet
+	if err := repo.GORM().Where("site_work_set_id = ? AND deleted_at = 0", "abc").First(&got).Error; err != nil {
+		t.Fatalf("回查失败: %v", err)
+	}
+	if got.SiteWorkSetName.String != "v2" {
+		t.Fatalf("名称应覆盖为 v2，实际 %q", got.SiteWorkSetName.String)
+	}
+	if !got.SiteAuthorID.Valid || got.SiteAuthorID.String != "author-1" {
+		t.Fatalf("未携带的作者列应保留 author-1，实际 %+v", got.SiteAuthorID)
+	}
+	if !got.SiteWorkSetDescription.Valid || got.SiteWorkSetDescription.String != "desc-1" {
+		t.Fatalf("未携带的简介列应保留 desc-1，实际 %+v", got.SiteWorkSetDescription)
+	}
+
+	// 第三次：携带作者空串与上传时间 0 → 两列清空为 NULL（填了空值＝清空）。
+	// 回查用新的实体变量：GORM 查询到已带主键的既有结构体时不会用 NULL 覆盖旧扫描值
+	var gotAfterClear entity2.WorkSet
+	third := newKeyedWorkSet(1, "abc", "v3")
+	third.SiteAuthorID = sql.NullString{Valid: false}
+	third.SiteUploadTime = sql.NullInt64{Valid: false}
+	if err := repo.UpsertPartial(ctx, third, []string{"site_work_set_name", "site_author_id", "site_upload_time"}); err != nil {
+		t.Fatalf("第三次 upsert 失败: %v", err)
+	}
+	if err := repo.GORM().Where("site_work_set_id = ? AND deleted_at = 0", "abc").First(&gotAfterClear).Error; err != nil {
+		t.Fatalf("回查失败: %v", err)
+	}
+	if gotAfterClear.SiteAuthorID.Valid {
+		t.Fatalf("携带空串的作者列应清空为 NULL，实际 %+v", gotAfterClear.SiteAuthorID)
+	}
+	if gotAfterClear.SiteUploadTime.Valid {
+		t.Fatalf("携带 0 的上传时间列应清空为 NULL，实际 %+v", gotAfterClear.SiteUploadTime)
+	}
+	if !gotAfterClear.SiteWorkSetDescription.Valid || gotAfterClear.SiteWorkSetDescription.String != "desc-1" {
+		t.Fatalf("未携带的简介列应保留 desc-1，实际 %+v", gotAfterClear.SiteWorkSetDescription)
+	}
+}
+
+// TestSetCoverWorkIdIfEmpty 原子条件更新：无封面时才写；已有封面不覆盖；不存在的集不写且无错误
+func TestSetCoverWorkIdIfEmpty(t *testing.T) {
+	repo := newUpsertTestRepo(t)
+	ctx := context.Background()
+
+	ws := newKeyedWorkSet(1, "abc", "集")
+	if err := repo.Create(ctx, ws); err != nil {
+		t.Fatalf("建集失败: %v", err)
+	}
+	newWork := func() int64 {
+		w := entity2.NewWork()
+		if err := repo.GORM().Create(w).Error; err != nil {
+			t.Fatalf("建作品行失败: %v", err)
+		}
+		return w.GetID()
+	}
+	first, second := newWork(), newWork()
+
+	written, err := repo.SetCoverWorkIdIfEmpty(ctx, ws.GetID(), first)
+	if err != nil || !written {
+		t.Fatalf("集无封面时应写入，written=%v err=%v", written, err)
+	}
+	written, err = repo.SetCoverWorkIdIfEmpty(ctx, ws.GetID(), second)
+	if err != nil || written {
+		t.Fatalf("集已有封面时不应写入，written=%v err=%v", written, err)
+	}
+	wsRow, err := repo.GetById(ctx, ws.GetID())
+	if err != nil {
+		t.Fatalf("回查集失败: %v", err)
+	}
+	if !wsRow.CoverWorkID.Valid || wsRow.CoverWorkID.Int64 != first {
+		t.Fatalf("封面应保持首次写入的作品 %d，实际 %+v", first, wsRow.CoverWorkID)
+	}
+
+	// 不存在的集：不写入、不报错（RowsAffected=0）
+	written, err = repo.SetCoverWorkIdIfEmpty(ctx, 999999, second)
+	if err != nil || written {
+		t.Fatalf("集不存在时应静默不写，written=%v err=%v", written, err)
+	}
+}

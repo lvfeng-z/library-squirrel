@@ -100,6 +100,25 @@ func (r *WorkSetRepository) Upsert(ctx context.Context, ws *domain.WorkSet) erro
 	}).Create(ws).Error
 }
 
+// UpsertPartial 按列集插入或更新（冲突目标与语义同 Upsert：三列唯一约束，活行更新、已删行不复活）。
+// columns 限定冲突时被赋值的列（update_time 恒写入）：作品集声明的 proto3 optional 映射用——
+// 本次声明未携带的列不进赋值、保留库中原值；新行走普通插入，未携带列为 NULL。
+// 与 Upsert/BatchUpsert 的固定冲突列集不同（后两者是站点侧权威列/用户策展列分野的锚点，勿改）
+func (r *WorkSetRepository) UpsertPartial(ctx context.Context, ws *domain.WorkSet, columns []string) error {
+	now := util.GetCurrentTimestamp()
+	if ws.GetID() == 0 {
+		ws.SetCreateTime(now)
+	}
+	ws.SetUpdateTime(now)
+	updates := make([]string, 0, len(columns)+1)
+	updates = append(updates, "update_time")
+	updates = append(updates, columns...)
+	return r.dbFromCtx(ctx).WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "site_id"}, {Name: "site_work_set_id"}, {Name: "deleted_at"}},
+		DoUpdates: clause.AssignmentColumns(updates),
+	}).Create(ws).Error
+}
+
 // GetBySiteAndSiteWorkSetID 根据站点和站点作品集ID查询
 func (r *WorkSetRepository) GetBySiteAndSiteWorkSetID(ctx context.Context, siteId int64, siteWorkSetId string) (*domain.WorkSet, error) {
 	opt := &database.QueryOption{
@@ -152,6 +171,21 @@ func (r *WorkSetRepository) UpdateCoverWorkId(ctx context.Context, workSetId int
 		Model(new(domain.WorkSet)).
 		Where("id = ?", workSetId).
 		Update("cover_work_id", workId).Error
+}
+
+// SetCoverWorkIdIfEmpty 原子条件更新：仅当作品集当前无封面（cover_work_id IS NULL）时写入，
+// 返回是否真的写入（RowsAffected>0）。把「查空→写」收敛成一条条件 UPDATE，避免竞态；
+// 用户通道的 UpdateCoverWorkId 仍是无条件覆盖（用户明确选择优先于插件建议）
+func (r *WorkSetRepository) SetCoverWorkIdIfEmpty(ctx context.Context, workSetId, workId int64) (bool, error) {
+	res := r.dbFromCtx(ctx).
+		WithContext(ctx).
+		Model(new(domain.WorkSet)).
+		Where("id = ? AND cover_work_id IS NULL", workSetId).
+		Update("cover_work_id", workId)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
 }
 
 // ClearCoverReferences 清空指向指定作品的封面引用（作品彻底删除链首步，外键删除防线前置）。

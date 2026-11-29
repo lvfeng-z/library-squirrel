@@ -6,12 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/library-squirrel/backend/authorRole"
 	"github.com/library-squirrel/backend/base/constant"
 	entity2 "github.com/library-squirrel/backend/base/model/entity"
-	"github.com/library-squirrel/backend/authorRole"
 	"github.com/library-squirrel/backend/localAuthor"
 	"github.com/library-squirrel/backend/migration"
 	"github.com/library-squirrel/backend/reWorkAuthor"
+	"github.com/library-squirrel/backend/reWorkSetWorkSet"
 	"github.com/library-squirrel/backend/reWorkTag"
 	"github.com/library-squirrel/backend/reWorkWorkSet"
 	"github.com/library-squirrel/backend/shareLock"
@@ -49,7 +50,8 @@ func (w *crossSiteTestWorkSetWriter) SaveOrUpdateByCompositeKey(ctx context.Cont
 
 // newCrossSiteTestEnv 内存 FK 库 + saveWorkInfoInTx 焦点件；相较 newSaveWorkInfoTestEnv 增配
 // 真实 SiteReader（作品站点键解析 + 跨站键按键寻址）与作品集写读件（WorkSetWriter/
-// ReWorkWorkSetWriter 真实件，作品集跨站态需要），其余依赖同前（空输入早退不触）
+// ReWorkWorkSetWriter 真实件，作品集跨站态需要），并回注真实 workSet.Service 作封面「未设置才写」
+// 能力（生产为 workSet 服务构造后延迟注入）；其余依赖同前（空输入早退不触）
 func newCrossSiteTestEnv(t *testing.T) (*Service, *gorm.DB) {
 	t.Helper()
 	if testing.Short() {
@@ -62,18 +64,18 @@ func newCrossSiteTestEnv(t *testing.T) (*Service, *gorm.DB) {
 	svc := NewService(
 		NewRepository(db),
 		&txTransactor{db: db},
-		nil, // LocalTagReader
-		nil, // LocalAuthorReader
-		nil, // SiteTagReader
-		nil, // SiteAuthorReader
+		nil,                                     // LocalTagReader
+		nil,                                     // LocalAuthorReader
+		nil,                                     // SiteTagReader
+		nil,                                     // SiteAuthorReader
 		site.NewService(site.NewRepository(db)), // SiteReader（真实件：跨站站点键解析）
 		nil,                                     // ResourceReader
 		reWorkTag.NewService(reWorkTag.NewRepository(db), &txTransactor{db: db}, tagNamespace.NewService(tagNamespace.NewRepository(db))), // ReWorkTagWriter（真实件）
-		reWorkWorkSet.NewRepository(db),                         // ReWorkWorkSetWriter（真实件）
-		nil,                                                     // ResourceDeleter
-		siteAuthor.NewService(siteAuthor.NewRepository(db), nil, nil, nil, nil), // SiteAuthorWriter（真实件）
-		siteTag.NewService(siteTag.NewRepository(db), nil, nil, nil, nil, nil),  // SiteTagWriter（真实件）
-		&crossSiteTestWorkSetWriter{WorkSetRepository: workSet.NewRepository(db)}, // WorkSetWriter（真实件）
+		reWorkWorkSet.NewRepository(db), // ReWorkWorkSetWriter（真实件）
+		nil,                             // ResourceDeleter
+		siteAuthor.NewService(siteAuthor.NewRepository(db), nil, nil, nil, nil),                                                             // SiteAuthorWriter（真实件）
+		siteTag.NewService(siteTag.NewRepository(db), nil, nil, nil, nil, nil),                                                              // SiteTagWriter（真实件）
+		&crossSiteTestWorkSetWriter{WorkSetRepository: workSet.NewRepository(db)},                                                           // WorkSetWriter（真实件）
 		reWorkAuthor.NewService(reWorkAuthor.NewRepository(db), &txTransactor{db: db}, authorRole.NewService(authorRole.NewRepository(db))), // ReWorkAuthorWriter（真实件）
 		nil, // LocalTagBatchReader
 		nil, // SiteTagBatchReader
@@ -86,15 +88,24 @@ func newCrossSiteTestEnv(t *testing.T) (*Service, *gorm.DB) {
 		nil, // ReWorkTagBatchReader
 		nil, // LocalTagFindOrCreator
 		localAuthor.NewService(localAuthor.NewRepository(db), &txTransactor{db: db}, nil, nil, nil), // LocalAuthorFindOrCreator（真实件：名称模式声明 find-or-create；删除编排依赖不涉入库链，nil 跳过）
-		nil, // StoreDeleter
-		nil, // RunningTaskStopper
-		nil, // ResourceStoreHardDeleter
-		nil, // WorkSetRelationWriter
-		nil, // CoverReferenceClearer
-		shareLock.NewShareLockRegistry(),                     // WorkLockChecker（真实件：纯内存能力，零外部依赖）
+		nil,                              // StoreDeleter
+		nil,                              // RunningTaskStopper
+		nil,                              // ResourceStoreHardDeleter
+		nil,                              // WorkSetRelationWriter
+		nil,                              // CoverReferenceClearer
+		shareLock.NewShareLockRegistry(), // WorkLockChecker（真实件：纯内存能力，零外部依赖）
 		tagNamespace.NewService(tagNamespace.NewRepository(db)), // TagNamespaceInventoryWriter（真实件：入库链 ns 清单登记）
 		authorRole.NewService(authorRole.NewRepository(db)),     // AuthorRoleInventoryWriter（真实件：入库链 role 清单登记）
 	)
+	// 封面「未设置才写」能力（真实 workSet.Service：传递包含校验 + 条件 UPDATE；生产装配为延迟注入）
+	svc.SetWorkSetCoverWriter(workSet.NewService(
+		workSet.NewRepository(db),
+		reWorkWorkSet.NewRepository(db),
+		reWorkSetWorkSet.NewRepository(db),
+		&txTransactor{db: db},
+		nil,
+		nil,
+	))
 	return svc, db
 }
 

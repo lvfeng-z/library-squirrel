@@ -50,6 +50,8 @@ type Repository interface {
 	ListDeletedBefore(ctx context.Context, expireBefore int64) ([]*entity2.WorkSet, error)
 	// UpdateCoverWorkId 更新封面作品引用（集级单值；workId nil=清除封面）
 	UpdateCoverWorkId(ctx context.Context, workSetId int64, workId *int64) error
+	// SetCoverWorkIdIfEmpty 集当前无封面（cover_work_id IS NULL）才写入，返回是否写入
+	SetCoverWorkIdIfEmpty(ctx context.Context, workSetId, workId int64) (bool, error)
 	// ListCoverWorkIdsByWorkSetIds 批量查询多个作品集的封面作品ID（work_set.cover_work_id）
 	ListCoverWorkIdsByWorkSetIds(ctx context.Context, workSetIds []int64) (map[int64]int64, error)
 }
@@ -485,6 +487,22 @@ func (s *Service) SetCoverWork(ctx context.Context, workSetId, workId int64) err
 		return fmt.Errorf("%w：作品 %d 不在该作品集的传递包含内", ErrWorkNotInWorkSet, workId)
 	}
 	return s.repo.UpdateCoverWorkId(ctx, workSetId, &workId)
+}
+
+// SetCoverWorkIfEmpty 作品集封面「未设置才写」（插件声明通道，决策2）：仅当集当前无封面时写入，
+// 返回是否真的写入。所指作品须在该集的传递包含内（与 SetCoverWork 同一校验）；不在集内时返回
+// false、nil——静默跳过由调用方记 debug（插件声明只是建议，不打断入库）。
+// 落库走原子条件 UPDATE（SetCoverWorkIdIfEmpty），避免「查空→写」竞态；
+// 不复用/不改变 SetCoverWork：用户通道必须仍可无条件覆盖插件写的封面。
+func (s *Service) SetCoverWorkIfEmpty(ctx context.Context, workSetId, workId int64) (bool, error) {
+	transitiveIds, err := s.CollectDescendantWorkIDs(ctx, workSetId)
+	if err != nil {
+		return false, err
+	}
+	if !slices.Contains(transitiveIds, workId) {
+		return false, nil
+	}
+	return s.repo.SetCoverWorkIdIfEmpty(ctx, workSetId, workId)
 }
 
 // ensureDirectMembers 校验作品均为作品集的直接成员（存在 (work_id, work_set_id) 关联行）

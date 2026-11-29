@@ -1099,6 +1099,9 @@ func (app *App) initAdvancedServices() error {
 
 	// workSet 服务
 	app.WorkSetService = workSet.NewService(workSetRepo, reWorkWorkSetRepo, reWorkSetWorkSetRepo, &dbTransactorAdapter{db: app.db}, app.WorkService, app.WorkService)
+	// 作品集封面「未设置才写」能力回注 work 服务：work 先于 workSet 构造（workSet 依赖 work 的
+	// FullWorkReader/WorkReader），故延迟注入；入库链处理插件声明的 coverSiteWorkId 经此通道落库
+	app.WorkService.SetWorkSetCoverWriter(app.WorkSetService)
 
 	// search 服务
 	searchRepo := search.NewRepository(app.db)
@@ -1694,6 +1697,10 @@ func (a *workSetWriterAdapter) GetBySiteAndSiteWorkSetID(ctx context.Context, si
 
 func (a *workSetWriterAdapter) BatchUpsert(ctx context.Context, workSets []*entity2.WorkSet) error {
 	return a.repo.BatchUpsert(ctx, workSets)
+}
+
+func (a *workSetWriterAdapter) UpsertPartial(ctx context.Context, ws *entity2.WorkSet, columns []string) error {
+	return a.repo.UpsertPartial(ctx, ws, columns)
 }
 
 func (a *workSetWriterAdapter) ListBySiteAndSiteWorkSetIDs(ctx context.Context, siteId int64, siteWorkSetIds []string) ([]*entity2.WorkSet, error) {
