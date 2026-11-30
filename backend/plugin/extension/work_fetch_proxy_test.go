@@ -103,5 +103,96 @@ func TestProtoToWorkResponseLocalAuthorRoleName(t *testing.T) {
 	}
 }
 
+// TestProtoToWorkResponseWorkSetSiteMetaPresence 契约 23 作品集站点侧元数据保真回归：
+// TaskWorkSetDTO 五个可选字段（SiteAuthorId/SiteWorkSetDescription/SiteUploadTime/
+// SiteUpdateTime/CoverSiteWorkId）是 proto optional（*string/*int64），代理层逐字段手工复制，
+// 漏拷即整段丢失（事故：转换只拷 siteWorkSetId/workSetName/siteKey，插件声明的「集站点简介」
+// 「封面作品」永远落不了库——work_set.site_work_set_description/cover_work_id 恒 NULL）。
+// 断言指针直拷：nil=未声明保持 nil（宿主不写该列）；显式空串/0=已声明，不得折成 nil 或零值
+// （宿主据此走「清空」语义）。
+func TestProtoToWorkResponseWorkSetSiteMetaPresence(t *testing.T) {
+	emptyStr := ""
+	zero := int64(0)
+	authorId := "site-author-1"
+	description := "集站点简介"
+	uploadTime := int64(1700000000000)
+	updateTime := int64(1700000001000)
+	coverSiteWorkId := "site-work-cover"
+
+	src := &gen.WorkResponse{
+		WorkSets: []*gen.TaskWorkSetDTO{
+			{SiteWorkSetId: "ws-undeclared", WorkSetName: "未声明"},
+			{
+				SiteWorkSetId:          "ws-declared",
+				WorkSetName:            "已声明",
+				SiteAuthorId:           &authorId,
+				SiteWorkSetDescription: &description,
+				SiteUploadTime:         &uploadTime,
+				SiteUpdateTime:         &updateTime,
+				CoverSiteWorkId:        &coverSiteWorkId,
+			},
+			{
+				SiteWorkSetId:          "ws-cleared",
+				WorkSetName:            "显式清空",
+				SiteAuthorId:           &emptyStr,
+				SiteWorkSetDescription: &emptyStr,
+				SiteUploadTime:         &zero,
+				SiteUpdateTime:         &zero,
+				CoverSiteWorkId:        &emptyStr,
+			},
+		},
+	}
+
+	got := protoToWorkResponse(src)
+	if got == nil {
+		t.Fatal("转换返回 nil")
+	}
+	if len(got.WorkSets) != len(src.WorkSets) {
+		t.Fatalf("workSets 条目数不符: %+v", got.WorkSets)
+	}
+
+	undeclared := got.WorkSets[0]
+	if undeclared.SiteAuthorId != nil || undeclared.SiteWorkSetDescription != nil ||
+		undeclared.SiteUploadTime != nil || undeclared.SiteUpdateTime != nil ||
+		undeclared.CoverSiteWorkId != nil {
+		t.Fatalf("未声明的五个 optional 字段应全部保持 nil: %+v", undeclared)
+	}
+
+	declared := got.WorkSets[1]
+	if declared.SiteAuthorId == nil || *declared.SiteAuthorId != authorId {
+		t.Fatalf("SiteAuthorId 丢失: %+v", declared.SiteAuthorId)
+	}
+	if declared.SiteWorkSetDescription == nil || *declared.SiteWorkSetDescription != description {
+		t.Fatalf("SiteWorkSetDescription 丢失: %+v", declared.SiteWorkSetDescription)
+	}
+	if declared.SiteUploadTime == nil || *declared.SiteUploadTime != uploadTime {
+		t.Fatalf("SiteUploadTime 丢失: %+v", declared.SiteUploadTime)
+	}
+	if declared.SiteUpdateTime == nil || *declared.SiteUpdateTime != updateTime {
+		t.Fatalf("SiteUpdateTime 丢失: %+v", declared.SiteUpdateTime)
+	}
+	if declared.CoverSiteWorkId == nil || *declared.CoverSiteWorkId != coverSiteWorkId {
+		t.Fatalf("CoverSiteWorkId 丢失: %+v", declared.CoverSiteWorkId)
+	}
+
+	// 显式空串/0 是「已声明清空」，presence 必须为非 nil 且值逐字保真
+	cleared := got.WorkSets[2]
+	if cleared.SiteAuthorId == nil || *cleared.SiteAuthorId != "" {
+		t.Fatalf("显式空串 SiteAuthorId 不得被当成未声明: %+v", cleared.SiteAuthorId)
+	}
+	if cleared.SiteWorkSetDescription == nil || *cleared.SiteWorkSetDescription != "" {
+		t.Fatalf("显式空串 SiteWorkSetDescription 不得被当成未声明: %+v", cleared.SiteWorkSetDescription)
+	}
+	if cleared.SiteUploadTime == nil || *cleared.SiteUploadTime != 0 {
+		t.Fatalf("显式 0 SiteUploadTime 不得被当成未声明: %+v", cleared.SiteUploadTime)
+	}
+	if cleared.SiteUpdateTime == nil || *cleared.SiteUpdateTime != 0 {
+		t.Fatalf("显式 0 SiteUpdateTime 不得被当成未声明: %+v", cleared.SiteUpdateTime)
+	}
+	if cleared.CoverSiteWorkId == nil || *cleared.CoverSiteWorkId != "" {
+		t.Fatalf("显式空串 CoverSiteWorkId 不得被当成未声明: %+v", cleared.CoverSiteWorkId)
+	}
+}
+
 // ptrOf 测试辅助：取字符串指针（proto optional 字段赋值用）
 func ptrOf(s string) *string { return &s }

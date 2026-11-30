@@ -824,6 +824,14 @@ func protoToWorkResponse(pb *gen.WorkResponse) *pluginsdkdto.WorkResponse {
 			SiteWorkSetId: ws.SiteWorkSetId,
 			WorkSetName:   ws.WorkSetName,
 			SiteKey:       ws.SiteKey,
+			// 契约 23 五个可选字段均为 proto optional（*string/*int64），直接拷指针以保留
+			// nil=未声明（宿主不写该列）、非 nil=已声明（空串/0 即清空）的 presence 语义，
+			// 与同函数 pb.Work 段及 LocalAuthors.RoleName 的指针拷贝惯例一致；不得把 nil 折成零值
+			SiteAuthorId:           ws.SiteAuthorId,
+			SiteWorkSetDescription: ws.SiteWorkSetDescription,
+			SiteUploadTime:         ws.SiteUploadTime,
+			SiteUpdateTime:         ws.SiteUpdateTime,
+			CoverSiteWorkId:        ws.CoverSiteWorkId,
 		})
 	}
 	return resp

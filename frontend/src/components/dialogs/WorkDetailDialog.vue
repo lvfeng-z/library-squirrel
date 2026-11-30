@@ -88,6 +88,12 @@ const currentWorkFullInfo: Ref<WorkFullDTO> = computed(() => {
   if (!raw.work) raw.work = { id: 0, createTime: 0, updateTime: 0 } as any
   return raw
 })
+// 站点上传/更新时间展示：毫秒时间戳，空/0 显示「无」，其余按本地时区本地化
+// （与 PluginSettingDialog 偏好更新时间同口径：new Date(ts).toLocaleString()）
+function formatSiteTime(timestamp: number | null | undefined): string {
+  if (isNullish(timestamp) || timestamp <= 0) return '无'
+  return new Date(timestamp).toLocaleString()
+}
 // 本地标签
 const localTags: Ref<SegmentedTagItem[]> = ref([])
 // 站点标签
@@ -852,6 +858,12 @@ function handleWorkSetClicked(workSetTag: SegmentedTagItem) {
                 </div>              </el-descriptions-item>
               <el-descriptions-item label="简介">
                 <div>{{ currentWorkFullInfo.work?.siteWorkDescription }}</div>
+              </el-descriptions-item>
+              <el-descriptions-item label="站点上传时间">
+                <span>{{ formatSiteTime(currentWorkFullInfo.work?.siteUploadTime) }}</span>
+              </el-descriptions-item>
+              <el-descriptions-item label="站点更新时间">
+                <span>{{ formatSiteTime(currentWorkFullInfo.work?.siteUpdateTime) }}</span>
               </el-descriptions-item>
               <el-descriptions-item label="站点">
                 <span>{{ currentWorkFullInfo.site?.siteName }}</span>
