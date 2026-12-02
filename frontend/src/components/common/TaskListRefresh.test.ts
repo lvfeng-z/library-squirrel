@@ -112,6 +112,17 @@ afterEach(() => {
 })
 
 describe('任务列表变更信号', () => {
+  it('开发工具代理下执行的 Store action 仍通知原 Store 的订阅者', () => {
+    for (const store of [useTaskStore(), useParentTaskStore()]) {
+      const changes = collectChanges(store)
+      const actionReceiver = new Proxy(store, {})
+      actionReceiver.loadSnapshot([snapshot(1, TaskStatusEnum.PROCESSING)], [])
+      actionReceiver.loadSnapshot([snapshot(1, TaskStatusEnum.PROCESSING, 4)], [])
+      expect(store.getTask(1)).toMatchObject({ task: { status: TaskStatusEnum.PROCESSING }, finished: 4 })
+      expect(changes).toEqual([[1], [1]])
+    }
+  })
+
   it('两种快照只发布变化、新增及消失的 ID，任务名称不影响列表刷新', () => {
     for (const store of [useTaskStore(), useParentTaskStore()]) {
       const changes = collectChanges(store)

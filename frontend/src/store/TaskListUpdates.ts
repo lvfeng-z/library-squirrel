@@ -1,3 +1,4 @@
+import { toRaw } from 'vue'
 import type { TaskProgressDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 
 type TaskListListener = (ids: ReadonlySet<number>) => void
@@ -5,17 +6,19 @@ type TaskListListener = (ids: ReadonlySet<number>) => void
 const listenersByStore = new WeakMap<object, Set<TaskListListener>>()
 
 export function subscribeTaskListUpdates(store: object, listener: TaskListListener): () => void {
-  let listeners = listenersByStore.get(store)
+  const key = toRaw(store)
+  let listeners = listenersByStore.get(key)
   if (!listeners) {
     listeners = new Set()
-    listenersByStore.set(store, listeners)
+    listenersByStore.set(key, listeners)
   }
   listeners.add(listener)
   return () => listeners.delete(listener)
 }
 
 export function publishTaskListUpdates(store: object, ids: ReadonlySet<number>): void {
-  if (ids.size > 0) listenersByStore.get(store)?.forEach((listener) => listener(ids))
+  // Pinia 开发工具会为 action 的 this 增加一层代理，订阅按原始 Store 对象查找。
+  if (ids.size > 0) listenersByStore.get(toRaw(store))?.forEach((listener) => listener(ids))
 }
 
 export function hasTaskListChange(previous: TaskProgressDTO | undefined, next: TaskProgressDTO): boolean {
