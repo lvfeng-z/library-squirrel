@@ -10,6 +10,7 @@ import { subscribeTaskListUpdates } from '@renderer/store/TaskListUpdates'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore'
 import { useTaskStore } from '@renderer/store/UseTaskStore'
 import TaskList from './TaskList.vue'
+import SlotSearchTable from './SlotSearchTable.vue'
 import TaskOperationBar from './TaskOperationBarActiveV1.vue'
 
 const notifications = vi.hoisted(() => ({
@@ -36,6 +37,67 @@ function collectChanges(store: object): number[][] {
   subscribeTaskListUpdates(store, (ids) => changes.push([...ids]))
   return changes
 }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((complete) => { resolve = complete })
+  return { promise, resolve }
+}
+
+it('只提交最新的分页和子行回包，旧加载结束后不触碰新表格', async () => {
+  type Row = { id: number; label: string }
+  const old = { id: 1, label: '旧父行' }
+  const current = { id: 1, label: '新父行' }
+  const oldPage = deferred<Page<Row>>()
+  const currentPage = deferred<Page<Row>>()
+  const oldChildren = deferred<Row[]>()
+  const currentChildren = deferred<Row[]>()
+  const newerChildren = deferred<Row[]>()
+  const search = vi.fn().mockReturnValueOnce(oldPage.promise).mockReturnValueOnce(currentPage.promise)
+  const treeLoad = vi.fn().mockReturnValueOnce(oldChildren.promise)
+    .mockReturnValueOnce(currentChildren.promise).mockReturnValueOnce(newerChildren.promise)
+  const tableStub = defineComponent({
+    name: 'TableStub',
+    props: ['data', 'treeLoad'],
+    setup(_, { expose }) {
+      expose({ clearSelection: vi.fn() })
+      return () => h('div')
+    }
+  })
+  const wrapper = mount(SlotSearchTable, {
+    props: { data: [old], dataKey: 'id', page: new Page<Row>(), search, treeLoad, treeLazy: true,
+      selectable: false, multiSelect: false },
+    global: { stubs: { SlotDataTable: tableStub, SearchToolbar: true, ElScrollbar: true, ElPagination: true } }
+  })
+  const getTable = () => wrapper.findComponent(tableStub)
+  const oldResolve = vi.fn()
+  const oldLoad = getTable().props('treeLoad')(old, {}, oldResolve)
+  const searchBefore = wrapper.vm.doSearch()
+  const searchAfter = wrapper.vm.doSearch()
+  currentPage.resolve(new Page<Row>({ data: [current], dataCount: 1 }))
+  await searchAfter
+  await nextTick()
+  expect(getTable().props('data')).toEqual([current])
+  expect(oldResolve).toHaveBeenCalledExactlyOnceWith([])
+
+  const supersededResolve = vi.fn()
+  const currentResolve = vi.fn()
+  const superseded = getTable().props('treeLoad')(current, {}, supersededResolve)
+  const currentLoad = getTable().props('treeLoad')(current, {}, currentResolve)
+  newerChildren.resolve([{ id: 2, label: '最新子行' }])
+  await currentLoad
+  currentChildren.resolve([{ id: 2, label: '较早子行' }])
+  oldChildren.resolve([{ id: 2, label: '旧页子行' }])
+  oldPage.resolve(new Page<Row>({ data: [old], dataCount: 9 }))
+  await Promise.all([superseded, oldLoad, searchBefore])
+  expect(oldResolve).toHaveBeenCalledTimes(1)
+  expect(supersededResolve).not.toHaveBeenCalled()
+  expect(currentResolve).toHaveBeenCalledExactlyOnceWith([{ id: 2, label: '最新子行' }])
+  expect(wrapper.emitted('childrenLoaded')).toEqual([[current, [{ id: 2, label: '最新子行' }]]])
+  expect(getTable().props('data')).toEqual([current])
+  expect(wrapper.props('page').dataCount).toBe(1)
+  wrapper.unmount()
+})
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -118,15 +180,18 @@ describe('任务列表变更信号', () => {
     }))
     const localPinia = createPinia()
     const store = useTaskStore(localPinia)
+    const pendingPage = deferred<Page<TaskProgressTreeDTO>>()
+    const tableStub = defineComponent({
+      props: ['search'],
+      setup: (_, { slots }) => () => h('div', slots.default?.())
+    })
     const wrapper = mount(TaskList, {
-      props: { data: [row], page: new Page<TaskProgressTreeDTO>(), search: vi.fn() },
+      props: { data: [row], page: new Page<TaskProgressTreeDTO>(), search: () => pendingPage.promise },
       global: {
         plugins: [localPinia],
         renderStubDefaultSlot: true,
         stubs: {
-          SlotSearchTable: defineComponent({
-            setup: (_, { slots }) => () => h('div', slots.default?.())
-          }),
+          SlotSearchTable: tableStub,
           ElTableColumn: defineComponent({
             setup: (_, { slots }) => () => h('div', slots.default?.({ row }))
           }),
@@ -159,8 +224,15 @@ describe('任务列表变更信号', () => {
     expect(wrapper.find('status-tag-stub').attributes('status')).toBe('task-processing')
     expect(wrapper.find('el-tooltip-stub[content="暂停"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('0.00 B / 12.00 B')
+    const pageResult = wrapper.findComponent(tableStub).props('search')(new Page<TaskProgressTreeDTO>())
     store.loadSnapshot([], [snapshot(1, TaskStatusEnum.FINISHED, 12, 12)])
     vi.advanceTimersByTime(300)
+    const staleRow = new TaskProgressTreeDTO({
+      taskProgress: new TaskProgressDTO({ task: new TaskDTO({ id: 1, status: TaskStatusEnum.PROCESSING }) })
+    })
+    pendingPage.resolve(new Page<TaskProgressTreeDTO>({ data: [staleRow] }))
+    await pageResult
+    expect(staleRow.taskProgress).toMatchObject({ task: { status: TaskStatusEnum.FINISHED }, finished: 12 })
     await nextTick()
     expect(wrapper.find('status-tag-stub').attributes('status')).toBe('task-completed')
     expect(wrapper.find('[data-progress="100"]').exists()).toBe(true)

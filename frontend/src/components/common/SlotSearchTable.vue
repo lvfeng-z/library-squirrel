@@ -1,11 +1,10 @@
 <script setup lang="ts" generic="Data extends object">
 import SearchToolbar from '@renderer/components/common/SearchToolbar.vue'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, toRaw, watch } from 'vue'
 import { Page } from '@bindings/github.com/library-squirrel/backend/base/model/models.ts'
 import lodash from 'lodash'
-import { isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
+import { notNullish } from '@renderer/utils/CommonUtil.ts'
 import { TableColumnCtx, TreeNode as ElTreeNode } from 'element-plus'
-import { getPropByPath } from '@renderer/utils/ObjectUtil.ts'
 import SlotDataTable from '@renderer/components/common/SlotDataTable.vue'
 
 // props
@@ -63,7 +62,8 @@ const emits = defineEmits([
   'pageSizeChanged',
   'query',
   'scroll',
-  'sortChange'
+  'sortChange',
+  'childrenLoaded'
 ])
 
 // 暴露
@@ -79,25 +79,54 @@ defineExpose({
 const dataTableRef = ref()
 const layout = ref('sizes, prev, pager, next')
 const pagerCount = ref(5)
-const treeRefreshMap: Map<number, { treeNode: ElTreeNode; resolve: (data: unknown[]) => void }> = new Map<
-  number,
-  { treeNode: ElTreeNode; resolve: (data: unknown[]) => void }
->()
-const wrappedLoad = isNullish(props.treeLoad)
-  ? undefined
-  : async (row: Data, treeNode: ElTreeNode, resolve: (data: unknown[]) => void) => {
-      const rowId = Number(getPropByPath(row as object, props.dataKey))
-      if (!treeRefreshMap.has(rowId)) {
-        treeRefreshMap.set(rowId, { treeNode: treeNode, resolve: resolve })
-      }
-      if (notNullish(props.treeLoad)) {
-        const children = await props.treeLoad(row)
-        resolve(children)
-      }
-    }
+let searchGeneration = 0
+const pageGeneration = ref(0)
+const rootRows = computed(() => new Set(data.value.map(toRaw)))
+const pendingLoads = new Map<Data, (children: Data[]) => void>()
+
+function cancelLoads() {
+  // Element Plus 的加载回调按行键写入树，在旧表格仍持有这些行时结束加载。
+  for (const resolve of pendingLoads.values()) resolve([])
+  pendingLoads.clear()
+}
+
+async function wrappedLoad(row: Data, _treeNode: ElTreeNode, resolve: (data: Data[]) => void) {
+  const generation = pageGeneration.value
+  const identity = toRaw(row)
+  if (!props.treeLoad || !rootRows.value.has(identity)) {
+    resolve([])
+    return
+  }
+  const commit = (children: Data[]) => resolve(children)
+  pendingLoads.set(identity, commit)
+  let children: Data[]
+  try {
+    children = await props.treeLoad(row)
+  } catch (error) {
+    console.error(error)
+    children = []
+  }
+  if (generation !== pageGeneration.value || pendingLoads.get(identity) !== commit) return
+  pendingLoads.delete(identity)
+  const loadedChildren = reactive(children) as Data[]
+  emits('childrenLoaded', row, loadedChildren)
+  commit(loadedChildren)
+}
+
+watch(data, () => {
+  cancelLoads()
+  // 懒加载缓存归属当前页，换页时重建表格树。
+  pageGeneration.value++
+}, { flush: 'sync' })
+
+onBeforeUnmount(() => {
+  searchGeneration++
+  pendingLoads.clear()
+})
 
 // 方法
 async function doSearch() {
+  const generation = ++searchGeneration
   dataTableRef.value.clearSelection()
   const tempPage = lodash.cloneDeep(page.value)
   if (!tempPage.pageSize || tempPage.pageSize <= 0) {
@@ -105,22 +134,11 @@ async function doSearch() {
     page.value.pageSize = tempPage.pageSize
   }
   const newPage: Page<Data> | undefined = await props.search(tempPage)
+  if (generation !== searchGeneration) return
   if (notNullish(newPage)) {
     data.value = newPage.data as Data[]
     page.value.dataCount = newPage.dataCount
     page.value.pageCount = newPage.pageCount
-  }
-  // 搜索后重新建立 dataList.value[i].children 与 el-table 内部子节点之间的引用关联
-  if (notNullish(props.treeLoad) && notNullish(wrappedLoad)) {
-    if (notNullish(data.value)) {
-      data.value.forEach((row) => {
-        const taskId = getPropByPath(row as object, props.dataKey) as number
-        const treeInitItem = treeRefreshMap.get(taskId)
-        if (notNullish(treeInitItem)) {
-          wrappedLoad(row, treeInitItem.treeNode, treeInitItem.resolve)
-        }
-      })
-    }
   }
 }
 function handleDataTableSelectionChange(selections: []) {
@@ -134,7 +152,8 @@ function handleSortChange(sortData: { column: TableColumnCtx; prop: string; orde
   emits('sortChange', sortData)
 }
 function clearData() {
-  data.value.length = 0
+  searchGeneration++
+  data.value = []
 }
 function handlePageNumberChange() {
   doSearch()
@@ -170,6 +189,7 @@ function toggleRowSelection(row: Data, selected?: boolean, ignoreSelectable?: bo
     <div :class="{ 'search-table-data': true, 'search-table-data-custom-bg': isDataBgCustom }">
       <slot-data-table
         ref="dataTableRef"
+        :key="treeLazy ? pageGeneration : 0"
         v-model:data="data"
         class="search-table-data-table"
         :selectable="selectable"
@@ -179,7 +199,7 @@ function toggleRowSelection(row: Data, selected?: boolean, ignoreSelectable?: bo
         :row-class-name="rowClassName"
         :tree-data="treeData"
         :tree-lazy="props.treeLazy"
-        :tree-load="wrappedLoad"
+        :tree-load="props.treeLoad && wrappedLoad"
         :border="border"
         :stripe="stripe"
         @selection-change="handleDataTableSelectionChange"

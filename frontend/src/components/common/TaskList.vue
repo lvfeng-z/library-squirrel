@@ -8,7 +8,6 @@ import { TaskStatusEnum } from '@renderer/constants/TaskStatusEnum.ts'
 import { taskStatusToKey } from '@renderer/constants/StatusRegistry'
 import { BUILTIN_TASK_TYPES } from '@renderer/constants/builtinTaskType.ts'
 import { isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
-import { getNodeByPath } from '@renderer/utils/TreeUtil.ts'
 import { siteQuerySelectItemPageBySiteName } from '@renderer/apis/http'
 import { useTaskStore } from '@renderer/store/UseTaskStore.ts'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore.ts'
@@ -90,24 +89,12 @@ function buildQuery(): TaskQueryDTO {
   return query
 }
 // 包装搜索：内部构建 query 后交调用方提供的接口
-async function wrappedSearch(p: Page<TaskProgressTreeDTO>): Promise<Page<TaskProgressTreeDTO> | undefined> {
-  return props.search(p, buildQuery())
+function wrappedSearch(p: Page<TaskProgressTreeDTO>): Promise<Page<TaskProgressTreeDTO> | undefined> {
+  return prepareRows(() => props.search(p, buildQuery()), (result) => result?.data ?? [])
 }
 
-const wrappedLoad = props.treeLoad && (async (row: TaskProgressTreeDTO) => {
-  const children = await props.treeLoad!(row)
-  syncRows(children)
-  return children
-})
-// 按 taskId 在当前数据树中定位行
-function findRowByTaskId(taskId: number): TaskProgressTreeDTO | undefined {
-  return getNodeByPath(
-    data.value,
-    taskId,
-    (task) => task?.taskProgress?.task?.id,
-    (task) => task?.children as TaskProgressTreeDTO[]
-  )
-}
+const wrappedLoad = props.treeLoad && ((row: TaskProgressTreeDTO) =>
+  prepareRows(() => props.treeLoad!(row), (children) => children))
 // 时间戳格式化
 function formatDatetime(timestamp: number | null | undefined): string {
   if (!timestamp) return '-'
@@ -151,7 +138,12 @@ const handleOperationButtonClicked = buildOperationHandler({
   onDeleted: () => doSearch()
 })
 
-function syncRow(row: TaskProgressTreeDTO, live: TaskProgressDTO | undefined): void {
+type RowDisplay = Pick<TaskProgressDTO, 'total' | 'finished'> & { task?: { status?: number | null } | null }
+const rowsById = new Map<number, TaskProgressTreeDTO>()
+const childrenByParent = new Map<TaskProgressTreeDTO, TaskProgressTreeDTO[]>()
+const pendingQueries = new Set<Map<number, RowDisplay>>()
+
+function syncRow(row: TaskProgressTreeDTO, live: RowDisplay | undefined): void {
   const progress = row.taskProgress
   if (isNullish(progress) || isNullish(live)) return
   const status = live.task?.status
@@ -161,30 +153,77 @@ function syncRow(row: TaskProgressTreeDTO, live: TaskProgressDTO | undefined): v
   updateTaskListProgress(progress, live)
 }
 
-function syncRows(rows: (TaskProgressTreeDTO | null)[]): void {
+function visitRows(rows: (TaskProgressTreeDTO | null)[], visit: (id: number, row: TaskProgressTreeDTO) => void): void {
   for (const row of rows) {
     if (isNullish(row)) continue
     const id = row.taskProgress?.task?.id
-    if (notNullish(id)) syncRow(row, (row.hasChildren ? parentTaskStore : taskStore).getTask(id))
-    if (row.children) syncRows(row.children)
+    if (notNullish(id)) visit(id, row)
+    if (row.children) visitRows(row.children, visit)
   }
+}
+
+async function prepareRows<Result>(
+  query: () => Promise<Result>,
+  getRows: (result: Result) => (TaskProgressTreeDTO | null)[]
+): Promise<Result> {
+  const changes = new Map<number, RowDisplay>()
+  pendingQueries.add(changes)
+  try {
+    const result = await query()
+    visitRows(getRows(result), (id, row) => syncRow(row, changes.get(id)))
+    return result
+  } finally {
+    pendingQueries.delete(changes)
+  }
+}
+
+function registerRows(rows: (TaskProgressTreeDTO | null)[]): void {
+  visitRows(rows, (id, row) => {
+    rowsById.set(id, row)
+    syncRow(row, (row.hasChildren ? parentTaskStore : taskStore).getTask(id))
+  })
+}
+
+function registerChildren(row: TaskProgressTreeDTO, children: TaskProgressTreeDTO[]): void {
+  visitRows(childrenByParent.get(row) ?? [], (id, previous) => {
+    if (rowsById.get(id) === previous) rowsById.delete(id)
+  })
+  childrenByParent.set(row, children)
+  registerRows(children)
 }
 
 function syncChangedRows(ids: ReadonlySet<number>, isParent: boolean): void {
   const store = isParent ? parentTaskStore : taskStore
   for (const id of ids) {
-    const row = findRowByTaskId(id)
-    if (row && Boolean(row.hasChildren) === isParent) syncRow(row, store.getTask(id))
+    const live = store.getTask(id)
+    if (!live) continue
+    const row = rowsById.get(id)
+    if (row && Boolean(row.hasChildren) === isParent) syncRow(row, live)
+    for (const changes of pendingQueries) {
+      const previous = changes.get(id)
+      changes.set(id, {
+        task: { status: live.task?.status ?? previous?.task?.status },
+        total: live.total ?? previous?.total ?? null,
+        finished: live.finished ?? previous?.finished ?? null
+      })
+    }
   }
 }
 
-watch(data, syncRows, { immediate: true, flush: 'sync' })
+watch(data, (rows) => {
+  rowsById.clear()
+  childrenByParent.clear()
+  registerRows(rows)
+}, { immediate: true, flush: 'sync' })
 const unsubscribeTaskStore = subscribeTaskListUpdates(taskStore, (ids) => syncChangedRows(ids, false))
 const unsubscribeParentTaskStore = subscribeTaskListUpdates(parentTaskStore, (ids) => syncChangedRows(ids, true))
 
 onUnmounted(() => {
   unsubscribeTaskStore()
   unsubscribeParentTaskStore()
+  rowsById.clear()
+  childrenByParent.clear()
+  pendingQueries.clear()
 })
 </script>
 
@@ -210,6 +249,7 @@ onUnmounted(() => {
     :toolbar-radius="toolbarRadius"
     :data-radius="dataRadius"
     @sort-change="doSearch"
+    @children-loaded="registerChildren"
     @selection-change="(rows: TaskProgressTreeDTO[]) => emits('selectionChange', rows)"
   >
     <template #toolbarMain>

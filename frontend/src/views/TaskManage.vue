@@ -70,7 +70,7 @@ async function taskQueryParentPage(p: Page<TaskProgressTreeDTO>, query: TaskQuer
   }
 }
 
-// 树形懒加载：展开父任务时拉取其子任务并挂回数据树
+// 树形懒加载：展开父任务时拉取其子任务
 async function load(row: TaskProgressTreeDTO): Promise<TaskProgressTreeDTO[]> {
   const parentId = row.taskProgress?.task?.id
   if (isNullish(parentId)) {
@@ -80,15 +80,10 @@ async function load(row: TaskProgressTreeDTO): Promise<TaskProgressTreeDTO[]> {
   const query = new TaskQueryDTO({ pid: new QueryAttribute({ value: parentId }) })
   const tempPage = newPage<TaskProgressTreeDTO>()
 
-  const response = await taskApi.taskQueryChildrenTaskPage(tempPage, query)
   try {
+    const response = await taskApi.taskQueryChildrenTaskPage(tempPage, query)
     const resultPage = response.data
-    const data = (resultPage.data ?? []).filter((d): d is TaskProgressTreeDTO => d !== null)
-    const parent = dataList.value.find((task) => parentId === task.taskProgress?.task?.id)
-    if (notNullish(parent)) {
-      parent.children = data
-    }
-    return data
+    return (resultPage.data ?? []).filter(notNullish)
   } catch (e: any) {
     ElMessage.error(e.message)
     return []
