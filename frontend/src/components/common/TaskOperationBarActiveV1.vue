@@ -8,11 +8,12 @@ import { useTaskStore } from '@renderer/store/UseTaskStore.ts'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore.ts'
 import { isOpInFlight } from '@renderer/composables/useTaskOperations'
 import {computed, Ref, ref, toRaw} from 'vue'
-import { TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
+import type { TaskProgressDTO, TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 
 // props
 const props = defineProps<{
   row: TaskProgressTreeDTO
+  displayProgress?: TaskProgressDTO | null
   buttonClicked: (row: TaskProgressTreeDTO, code: TaskOperationCodeEnum, storeRoles?: string[], includeWorkInfo?: boolean) => void
 }>()
 
@@ -91,19 +92,18 @@ const taskStatusMapping: {
 const taskStore = useTaskStore()
 // 父任务进度信息Store
 const parentTaskStore = useParentTaskStore()
-// 任务状态
 const rowTaskId = computed<number | undefined>(() => props.row.taskProgress?.task?.id)
-const status: Ref<number | undefined | null> = computed(() => {
+const liveProgress = computed(() => {
+  if (props.displayProgress !== undefined) return props.displayProgress
   const taskId = rowTaskId.value
-  if (isNullish(taskId)) return props.row.taskProgress?.task?.status
-  let tempStatus: number | undefined | null
-  if (props.row.hasChildren) {
-    tempStatus = parentTaskStore.getTask(taskId)?.task?.status
-  } else {
-    tempStatus = taskStore.getTask(taskId)?.task?.status
-  }
-  return isNullish(tempStatus) ? props.row.taskProgress?.task?.status : tempStatus
+  if (isNullish(taskId)) return undefined
+  return (props.row.hasChildren ? parentTaskStore : taskStore).getTask(taskId)
 })
+const status: Ref<number | undefined | null> = computed(() =>
+  props.displayProgress !== undefined
+    ? props.displayProgress?.task?.status ?? TaskStatusEnum.CREATED
+    : liveProgress.value?.task?.status ?? props.row.taskProgress?.task?.status
+)
 // 本行操作在途/冷却（防重入守卫）：按钮 loading 反馈「禁止再次操作」
 const opInFlight = computed<boolean>(() => notNullish(rowTaskId.value) && isOpInFlight(rowTaskId.value))
 // 是否为内置任务类型（taskType ∈ 内置任务类型集合，如 share-receive；插件任务不属内置）：无板块概念，
@@ -112,20 +112,16 @@ const isBuiltinTask = computed<boolean>(() => {
   const taskType = props.row.taskProgress?.task?.taskType
   return notNullish(taskType) && BUILTIN_TASK_TYPES.has(taskType)
 })
-// 进度（百分比）。实时值取任务 store；终态任务脱离实时 store 后行内 taskProgress 已同步终值，
-// store 未命中时回落行内值。完成态恒示 100%（与后端 ListStatus 的 Schedule=100 同义）：
-// 瞬时提交路径全程无进度事件，store 与行内皆无终值可算比值
+// 完成态恒示 100%，瞬时完成的任务可能没有中间进度。
 const schedule: Ref<number> = computed<number>((oldValue) => {
   const taskId = props.row.taskProgress?.task?.id
   if (isNullish(taskId)) return isNullish(oldValue) ? 0 : oldValue
   if (status.value === TaskStatusEnum.FINISHED) {
     return 100
   }
-  const tempStatus = props.row.hasChildren
-    ? parentTaskStore.getTask(taskId)
-    : taskStore.getTask(taskId)
-  const finished = notNullish(tempStatus) ? tempStatus.finished : props.row.taskProgress?.finished
-  const total = notNullish(tempStatus) ? tempStatus.total : props.row.taskProgress?.total
+  const progress = liveProgress.value ?? props.row.taskProgress
+  const finished = progress?.finished
+  const total = progress?.total
   if (isNullish(finished) || isNullish(total) || total === 0) {
     return 0
   }
@@ -135,7 +131,7 @@ const schedule: Ref<number> = computed<number>((oldValue) => {
 const scheduleByte: Ref<string> = computed(() => {
   const taskId = props.row.taskProgress?.task?.id
   if (isNullish(taskId)) return '...'
-  const tempStatus = taskStore.getTask(taskId)
+  const tempStatus = props.displayProgress === undefined ? taskStore.getTask(taskId) : props.displayProgress
   if (notNullish(tempStatus)) {
     const finishedBytes = tempStatus.finished
     let finished: string | undefined
@@ -160,7 +156,7 @@ const fractions: Ref<string> = computed(() => {
   if (props.row.hasChildren) {
     const taskId = props.row.taskProgress?.task?.id
     if (isNullish(taskId)) return ''
-    const parentTask = parentTaskStore.getTask(taskId)
+    const parentTask = liveProgress.value
     if (isNullish(parentTask?.total)) {
       return ''
     }

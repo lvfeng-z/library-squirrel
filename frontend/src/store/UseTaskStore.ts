@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { toRaw } from 'vue'
 import { arrayNotEmpty, isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
 import { useNotificationStore } from '@renderer/store/UseNotificationStore.ts'
 import { useReminderStore } from '@renderer/store/UseReminderStore.ts'
@@ -9,10 +10,11 @@ import { copyIgnoreUndefined } from '@renderer/utils/ObjectUtil.ts'
 import { TaskSnapshotItem } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto'
 import { TaskProgressDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
+import { hasTaskListChange, publishTaskListUpdates, updateTaskListProgress } from './TaskListUpdates'
 
 /** 最近移除的任务 ID 缓存有效期（毫秒） */
 const RECENTLY_REMOVED_TTL = 2000
-/** removeTask 延迟移除的等待时间（毫秒），确保 Vue watcher 有时间将 store 中的终态同步到行数据 */
+/** 最近结束的任务保留实时终态的时长（毫秒） */
 const REMOVE_DELAY = 300
 
 /**
@@ -77,14 +79,17 @@ export const useTaskStore = defineStore('task', {
     },
     setTask(taskList: any[]): void {
       const taskStatus: Map<number, TaskStoreObj> = this.tasks
+      const changed = new Set<number>()
       taskList.forEach((raw) => {
         const task = adaptStateEvent(raw)
         if (isNullish(task.task?.id)) {
           throw new Error('UseTaskStore: 赋值任务失败，任务id为空')
         }
         const id = task.task.id
+        if (hasTaskListChange(taskStatus.get(id)?.task, task)) changed.add(id)
         // 取消待执行的延迟移除，防止误删重新创建的任务
         this.cancelPendingRemove(id)
+        this.recentlyRemovedIds.delete(id)
         let notificationId: string | undefined
         // 只有进行中、等待中两种状态才推送到通知Store中
         if (TaskStatusEnum.PROCESSING === task.task.status || TaskStatusEnum.WAITING === task.task.status) {
@@ -93,11 +98,13 @@ export const useTaskStore = defineStore('task', {
         }
         taskStatus.set(id, { task, notificationId })
       })
+      publishTaskListUpdates(this, changed)
     },
     hasTask(taskId: number): boolean {
       return this.tasks.has(taskId)
     },
     updateTask(taskList: any[]): void {
+      const changed = new Set<number>()
       taskList.forEach((raw) => {
         const task = adaptStateEvent(raw)
         if (isNullish(task.task?.id)) {
@@ -114,8 +121,10 @@ export const useTaskStore = defineStore('task', {
           }
           taskStoreObj = { task: createEmptyTaskProgressDTO(), notificationId: undefined }
           this.tasks.set(id, taskStoreObj)
+          changed.add(id)
         }
-        if (task.task.status !== taskStoreObj.task.task?.status) {
+        if (notNullish(task.task.status) && task.task.status !== taskStoreObj.task.task?.status) {
+          changed.add(id)
           // 任务进入终态：通知原地更新为终态并脱离任务 store（清空 notificationId），提醒经聚合通道弹出
           if (notNullish(taskStoreObj.notificationId)) {
             const notifyId = taskStoreObj.notificationId
@@ -145,8 +154,10 @@ export const useTaskStore = defineStore('task', {
           copyIgnoreUndefined(taskStoreObj.task, task)
         }
       })
+      publishTaskListUpdates(this, changed)
     },
     updateTaskSchedule(scheduleDTOList: TaskScheduleDTO[]): void {
+      const changed = new Set<number>()
       scheduleDTOList.forEach((rawData) => {
         const scheduleDTO = rawData instanceof TaskScheduleDTO ? rawData : new TaskScheduleDTO(rawData)
         if (isNullish(scheduleDTO.id)) {
@@ -155,12 +166,7 @@ export const useTaskStore = defineStore('task', {
         const taskStoreObj = this.tasks.get(scheduleDTO.id)
         const task = taskStoreObj?.task
         if (notNullish(task)) {
-          if (notNullish(scheduleDTO.total)) {
-            task.total = scheduleDTO.total
-          }
-          if (notNullish(scheduleDTO.finished)) {
-            task.finished = scheduleDTO.finished
-          }
+          if (updateTaskListProgress(task, scheduleDTO)) changed.add(scheduleDTO.id)
           // 同步通知中心的进度（仅活跃通知；终态通知已脱离、notificationId 为空故跳过）
           if (notNullish(taskStoreObj?.notificationId)) {
             useNotificationStore().update(taskStoreObj.notificationId, {
@@ -169,28 +175,28 @@ export const useTaskStore = defineStore('task', {
           }
         }
       })
+      publishTaskListUpdates(this, changed)
     },
     removeTask(ids: number[]) {
       if (arrayNotEmpty(ids)) {
-        ids.forEach((id) => {
-          // 若已有待执行的延迟移除，先清除（避免重复定时器）
-          this.cancelPendingRemove(id)
-          // 不立即删除，而是设置延迟定时器，让 Vue watcher 有时间将 store 中的终态同步到行数据
-          const timer = setTimeout(() => {
-            this.pendingRemoveTimers.delete(id)
-            const taskStoreObj = this.tasks.get(id)
-            if (notNullish(taskStoreObj?.notificationId)) {
-              useNotificationStore().remove(taskStoreObj.notificationId)
-            }
-            this.tasks.delete(id)
-            this.taskTypes.delete(id)
-            // 记录到最近移除集合，防止并发事件重新创建幽灵条目
-            this.recentlyRemovedIds.add(id)
-            setTimeout(() => this.recentlyRemovedIds.delete(id), RECENTLY_REMOVED_TTL)
-          }, REMOVE_DELAY)
-          this.pendingRemoveTimers.set(id, timer)
-        })
+        const pending = new Set(ids.filter((id) => this.scheduleRemove(id, true)))
+        publishTaskListUpdates(this, pending)
       }
+    },
+    scheduleRemove(id: number, deleteTaskType: boolean): boolean {
+      if (this.pendingRemoveTimers.has(id) || this.recentlyRemovedIds.has(id)) return false
+      const timer = setTimeout(() => {
+        this.pendingRemoveTimers.delete(id)
+        const notificationId = this.tasks.get(id)?.notificationId
+        if (notNullish(notificationId)) useNotificationStore().remove(notificationId)
+        const deleted = this.tasks.delete(id)
+        if (deleteTaskType) this.taskTypes.delete(id)
+        this.recentlyRemovedIds.add(id)
+        setTimeout(() => this.recentlyRemovedIds.delete(id), RECENTLY_REMOVED_TTL)
+        if (deleted) publishTaskListUpdates(this, new Set([id]))
+      }, REMOVE_DELAY)
+      this.pendingRemoveTimers.set(id, timer)
+      return true
     },
     /** 取消指定任务的延迟移除定时器 */
     cancelPendingRemove(taskId: number) {
@@ -202,18 +208,16 @@ export const useTaskStore = defineStore('task', {
     },
     /**
      * 从快照加载任务状态（快照模式使用）。带迁移检测：对比替换前状态决定通知去留与终态提醒。
-     * 1. 记录替换前各任务状态与通知引用（diff 基线），清空定时器
+     * 1. 记录替换前各任务状态与通知引用
      * 2. 写入实时快照：活跃→活跃原地刷新进度；活跃→终态转终态保留并提醒
      * 3. 补充移除缓冲区：同样检测活跃→终态迁移；设置延迟移除定时器
      * 4. 收尾：撤下既未续用也未转终态保留的旧活跃通知（暂停/中间态/快照缺员）
      */
     loadSnapshot(liveItems: (TaskSnapshotItem | null)[], removedItems: (TaskSnapshotItem | null)[]): void {
-      // 1. diff 基线与定时器清理
-      this.pendingRemoveTimers.forEach((timer) => clearTimeout(timer))
-      this.pendingRemoveTimers.clear()
-      const previous = new Map<number, { status: number | undefined; notificationId: string | undefined }>()
-      this.tasks.forEach((obj, id) => previous.set(id, { status: obj.task.task?.status, notificationId: obj.notificationId }))
-      this.tasks.clear()
+      const previous = toRaw(this.tasks)
+      const next = new Map<number, TaskStoreObj>()
+      const changed = new Set<number>()
+      const removedIds = new Set(removedItems.filter(notNullish).map((item) => item.id))
 
       const notificationStore = useNotificationStore()
       // 本轮转终态而保留的通知 id（收尾撤下判定时豁免）
@@ -249,8 +253,12 @@ export const useTaskStore = defineStore('task', {
 
       // 2. 实时快照
       liveItems.filter(notNullish).forEach((item) => {
+        if (removedIds.has(item.id)) return
+        this.cancelPendingRemove(item.id)
+        this.recentlyRemovedIds.delete(item.id)
         const taskDTO = buildTaskProgressDTO(item)
         const prev = previous.get(item.id)
+        if (hasTaskListChange(prev?.task, taskDTO)) changed.add(item.id)
         const outcome = terminalOutcome(taskDTO.task?.status)
         let notificationId: string | undefined
         if (isActiveStatus(taskDTO.task?.status)) {
@@ -264,49 +272,53 @@ export const useTaskStore = defineStore('task', {
             // 新出现的活跃任务：建通知
             notificationId = notificationStore.add(buildTaskNotification(taskDTO, this.taskTypes.get(item.id)))
           }
-        } else if (notNullish(outcome) && notNullish(prev) && isNullish(terminalOutcome(prev.status))) {
+        } else if (notNullish(outcome) && notNullish(prev) && isNullish(terminalOutcome(prev.task.task?.status))) {
           // 中间态（活跃/待确认/暂停等）→终态：转终态保留并脱离 + 提醒。
           // prev 已终态 = 此前快照已处理过该迁移，跳过避免重复提醒；
           // prev 缺席 = 跨会话装载的历史终态子任务（用户 Start 会连历史终态子任务一起载入 taskMap），不提醒
           handleTerminalTransition(taskDTO, prev.notificationId, outcome)
         }
         // 其余（未见/已终态/暂停等中间态）：不新建通知，既有活跃通知由第 4 步收尾统一撤下
-        this.tasks.set(item.id, { task: taskDTO, notificationId })
+        next.set(item.id, { task: taskDTO, notificationId })
       })
 
       // 3. 移除缓冲区
       removedItems.filter(notNullish).forEach((item) => {
+        if (next.has(item.id) || this.recentlyRemovedIds.has(item.id)) return
         const taskDTO = buildTaskProgressDTO(item)
         const prev = previous.get(item.id)
+        if (hasTaskListChange(prev?.task, taskDTO)) changed.add(item.id)
         const outcome = terminalOutcome(taskDTO.task?.status)
         // prev 缺席 = 任务活跃期整体落在后端快照防抖窗口内（前端从未见过活跃态，如确认替换后即刻失败）；
         // prev 为中间态（待确认/暂停等）同理未处理过迁移。移除缓冲条目必为本会话新近终态
         // （PushTaskRemove 仅由任务终止/停止清理触发，跨会话旧终态不进快照），故均提醒并补终态条目；
         // prev 已终态 = 实时快照分支已处理过该迁移，跳过避免重复提醒
-        if (notNullish(outcome) && !(notNullish(prev) && notNullish(terminalOutcome(prev.status)))) {
+        if (notNullish(outcome) && isNullish(terminalOutcome(prev?.task.task?.status))) {
           handleTerminalTransition(taskDTO, prev?.notificationId, outcome)
         }
-        this.tasks.set(item.id, { task: taskDTO, notificationId: undefined })
-        // 延迟移除
-        const timer = setTimeout(() => {
-          this.pendingRemoveTimers.delete(item.id)
-          this.tasks.delete(item.id)
-          this.recentlyRemovedIds.add(item.id)
-          setTimeout(() => this.recentlyRemovedIds.delete(item.id), RECENTLY_REMOVED_TTL)
-        }, REMOVE_DELAY)
-        this.pendingRemoveTimers.set(item.id, timer)
+        next.set(item.id, { task: taskDTO, notificationId: undefined })
+        this.scheduleRemove(item.id, false)
       })
 
       // 4. 收尾撤下：未被续用（活跃→活跃）也未转终态保留的旧活跃通知
       previous.forEach((prev, id) => {
+        if (!next.has(id)) {
+          if (this.pendingRemoveTimers.has(id)) {
+            next.set(id, prev)
+          } else {
+            changed.add(id)
+          }
+        }
         if (
           notNullish(prev.notificationId) &&
           !retainedIds.has(prev.notificationId) &&
-          this.tasks.get(id)?.notificationId !== prev.notificationId
+          next.get(id)?.notificationId !== prev.notificationId
         ) {
           notificationStore.remove(prev.notificationId)
         }
       })
+      this.tasks = next
+      publishTaskListUpdates(this, changed)
     }
   }
 })

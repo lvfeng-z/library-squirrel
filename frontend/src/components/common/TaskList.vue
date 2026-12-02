@@ -12,8 +12,9 @@ import { getNodeByPath } from '@renderer/utils/TreeUtil.ts'
 import { siteQuerySelectItemPageBySiteName } from '@renderer/apis/http'
 import { useTaskStore } from '@renderer/store/UseTaskStore.ts'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore.ts'
+import { subscribeTaskListUpdates, updateTaskListProgress } from '@renderer/store/TaskListUpdates'
 import { useTaskOperations } from '@renderer/composables/useTaskOperations'
-import { TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
+import { TaskProgressDTO, TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 import { TaskQueryDTO } from '@bindings/github.com/library-squirrel/backend/task/models'
 import { SortOrder } from '@bindings/github.com/library-squirrel/backend/base/query/models'
 import { Page } from '@bindings/github.com/library-squirrel/backend/base/model'
@@ -72,7 +73,6 @@ const taskSearchParams: Ref<TaskQueryDTO> = ref(new TaskQueryDTO())
 const sort: Ref<{ prop: string; order: 'ascending' | 'descending' | null }> = ref({ prop: '', order: null })
 const taskStore = useTaskStore()
 const parentTaskStore = useParentTaskStore()
-const invalidStatus = -1
 
 // 构建 query：搜索参数 + 排序字段 + 创建/更新时间默认降序（深拷贝避免污染搜索参数）
 function buildQuery(): TaskQueryDTO {
@@ -93,13 +93,19 @@ function buildQuery(): TaskQueryDTO {
 async function wrappedSearch(p: Page<TaskProgressTreeDTO>): Promise<Page<TaskProgressTreeDTO> | undefined> {
   return props.search(p, buildQuery())
 }
+
+const wrappedLoad = props.treeLoad && (async (row: TaskProgressTreeDTO) => {
+  const children = await props.treeLoad!(row)
+  syncRows(children)
+  return children
+})
 // 按 taskId 在当前数据树中定位行
 function findRowByTaskId(taskId: number): TaskProgressTreeDTO | undefined {
   return getNodeByPath(
     data.value,
     taskId,
-    (task) => task.taskProgress?.task?.id,
-    (task) => task.children as TaskProgressTreeDTO[]
+    (task) => task?.taskProgress?.task?.id,
+    (task) => task?.children as TaskProgressTreeDTO[]
   )
 }
 // 时间戳格式化
@@ -109,19 +115,10 @@ function formatDatetime(timestamp: number | null | undefined): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
-// 取行状态：优先 store 实时状态，回退行数据自带状态
-function getStatus(row: TaskProgressTreeDTO): number {
-  const taskId = row.taskProgress?.task?.id
-  // proto3 TaskDTO.Status 用 json omitempty,Created(0=默认值)被序列化省略→前端读到 undefined;
-  // 字段缺失视为 Created(0),避免回退 invalidStatus(-1) 误显"失败"
-  const rowStatus = row.taskProgress?.task?.status ?? TaskStatusEnum.CREATED
-  if (isNullish(taskId)) return rowStatus ?? invalidStatus
-  const storeStatus = (row.hasChildren ? parentTaskStore : taskStore).getTask(taskId)?.task?.status
-  return storeStatus ?? rowStatus ?? invalidStatus
-}
 // 状态别名 key（颜色与文案由 StatusRegistry + 主题令牌驱动）
 function getStatusKey(row: TaskProgressTreeDTO): string {
-  return taskStatusToKey(getStatus(row))
+  // proto3 省略默认值 0，缺省状态视为已创建。
+  return taskStatusToKey(row.taskProgress?.task?.status ?? TaskStatusEnum.CREATED)
 }
 // 内置任务类型（taskType ∈ 内置任务类型集合）：名称列前置类型标签；插件任务不显示标签
 function isBuiltinTaskType(row: TaskProgressTreeDTO): boolean {
@@ -154,53 +151,40 @@ const handleOperationButtonClicked = buildOperationHandler({
   onDeleted: () => doSearch()
 })
 
-// 监听子任务 store：把实时 status/total/finished 同步到当前数据树对应行
-const unwatchTaskStore = watch(
-  () => taskStore.tasks,
-  (tasks) => {
-    tasks.forEach((storeObj, taskId) => {
-      const row = findRowByTaskId(taskId)
-      if (notNullish(row?.taskProgress) && notNullish(storeObj.task)) {
-        if (notNullish(storeObj.task.task?.status) && row!.taskProgress!.task?.status !== storeObj.task.task.status) {
-          row!.taskProgress!.task!.status = storeObj.task.task.status
-        }
-        if (notNullish(storeObj.task.total)) {
-          row!.taskProgress!.total = storeObj.task.total
-        }
-        if (notNullish(storeObj.task.finished)) {
-          row!.taskProgress!.finished = storeObj.task.finished
-        }
-      }
-    })
-  },
-  { deep: true }
-)
+function syncRow(row: TaskProgressTreeDTO, live: TaskProgressDTO | undefined): void {
+  const progress = row.taskProgress
+  if (isNullish(progress) || isNullish(live)) return
+  const status = live.task?.status
+  if (notNullish(progress.task) && notNullish(status) && progress.task.status !== status) {
+    progress.task.status = status
+  }
+  updateTaskListProgress(progress, live)
+}
 
-// 监听父任务 store：同上，针对父任务行
-const unwatchParentTaskStore = watch(
-  () => parentTaskStore.parentTasks,
-  (parentTasks) => {
-    parentTasks.forEach((storeTask, taskId) => {
-      const row = findRowByTaskId(taskId)
-      if (notNullish(row?.taskProgress)) {
-        if (notNullish(storeTask.task?.status) && row!.taskProgress!.task?.status !== storeTask.task.status) {
-          row!.taskProgress!.task!.status = storeTask.task.status
-        }
-        if (notNullish(storeTask.total)) {
-          row!.taskProgress!.total = storeTask.total
-        }
-        if (notNullish(storeTask.finished)) {
-          row!.taskProgress!.finished = storeTask.finished
-        }
-      }
-    })
-  },
-  { deep: true }
-)
+function syncRows(rows: (TaskProgressTreeDTO | null)[]): void {
+  for (const row of rows) {
+    if (isNullish(row)) continue
+    const id = row.taskProgress?.task?.id
+    if (notNullish(id)) syncRow(row, (row.hasChildren ? parentTaskStore : taskStore).getTask(id))
+    if (row.children) syncRows(row.children)
+  }
+}
+
+function syncChangedRows(ids: ReadonlySet<number>, isParent: boolean): void {
+  const store = isParent ? parentTaskStore : taskStore
+  for (const id of ids) {
+    const row = findRowByTaskId(id)
+    if (row && Boolean(row.hasChildren) === isParent) syncRow(row, store.getTask(id))
+  }
+}
+
+watch(data, syncRows, { immediate: true, flush: 'sync' })
+const unsubscribeTaskStore = subscribeTaskListUpdates(taskStore, (ids) => syncChangedRows(ids, false))
+const unsubscribeParentTaskStore = subscribeTaskListUpdates(parentTaskStore, (ids) => syncChangedRows(ids, true))
 
 onUnmounted(() => {
-  unwatchTaskStore()
-  unwatchParentTaskStore()
+  unsubscribeTaskStore()
+  unsubscribeParentTaskStore()
 })
 </script>
 
@@ -217,7 +201,7 @@ onUnmounted(() => {
     data-key="taskProgress.task.id"
     :row-class-name="rowClassName"
     :tree-lazy="treeLazy"
-    :tree-load="treeLoad"
+    :tree-load="wrappedLoad"
     :tree-data="treeData"
     :page-sizes="pageSizes"
     :toolbar-background="toolbarBackground"
@@ -371,6 +355,7 @@ onUnmounted(() => {
       <template #default="{ row }">
         <task-operation-bar-active
           :row="row"
+          :display-progress="row.taskProgress ?? null"
           :button-clicked="handleOperationButtonClicked"
         />
       </template>
