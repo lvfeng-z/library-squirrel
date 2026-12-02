@@ -37,6 +37,50 @@ func statusOrNull(t *testing.T, db *gorm.DB, id int64) sql.NullInt64 {
 	return st
 }
 
+func TestListParentSummaries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("内存 SQLite 依赖 CGO")
+	}
+	db, err := migration.OpenTestDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := NewRepository(db, nil, nil)
+	ctx := context.Background()
+	rows := []*entity.Task{
+		newRefreshTaskRow(1, 0, true, TaskStatusCreated),
+		newRefreshTaskRow(2, 1, false, TaskStatusFinished),
+		newRefreshTaskRow(3, 1, false, TaskStatusCreated), // 未执行的跳过任务保留 Created
+		newRefreshTaskRow(4, 0, true, TaskStatusCreated),
+		newRefreshTaskRow(5, 4, false, TaskStatusPaused),
+		newRefreshTaskRow(6, 4, false, TaskStatusFinished),
+		newRefreshTaskRow(7, 0, true, TaskStatusCreated),
+		newRefreshTaskRow(8, 7, false, TaskStatusFinished),
+		newRefreshTaskRow(9, 0, true, TaskStatusCreated),
+		newRefreshTaskRow(10, 9, false, TaskStatusFailed),
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64]ParentTaskSummary{
+		1: {ID: 1, Status: TaskStatusPartlyFinished, Total: 2, Finished: 1},
+		4: {ID: 4, Status: TaskStatusPaused, Total: 2, Finished: 1},
+		7: {ID: 7, Status: TaskStatusFinished, Total: 1, Finished: 1},
+	}
+	got, err := repo.ListParentSummaries(ctx, []int64{1, 4, 7, 2, 42})
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("父任务汇总数量不符: %v, %v", got, err)
+	}
+	for _, summary := range got {
+		if want[summary.ID] != summary {
+			t.Errorf("父任务汇总不符: got %+v, want %+v", summary, want[summary.ID])
+		}
+		if st := statusOrNull(t, db, summary.ID); !st.Valid || TaskStatusEnum(st.Int64) != TaskStatusCreated {
+			t.Errorf("只读汇总改变了父任务状态: %d, %+v", summary.ID, st)
+		}
+	}
+}
+
 // TestRefreshTaskStatusLeafNoop 叶子/独立任务无子行：刷新为无操作（0 行受影响、
 // 状态原样），不得因聚合分支退化（0 完成=0 总数）被标 Finished 假完成
 func TestRefreshTaskStatusLeafNoop(t *testing.T) {

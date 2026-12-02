@@ -178,6 +178,40 @@ func (r *TaskRepository) RefreshTaskStatus(ctx context.Context, taskId int64) (i
 	return result.RowsAffected, nil
 }
 
+// ListParentSummaries 按父任务及子任务状态计数，只返回指定 ID 中有子任务的父任务。
+func (r *TaskRepository) ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error) {
+	summaries := make([]ParentTaskSummary, 0, len(ids))
+	if len(ids) == 0 {
+		return summaries, nil
+	}
+	var grouped []struct {
+		ID     int64
+		Status TaskStatusEnum
+		Count  int64
+	}
+	err := r.dbFromCtx(ctx).WithContext(ctx).Table("task AS child").
+		Joins("JOIN task AS parent ON parent.id = child.pid AND parent.has_child = 1").
+		Where("child.pid IN ?", ids).
+		Select("child.pid AS id, child.status, COUNT(*) AS count").
+		Group("child.pid, child.status").Scan(&grouped).Error
+	if err != nil {
+		return nil, err
+	}
+	countsByID := make(map[int64]*ChildTaskCounts, len(ids))
+	for _, group := range grouped {
+		counts := countsByID[group.ID]
+		if counts == nil {
+			counts = &ChildTaskCounts{}
+			countsByID[group.ID] = counts
+		}
+		counts.Add(group.Status, group.Count)
+	}
+	for id, counts := range countsByID {
+		summaries = append(summaries, counts.Summary(id))
+	}
+	return summaries, nil
+}
+
 // SetTaskTreeStatus 设置任务树状态（同时清除 error_message）
 func (r *TaskRepository) SetTaskTreeStatus(ctx context.Context, taskIds []int64, status TaskStatusEnum, includeStatus ...TaskStatusEnum) (int64, error) {
 	if len(taskIds) == 0 {
@@ -502,7 +536,7 @@ func (r *TaskRepository) ListSchedule(ctx context.Context, ids []int64) ([]*doma
 
 // deleteIDShardSize SQLite 绑定变量分片批大小：SQLITE_MAX_VARIABLE_NUMBER=32766（mattn/go-sqlite3
 // 内置 SQLite ≥3.32 默认值），大选择集删除链的全 id IN 列表（如 6.8 万子行级）超限即报
-//「too many SQL variables」整链失败（净室 C 清理实测：resource 引用清理与领域行删除双双超限）。
+// 「too many SQL variables」整链失败（净室 C 清理实测：resource 引用清理与领域行删除双双超限）。
 // 4000/批留足余量（清引用子查询 id/pid 双列表 = 批×2 参数，8000 仍远低于上限），且分片只改
 // 语句粒度、不改事务边界——dbFromCtx 纪律与调用方单事务语义不变。包级变量供单测注入缩值
 var deleteIDShardSize = 4000

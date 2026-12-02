@@ -3,12 +3,13 @@ import SlotSearchTable from './SlotSearchTable.vue'
 import StatusTag from './StatusTag.vue'
 import TaskOperationBarActive from './TaskOperationBarActiveV1.vue'
 import AutoLoadSelect from './AutoLoadSelect.vue'
-import { onUnmounted, Ref, ref, toRaw, watch } from 'vue'
+import { onActivated, onDeactivated, onMounted, onUnmounted, Ref, ref, toRaw, watch } from 'vue'
 import { TaskStatusEnum } from '@renderer/constants/TaskStatusEnum.ts'
 import { taskStatusToKey } from '@renderer/constants/StatusRegistry'
 import { BUILTIN_TASK_TYPES } from '@renderer/constants/builtinTaskType.ts'
 import { isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
 import { siteQuerySelectItemPageBySiteName } from '@renderer/apis/http'
+import { taskListParentSummaries } from '@renderer/apis/http/wrappers/task'
 import { useTaskStore } from '@renderer/store/UseTaskStore.ts'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore.ts'
 import { subscribeTaskListUpdates, updateTaskListProgress } from '@renderer/store/TaskListUpdates'
@@ -90,7 +91,11 @@ function buildQuery(): TaskQueryDTO {
 }
 // 包装搜索：内部构建 query 后交调用方提供的接口
 function wrappedSearch(p: Page<TaskProgressTreeDTO>): Promise<Page<TaskProgressTreeDTO> | undefined> {
-  return prepareRows(() => props.search(p, buildQuery()), (result) => result?.data ?? [])
+  return prepareRows(async () => {
+    const result = await props.search(p, buildQuery())
+    if (result?.data) await restoreParentSummaries(result.data)
+    return result
+  }, (result) => result?.data ?? [])
 }
 
 const wrappedLoad = props.treeLoad && ((row: TaskProgressTreeDTO) =>
@@ -142,6 +147,17 @@ type RowDisplay = Pick<TaskProgressDTO, 'total' | 'finished'> & { task?: { statu
 const rowsById = new Map<number, TaskProgressTreeDTO>()
 const childrenByParent = new Map<TaskProgressTreeDTO, TaskProgressTreeDTO[]>()
 const pendingQueries = new Set<Map<number, RowDisplay>>()
+const pendingRows = new Map<number, { row: TaskProgressTreeDTO; display: RowDisplay }>()
+let frame: number | undefined
+let isDeactivated = false
+
+function mergeDisplay(previous: RowDisplay | undefined, live: RowDisplay): RowDisplay {
+  return {
+    task: { status: live.task?.status ?? previous?.task?.status },
+    total: live.total ?? previous?.total ?? null,
+    finished: live.finished ?? previous?.finished ?? null
+  }
+}
 
 function syncRow(row: TaskProgressTreeDTO, live: RowDisplay | undefined): void {
   const progress = row.taskProgress
@@ -162,11 +178,25 @@ function visitRows(rows: (TaskProgressTreeDTO | null)[], visit: (id: number, row
   }
 }
 
+async function restoreParentSummaries(rows: (TaskProgressTreeDTO | null)[]): Promise<void> {
+  const parents = new Map<number, TaskProgressTreeDTO>()
+  visitRows(rows, (id, row) => {
+    if (row.hasChildren && !parentTaskStore.getTask(id)) parents.set(id, row)
+  })
+  if (parents.size === 0) return
+  const { data: summaries } = await taskListParentSummaries([...parents.keys()])
+  for (const summary of summaries ?? []) {
+    const row = parents.get(summary.id)
+    if (row) syncRow(row, { ...summary, task: { status: summary.status } })
+  }
+}
+
 async function prepareRows<Result>(
   query: () => Promise<Result>,
   getRows: (result: Result) => (TaskProgressTreeDTO | null)[]
 ): Promise<Result> {
   const changes = new Map<number, RowDisplay>()
+  for (const [id, { display }] of pendingRows) changes.set(id, display)
   pendingQueries.add(changes)
   try {
     const result = await query()
@@ -198,27 +228,63 @@ function syncChangedRows(ids: ReadonlySet<number>, isParent: boolean): void {
     const live = store.getTask(id)
     if (!live) continue
     const row = rowsById.get(id)
-    if (row && Boolean(row.hasChildren) === isParent) syncRow(row, live)
+    if (row && Boolean(row.hasChildren) === isParent) {
+      const pending = pendingRows.get(id)
+      const previous = pending?.row === row ? pending.display : undefined
+      pendingRows.set(id, { row, display: mergeDisplay(previous, live) })
+    }
     for (const changes of pendingQueries) {
-      const previous = changes.get(id)
-      changes.set(id, {
-        task: { status: live.task?.status ?? previous?.task?.status },
-        total: live.total ?? previous?.total ?? null,
-        finished: live.finished ?? previous?.finished ?? null
-      })
+      changes.set(id, mergeDisplay(changes.get(id), live))
     }
   }
+  scheduleFrame()
+}
+
+function scheduleFrame(): void {
+  if (notNullish(frame) || isDeactivated || document.hidden || pendingRows.size === 0) return
+  frame = requestAnimationFrame(() => {
+    frame = undefined
+    const updates = [...pendingRows]
+    pendingRows.clear()
+    for (const [id, { row, display }] of updates) {
+      if (rowsById.get(id) === row) syncRow(row, display)
+    }
+  })
+}
+
+function handleVisibilityChange(): void {
+  if (isDeactivated || document.hidden) {
+    if (notNullish(frame)) cancelAnimationFrame(frame)
+    frame = undefined
+    return
+  }
+  doSearch()
+  scheduleFrame()
 }
 
 watch(data, (rows) => {
   rowsById.clear()
   childrenByParent.clear()
+  pendingRows.clear()
   registerRows(rows)
 }, { immediate: true, flush: 'sync' })
 const unsubscribeTaskStore = subscribeTaskListUpdates(taskStore, (ids) => syncChangedRows(ids, false))
 const unsubscribeParentTaskStore = subscribeTaskListUpdates(parentTaskStore, (ids) => syncChangedRows(ids, true))
 
+onMounted(() => document.addEventListener('visibilitychange', handleVisibilityChange))
+onDeactivated(() => {
+  isDeactivated = true
+  handleVisibilityChange()
+})
+onActivated(() => {
+  if (!isDeactivated) return
+  isDeactivated = false
+  if (!document.hidden) handleVisibilityChange()
+})
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (notNullish(frame)) cancelAnimationFrame(frame)
+  pendingRows.clear()
   unsubscribeTaskStore()
   unsubscribeParentTaskStore()
   rowsById.clear()

@@ -48,15 +48,16 @@ type StatusUpdate struct {
 type TaskStatusEnum int
 
 const (
-	TaskStatusCreated        TaskStatusEnum = 0
-	TaskStatusWaiting        TaskStatusEnum = 1
-	TaskStatusProcessing     TaskStatusEnum = 2
-	TaskStatusPausing        TaskStatusEnum = 3
-	TaskStatusPaused         TaskStatusEnum = 4
-	TaskStatusStopping       TaskStatusEnum = 5
-	TaskStatusFinished       TaskStatusEnum = 6
-	TaskStatusFailed         TaskStatusEnum = 7
-	TaskStatusPartlyFinished TaskStatusEnum = 8
+	TaskStatusCreated         TaskStatusEnum = 0
+	TaskStatusWaiting         TaskStatusEnum = 1
+	TaskStatusProcessing      TaskStatusEnum = 2
+	TaskStatusPausing         TaskStatusEnum = 3
+	TaskStatusPaused          TaskStatusEnum = 4
+	TaskStatusStopping        TaskStatusEnum = 5
+	TaskStatusFinished        TaskStatusEnum = 6
+	TaskStatusFailed          TaskStatusEnum = 7
+	TaskStatusPartlyFinished  TaskStatusEnum = 8
+	TaskStatusWaitingForInput TaskStatusEnum = 9
 )
 
 // MemoryStateProvider 内存任务状态提供者接口
@@ -102,6 +103,7 @@ type Repository interface {
 	QueryParentPage(ctx context.Context, opt *database.PageOption) (*model.Page[entity.Task], error)
 	// RefreshTaskStatus 刷新父任务状态（按子任务状态聚合；叶子/独立任务无子行，无操作）
 	RefreshTaskStatus(ctx context.Context, taskId int64) (int64, error)
+	ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error)
 	// ListTaskTree 获取任务树列表（核心行圈定 + 领域行双查组装）
 	ListTaskTree(ctx context.Context, taskIds []int64, includeStatus ...TaskStatusEnum) (*TaskTreeRows, error)
 	// SetTaskTreeStatus 设置任务树状态
@@ -479,6 +481,11 @@ func (s *Service) pairWithWorkTasks(ctx context.Context, page *model.Page[entity
 // RefreshTaskStatus 刷新父任务状态（按子任务状态聚合；叶子/独立任务无子行，无操作）
 func (s *Service) RefreshTaskStatus(ctx context.Context, taskId int64) (int64, error) {
 	return s.repo.RefreshTaskStatus(ctx, taskId)
+}
+
+// ListParentSummaries 按指定父任务 ID 从持久化子任务恢复显示状态。
+func (s *Service) ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error) {
+	return s.repo.ListParentSummaries(ctx, ids)
 }
 
 // SetTreeStatus 设置任务树状态

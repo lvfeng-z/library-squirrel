@@ -88,6 +88,11 @@ func (h *Handler) CreateTaskByURL(ctx context.Context, req *CreateTaskByURLReque
 
 // ========== 查询操作 ==========
 
+// ListParentSummaries 按子任务汇总指定父任务的状态与完成数。
+func (h *Handler) ListParentSummaries(ctx context.Context, ids []int64) *model.ApiResponse[[]ParentTaskSummary] {
+	return model.HandleResult(h.svc.ListParentSummaries(ctx, ids))
+}
+
 // GetById 根据ID获取（核心行 + 作品任务领域行组装）
 func (h *Handler) GetById(ctx context.Context, id int64) *model.ApiResponse[*sdkdto.TaskDTO] {
 	task, workTask, err := h.svc.GetById(ctx, id)

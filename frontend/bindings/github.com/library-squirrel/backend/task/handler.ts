@@ -75,11 +75,20 @@ export function ListChildrenTask(pid: number): $CancellablePromise<model$0.ApiRe
 }
 
 /**
+ * ListParentSummaries 按子任务汇总指定父任务的状态与完成数。
+ */
+export function ListParentSummaries(ids: number[]): $CancellablePromise<model$0.ApiResponse<$models.ParentTaskSummary[]> | null> {
+    return $Call.ByID(562557804, ids).then(($result: any) => {
+        return $$createType18($result);
+    });
+}
+
+/**
  * ListSchedule 查询任务进度列表
  */
 export function ListSchedule(ids: number[]): $CancellablePromise<model$0.ApiResponse<(dto$0.TaskProgressDTO | null)[]> | null> {
     return $Call.ByID(942711309, ids).then(($result: any) => {
-        return $$createType19($result);
+        return $$createType23($result);
     });
 }
 
@@ -88,7 +97,7 @@ export function ListSchedule(ids: number[]): $CancellablePromise<model$0.ApiResp
  */
 export function ListStatus(ids: number[]): $CancellablePromise<model$0.ApiResponse<(dto$0.TaskProgressDTO | null)[]> | null> {
     return $Call.ByID(2000588226, ids).then(($result: any) => {
-        return $$createType19($result);
+        return $$createType23($result);
     });
 }
 
@@ -115,7 +124,7 @@ export function ListTasksBySiteAndSiteWorkID(siteId: number, siteWorkId: string)
  */
 export function QueryChildrenTaskPage(page: model$0.Page<dto$0.TaskProgressTreeDTO> | null, query: $models.TaskQueryDTO): $CancellablePromise<model$0.ApiResponse<model$0.Page<dto$0.TaskProgressTreeDTO> | null> | null> {
     return $Call.ByID(3947322705, page, query).then(($result: any) => {
-        return $$createType24($result);
+        return $$createType28($result);
     });
 }
 
@@ -124,7 +133,7 @@ export function QueryChildrenTaskPage(page: model$0.Page<dto$0.TaskProgressTreeD
  */
 export function QueryPage(page: model$0.Page<dto$1.TaskDTO> | null, query: $models.TaskQueryDTO): $CancellablePromise<model$0.ApiResponse<model$0.Page<dto$1.TaskDTO> | null> | null> {
     return $Call.ByID(3645679767, page, query).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType32($result);
     });
 }
 
@@ -133,7 +142,7 @@ export function QueryPage(page: model$0.Page<dto$1.TaskDTO> | null, query: $mode
  */
 export function QueryParentPage(page: model$0.Page<dto$0.TaskProgressTreeDTO> | null, query: $models.TaskQueryDTO): $CancellablePromise<model$0.ApiResponse<model$0.Page<dto$0.TaskProgressTreeDTO> | null> | null> {
     return $Call.ByID(1699904239, page, query).then(($result: any) => {
-        return $$createType24($result);
+        return $$createType28($result);
     });
 }
 
@@ -142,7 +151,7 @@ export function QueryParentPage(page: model$0.Page<dto$0.TaskProgressTreeDTO> | 
  */
 export function QueryTreeDataPage(page: model$0.Page<dto$1.TaskDTO> | null, query: $models.TaskQueryDTO): $CancellablePromise<model$0.ApiResponse<dto$0.TreeDataPageDTO | null> | null> {
     return $Call.ByID(422597295, page, query).then(($result: any) => {
-        return $$createType32($result);
+        return $$createType36($result);
     });
 }
 
@@ -198,21 +207,25 @@ const $$createType11 = $Create.Nullable($$createType10);
 const $$createType12 = $Create.Array($$createType9);
 const $$createType13 = model$0.ApiResponse.createFrom($$createType12);
 const $$createType14 = $Create.Nullable($$createType13);
-const $$createType15 = dto$0.TaskProgressDTO.createFrom;
-const $$createType16 = $Create.Nullable($$createType15);
-const $$createType17 = $Create.Array($$createType16);
-const $$createType18 = model$0.ApiResponse.createFrom($$createType17);
-const $$createType19 = $Create.Nullable($$createType18);
-const $$createType20 = dto$0.TaskProgressTreeDTO.createFrom;
-const $$createType21 = model$0.Page.createFrom($$createType20);
-const $$createType22 = $Create.Nullable($$createType21);
-const $$createType23 = model$0.ApiResponse.createFrom($$createType22);
-const $$createType24 = $Create.Nullable($$createType23);
-const $$createType25 = model$0.Page.createFrom($$createType8);
+const $$createType15 = $models.ParentTaskSummary.createFrom;
+const $$createType16 = $Create.Array($$createType15);
+const $$createType17 = model$0.ApiResponse.createFrom($$createType16);
+const $$createType18 = $Create.Nullable($$createType17);
+const $$createType19 = dto$0.TaskProgressDTO.createFrom;
+const $$createType20 = $Create.Nullable($$createType19);
+const $$createType21 = $Create.Array($$createType20);
+const $$createType22 = model$0.ApiResponse.createFrom($$createType21);
+const $$createType23 = $Create.Nullable($$createType22);
+const $$createType24 = dto$0.TaskProgressTreeDTO.createFrom;
+const $$createType25 = model$0.Page.createFrom($$createType24);
 const $$createType26 = $Create.Nullable($$createType25);
 const $$createType27 = model$0.ApiResponse.createFrom($$createType26);
 const $$createType28 = $Create.Nullable($$createType27);
-const $$createType29 = dto$0.TreeDataPageDTO.createFrom;
+const $$createType29 = model$0.Page.createFrom($$createType8);
 const $$createType30 = $Create.Nullable($$createType29);
 const $$createType31 = model$0.ApiResponse.createFrom($$createType30);
 const $$createType32 = $Create.Nullable($$createType31);
+const $$createType33 = dto$0.TreeDataPageDTO.createFrom;
+const $$createType34 = $Create.Nullable($$createType33);
+const $$createType35 = model$0.ApiResponse.createFrom($$createType34);
+const $$createType36 = $Create.Nullable($$createType35);

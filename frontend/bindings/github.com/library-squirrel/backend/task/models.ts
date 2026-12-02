@@ -105,6 +105,42 @@ export class CreateTaskByURLResponse {
 }
 
 /**
+ * ParentTaskSummary 是根据子任务汇总的父任务显示状态。
+ */
+export class ParentTaskSummary {
+    "id": number;
+    "status": TaskStatusEnum;
+    "total": number;
+    "finished": number;
+
+    /** Creates a new ParentTaskSummary instance. */
+    constructor($$source: Partial<ParentTaskSummary> = {}) {
+        if (!("id" in $$source)) {
+            this["id"] = 0;
+        }
+        if (!("status" in $$source)) {
+            this["status"] = TaskStatusEnum.$zero;
+        }
+        if (!("total" in $$source)) {
+            this["total"] = 0;
+        }
+        if (!("finished" in $$source)) {
+            this["finished"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ParentTaskSummary instance from a string or object.
+     */
+    static createFrom($$source: any = {}): ParentTaskSummary {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ParentTaskSummary($$parsedSource as Partial<ParentTaskSummary>);
+    }
+}
+
+/**
  * TaskQueryDTO 任务查询条件。
  * 列名一律带表前缀：查询语句挂 work_task 左连接（领域列在领域表），无前缀的 create_time
  * 等同名列在连接后产生歧义引用
@@ -268,6 +304,27 @@ export class TaskQueryDTO {
         return new TaskQueryDTO($$parsedSource as Partial<TaskQueryDTO>);
     }
 }
+
+/**
+ * TaskStatusEnum 任务状态枚举，与 taskManager.TaskState 保持一致
+ */
+export enum TaskStatusEnum {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = 0,
+
+    TaskStatusCreated = 0,
+    TaskStatusWaiting = 1,
+    TaskStatusProcessing = 2,
+    TaskStatusPausing = 3,
+    TaskStatusPaused = 4,
+    TaskStatusStopping = 5,
+    TaskStatusFinished = 6,
+    TaskStatusFailed = 7,
+    TaskStatusPartlyFinished = 8,
+    TaskStatusWaitingForInput = 9,
+};
 
 // Private type creation functions
 const $$createType0 = dto$0.PluginCandidate.createFrom;

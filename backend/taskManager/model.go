@@ -15,6 +15,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/task"
 )
 
 // TaskState 任务状态
@@ -768,44 +769,14 @@ func (p *ParentTask) RefreshState() (oldState, newState TaskState, finishedCount
 		return p.GetState(), p.GetState(), 0, 0
 	}
 
-	var fc, failedCount int
-	var anyProcessing, anyWaiting, anyPaused bool
+	var counts task.ChildTaskCounts
 	for _, child := range children {
-		switch child.GetState() {
-		case TaskStateFinished:
-			fc++
-		case TaskStateFailed:
-			failedCount++
-		case TaskStateProcessing, TaskStatePausing, TaskStateStopping, TaskStateWaitingForInput:
-			anyProcessing = true
-		case TaskStatePaused:
-			anyPaused = true
-		case TaskStateWaiting:
-			anyWaiting = true
-		}
+		counts.Add(task.TaskStatusEnum(child.GetState()), 1)
 	}
-
-	t := len(children)
-
-	switch {
-	case anyProcessing:
-		newState = TaskStateProcessing
-	case anyWaiting:
-		newState = TaskStateWaiting
-	case anyPaused:
-		newState = TaskStatePaused
-	case fc == t:
-		newState = TaskStateFinished
-	case failedCount == t:
-		newState = TaskStateFailed
-	case fc > 0 && fc < t:
-		newState = TaskStatePartlyFinished
-	default:
-		newState = TaskStateCreated
-	}
-
+	summary := counts.Summary(p.taskId)
+	newState = TaskState(summary.Status)
 	oldState = TaskState(p.state.Swap(int32(newState)))
-	return oldState, newState, fc, t
+	return oldState, newState, int(summary.Finished), int(summary.Total)
 }
 
 // GetState 获取父任务状态

@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, nextTick, reactive } from 'vue'
+import { defineComponent, h, nextTick, reactive, watch } from 'vue'
 import { Page } from '@bindings/github.com/library-squirrel/backend/base/model'
 import { TaskProgressDTO, TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto'
@@ -19,10 +19,12 @@ const notifications = vi.hoisted(() => ({
   remove: vi.fn(),
   announce: vi.fn()
 }))
+const listParentSummaries = vi.hoisted(() => vi.fn())
 
 vi.mock('@renderer/store/UseNotificationStore.ts', () => ({ useNotificationStore: () => notifications }))
 vi.mock('@renderer/store/UseReminderStore.ts', () => ({ useReminderStore: () => notifications }))
 vi.mock('@renderer/apis/http', () => ({ siteQuerySelectItemPageBySiteName: vi.fn() }))
+vi.mock('@renderer/apis/http/wrappers/task', () => ({ taskListParentSummaries: listParentSummaries }))
 vi.mock('@renderer/composables/useTaskOperations', () => ({
   isOpInFlight: () => false,
   useTaskOperations: () => ({ buildOperationHandler: () => vi.fn() })
@@ -218,9 +220,22 @@ describe('任务列表变更信号', () => {
     })
     expect(wrapper.find('status-tag-stub').attributes('status')).toBe('task-created')
     expect(wrapper.findComponent(TaskOperationBar).props('displayProgress')).toBe(row.taskProgress)
+    const statuses = vi.fn()
+    const finished = vi.fn()
+    const stopStatus = watch(() => row.taskProgress?.task?.status, statuses, { flush: 'sync' })
+    const stopFinished = watch(() => row.taskProgress?.finished, finished, { flush: 'sync' })
+    store.setTask([snapshot(1, TaskStatusEnum.WAITING)])
     store.setTask([snapshot(1, TaskStatusEnum.PROCESSING)])
+    store.updateTaskSchedule([{ id: 1, finished: 4 }])
     store.updateTaskSchedule([{ id: 1, finished: 0 }])
+    expect(statuses).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(20)
     await nextTick()
+    expect(statuses).toHaveBeenCalledTimes(1)
+    expect(finished).toHaveBeenCalledTimes(1)
+    store.updateTaskSchedule([{ id: 1, total: 12, finished: 0 }])
+    vi.advanceTimersByTime(20)
+    expect(finished).toHaveBeenCalledTimes(1)
     expect(wrapper.find('status-tag-stub').attributes('status')).toBe('task-processing')
     expect(wrapper.find('el-tooltip-stub[content="暂停"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('0.00 B / 12.00 B')
@@ -237,7 +252,77 @@ describe('任务列表变更信号', () => {
     expect(wrapper.find('status-tag-stub').attributes('status')).toBe('task-completed')
     expect(wrapper.find('[data-progress="100"]').exists()).toBe(true)
     wrapper.unmount()
+    stopStatus()
+    stopFinished()
     store.setTask([snapshot(1, TaskStatusEnum.PROCESSING)])
     expect(row.taskProgress?.task?.status).toBe(TaskStatusEnum.FINISHED)
+  })
+
+  it('隐藏时保留待显示终态，恢复和重挂载时读取父任务汇总', async () => {
+    let hidden = false
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+    const pinia = createPinia()
+    const store = useParentTaskStore(pinia)
+    const makeRow = () => reactive(new TaskProgressTreeDTO({
+      hasChildren: true,
+      taskProgress: new TaskProgressDTO({ task: new TaskDTO({ id: 2 }) })
+    }))
+    let row = makeRow()
+    const suppliedPage = () => Promise.resolve(new Page<TaskProgressTreeDTO>({ data: [row] }))
+    let searchResult: Promise<Page<TaskProgressTreeDTO>>
+    const tableStub = defineComponent({
+      props: ['search'],
+      setup(props, { expose }) {
+        expose({ doSearch: () => { searchResult = props.search(new Page<TaskProgressTreeDTO>()) } })
+        return () => h('div')
+      }
+    })
+    const mountList = () => mount(TaskList, {
+      props: { data: [row], search: suppliedPage, page: new Page<TaskProgressTreeDTO>() },
+      global: {
+        plugins: [pinia],
+        stubs: {
+          SlotSearchTable: tableStub,
+          ElTableColumn: true,
+          ElInput: true,
+          ElCol: true,
+          ElOption: true,
+          ElRow: true,
+          ElSelect: true,
+          ElTag: true
+        }
+      }
+    })
+    listParentSummaries.mockResolvedValue({ data: [{ id: 2, status: TaskStatusEnum.FINISHED, total: 7, finished: 7 }] })
+    const wrapper = mountList()
+    hidden = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    store.loadSnapshot([], [snapshot(2, TaskStatusEnum.FINISHED, 7, 7)])
+    vi.advanceTimersByTime(500)
+    expect(row.taskProgress?.task?.status).toBeUndefined()
+    expect(store.getTask(2)).toBeUndefined()
+    hidden = false
+    document.dispatchEvent(new Event('visibilitychange'))
+    await searchResult!
+    expect(listParentSummaries).toHaveBeenLastCalledWith([2])
+    expect(row.taskProgress).toMatchObject({ task: { status: TaskStatusEnum.FINISHED }, finished: 7, total: 7 })
+    wrapper.unmount()
+
+    row = makeRow()
+    const remounted = mountList()
+    remounted.vm.doSearch()
+    await searchResult!
+    expect(row.taskProgress).toMatchObject({ task: { status: TaskStatusEnum.FINISHED }, finished: 7 })
+
+    const pendingSummary = deferred<{ data: { id: number; status: TaskStatusEnum; total: number; finished: number }[] }>()
+    listParentSummaries.mockReturnValueOnce(pendingSummary.promise)
+    remounted.vm.doSearch()
+    await nextTick()
+    store.loadSnapshot([snapshot(2, TaskStatusEnum.PROCESSING, 2, 7)], [])
+    pendingSummary.resolve({ data: [{ id: 2, status: TaskStatusEnum.FINISHED, total: 7, finished: 7 }] })
+    await searchResult!
+    expect(row.taskProgress).toMatchObject({ task: { status: TaskStatusEnum.PROCESSING }, finished: 2 })
+    remounted.unmount()
+    visibility.mockRestore()
   })
 })

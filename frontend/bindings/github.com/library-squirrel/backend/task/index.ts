@@ -9,5 +9,7 @@ export {
 export {
     CreateTaskByURLRequest,
     CreateTaskByURLResponse,
-    TaskQueryDTO
+    ParentTaskSummary,
+    TaskQueryDTO,
+    TaskStatusEnum
 } from "./models.js";

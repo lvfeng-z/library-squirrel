@@ -6,7 +6,7 @@
 import { requireResponse, type ApiResult } from '../types'
 import { Handler as TaskHandler } from '@bindings/github.com/library-squirrel/backend/task'
 import { Handler as TaskManagerHandler } from '@bindings/github.com/library-squirrel/backend/taskManager'
-import { TaskQueryDTO, CreateTaskByURLRequest, CreateTaskByURLResponse } from '@bindings/github.com/library-squirrel/backend/task/models'
+import { TaskQueryDTO, CreateTaskByURLRequest, CreateTaskByURLResponse, ParentTaskSummary } from '@bindings/github.com/library-squirrel/backend/task/models'
 import { TaskControlConfigDTO } from '@bindings/github.com/library-squirrel/backend/taskManager/models'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto/models'
 import { TaskProgressDTO, TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
@@ -43,6 +43,10 @@ export async function taskListStatus(ids: number[]): Promise<ApiResult<TaskProgr
   const result = requireResponse(await TaskHandler.ListStatus(ids), '查询任务状态')
   const data = result.data?.filter((item): item is TaskProgressDTO => item !== null) ?? []
   return { success: true as const, msg: result.msg, data }
+}
+
+export async function taskListParentSummaries(ids: number[]): Promise<ApiResult<ParentTaskSummary[]>> {
+  return requireResponse(await TaskHandler.ListParentSummaries(ids), '查询父任务汇总')
 }
 
 // ========== 增删改操作 ==========
