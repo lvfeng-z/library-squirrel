@@ -37,12 +37,13 @@ func TestFsMonitorQueriesAgainstCurrentSchema(t *testing.T) {
 		t.Fatalf("软删失败: %v", err)
 	}
 
-	// GetByFingerprint：命中在位完成行；软删行（含同指纹）不命中
-	if got, err := svc.GetByFingerprint(ctx, "fp-a", "other/path.mp4"); err != nil || got == nil || got.GetID() != active.GetID() {
-		t.Fatalf("GetByFingerprint 期望命中在位行 id=%d，实际 got=%v err=%v", active.GetID(), got, err)
+	// ListByFingerprint：命中在位完成行候选；软删行（含同指纹）不命中
+	rows, err := svc.ListByFingerprint(ctx, "fp-a", "other/path.mp4")
+	if err != nil || len(rows) != 1 || rows[0].GetID() != active.GetID() {
+		t.Fatalf("ListByFingerprint 期望命中在位行 id=%d，实际 %d 行 err=%v", active.GetID(), len(rows), err)
 	}
-	if got, err := svc.GetByFingerprint(ctx, "fp-c", "other/path.mp4"); err != nil || got != nil {
-		t.Fatalf("GetByFingerprint 软删行指纹须被排除（scope 过滤），实际 got=%v err=%v", got, err)
+	if rows, err := svc.ListByFingerprint(ctx, "fp-c", "other/path.mp4"); err != nil || len(rows) != 0 {
+		t.Fatalf("ListByFingerprint 软删行指纹须被排除（scope 过滤），实际 %d 行 err=%v", len(rows), err)
 	}
 
 	// GetByFilePathComplete：在位完成行命中；软删行/未完成行不命中
@@ -57,11 +58,38 @@ func TestFsMonitorQueriesAgainstCurrentSchema(t *testing.T) {
 	}
 
 	// ListValidComplete：对账基线只含在位完成行
-	rows, err := svc.ListValidComplete(ctx)
+	rows, err = svc.ListValidComplete(ctx)
 	if err != nil {
 		t.Fatalf("ListValidComplete 失败（对账链路即此前报 no such column 处）: %v", err)
 	}
 	if len(rows) != 1 || rows[0].GetID() != active.GetID() {
 		t.Fatalf("ListValidComplete 期望仅含在位完成行 id=%d，实际 %d 行", active.GetID(), len(rows))
+	}
+}
+
+// TestListByFingerprintDeterministicOrder 指纹候选序契约（同指纹副本误关联修复的确定性面）：
+// 同指纹多副本按 id 升序（入库序）确定性返回——修复前无 ORDER BY + Limit 1，关联层「首条命中」
+// 依赖引擎扫描序属「碰巧正确/碰巧出错」；excludePath 排除新路径命中其余候选
+// （未配对新建指纹分支 processCreate 多候选活性检查的数据来源）。
+func TestListByFingerprintDeterministicOrder(t *testing.T) {
+	svc, _ := newLifecycleTestService(t)
+	ctx := context.Background()
+
+	first := insertFingerprintRow(t, svc, "store/work/first.mp4", "fp-dup", true)
+	second := insertFingerprintRow(t, svc, "store/work/second.mp4", "fp-dup", true)
+	_ = insertFingerprintRow(t, svc, "store/work/unfinished.mp4", "fp-dup", false) // 未完成行不进候选
+
+	rows, err := svc.ListByFingerprint(ctx, "fp-dup", "store/work/new.mp4")
+	if err != nil {
+		t.Fatalf("ListByFingerprint 失败: %v", err)
+	}
+	if len(rows) != 2 || rows[0].GetID() != first.GetID() || rows[1].GetID() != second.GetID() {
+		t.Fatalf("候选应按 id 升序确定性返回 [first=%d, second=%d]，实际 %d 行", first.GetID(), second.GetID(), len(rows))
+	}
+
+	// excludePath 排除命中路径，返回其余候选（多候选活性检查取下一候选的前提）
+	rows, err = svc.ListByFingerprint(ctx, "fp-dup", "store/work/first.mp4")
+	if err != nil || len(rows) != 1 || rows[0].GetID() != second.GetID() {
+		t.Fatalf("excludePath 应排除该路径候选仅余 second=%d，实际 %d 行 err=%v", second.GetID(), len(rows), err)
 	}
 }

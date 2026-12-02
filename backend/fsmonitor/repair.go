@@ -345,6 +345,12 @@ func (m *RepairManager) applyDirMove(ctx context.Context, sc *SemanticChange, ac
 func (m *RepairManager) applyMove(ctx context.Context, sc *SemanticChange, action RepairAction) error {
 	switch action {
 	case ActionSync:
+		// 修复层护栏：源路径仍在盘时不改写（在位同指纹副本误判到达修复层时，避免把
+		// 在位记录改写到新路径——关联层已做源活性检查，此处为第二道防线，兼防事件
+		// 关联与修复执行之间的状态漂移）。拒绝后自动修复降级入队留人工核对
+		if !sourcePathGone(m.workDirGetter(), sc.FromPath) {
+			return fmt.Errorf("源路径 %s 仍有文件，拒绝移动同步（请人工核对）", sc.FromPath)
+		}
 		// DB file_path 同步到新位置
 		return m.repairer.UpdateFilePath(ctx, sc.StoreID, sc.ToPath)
 	case ActionRestore:
@@ -364,6 +370,17 @@ func (m *RepairManager) applyMove(ctx context.Context, sc *SemanticChange, actio
 	default:
 		return fmt.Errorf("移动变更不支持动作 %s", action)
 	}
+}
+
+// sourcePathGone 校验库内相对路径在盘上已不存在（源失活）。Stat 出错（权限等，状态不确定）
+// 与库根未配置一律按「仍在」保守处理——不确定时不改写记录。
+func sourcePathGone(workDir, relPath string) bool {
+	if workDir == "" {
+		return false
+	}
+	abs := filepath.Join(workDir, filepath.FromSlash(relPath))
+	_, err := os.Stat(abs)
+	return err != nil && os.IsNotExist(err)
 }
 
 // applyDelete 删除修复：ack=标记记录失效；restore=从备份还原（依赖 backup）

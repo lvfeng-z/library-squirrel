@@ -34,8 +34,10 @@ type StoreRecord struct {
 // StoreReader persistent_store 读取能力（由 persistentStore.Service 实现，经适配器注入）
 // 关联层用此按指纹/路径查 DB 记录，判定文件变更是移动还是删除
 type StoreReader interface {
-	// GetByFingerprint 按内容指纹查已完成记录（排除 excludePath），无命中返回 nil
-	GetByFingerprint(ctx context.Context, fingerprint string, excludePath string) (*StoreRecord, error)
+	// ListByFingerprint 按内容指纹查已完成记录候选（排除 excludePath），按 id 升序（入库序）
+	// 确定性排序返回全部候选，无命中返回空切片。同指纹多副本（各作品各存一份）下
+	// 候选序不依赖引擎扫描序——「首条」是否可判移动由关联层源活性检查裁决（processCreate）
+	ListByFingerprint(ctx context.Context, fingerprint string, excludePath string) ([]StoreRecord, error)
 	// GetByFilePathComplete 按路径查已完成记录，无命中返回 nil
 	GetByFilePathComplete(ctx context.Context, filePath string) (*StoreRecord, error)
 	// ListValidComplete 全量查在位且已完成的记录（软删行经 GORM scope 排除），供离线对账
@@ -103,7 +105,7 @@ func (c *Correlator) Process(ctx context.Context, ev FileChange) *SemanticChange
 	}
 }
 
-// processCreate 处理文件出现：算指纹 → 查 DB 同指纹旧记录 → 命中=Move，否则=Untracked
+// processCreate 处理文件出现：算指纹 → 查 DB 同指纹旧记录候选 → 首个源已失活候选=Move，否则=Untracked
 func (c *Correlator) processCreate(ctx context.Context, ev FileChange, now int64) *SemanticChange {
 	if ev.IsDir {
 		// 目录无内容指纹，改为下级扫描配对（检测目录改名）
@@ -115,24 +117,45 @@ func (c *Correlator) processCreate(ctx context.Context, ev FileChange, now int64
 		logger.Log.Warnf("[fsmonitor] 关联层：算指纹失败 %s: %v", ev.Path, err)
 		return &SemanticChange{Kind: SemanticUntracked, ToPath: ev.Path, DetectedAt: now}
 	}
-	old, err := c.storeReader.GetByFingerprint(ctx, fp.Digest, ev.Path)
+	candidates, err := c.storeReader.ListByFingerprint(ctx, fp.Digest, ev.Path)
 	if err != nil {
 		logger.Log.Warnf("[fsmonitor] 关联层：按指纹查记录失败: %v", err)
 		return &SemanticChange{Kind: SemanticUntracked, ToPath: ev.Path, DetectedAt: now}
 	}
-	if old == nil {
-		// 无同指纹旧记录 → 外部新增文件
+	// 候选源活性检查：仅当候选记录当前路径在盘上已不存在（源失活）才可判移动并改写该记录。
+	// 同指纹多副本（各作品各存一份）下，命中的可能只是仍在原位的另一份副本——判移动并 sync
+	// 会把在位记录改写到新文件位置（VERIFY-host-fingerprint 路3 记录层双错位根因），须跳过取下一候选
+	moved := firstDeactivatedSource(candidates, c.workDirGetter())
+	if moved == nil {
+		// 无源失活候选（同指纹记录都在位=纯外部复制进库，或无候选）→ 外部新增文件
 		return &SemanticChange{Kind: SemanticUntracked, ToPath: ev.Path, DetectedAt: now}
 	}
 	// 命中：旧记录的文件被移动/重命名到新路径。记录去重，供后续 Remove(旧) 跳过 Delete
-	c.recentMoves[old.FilePath] = now
+	c.recentMoves[moved.FilePath] = now
 	return &SemanticChange{
 		Kind:       SemanticMove,
-		FromPath:   old.FilePath,
+		FromPath:   moved.FilePath,
 		ToPath:     ev.Path,
-		StoreID:    old.ID,
+		StoreID:    moved.ID,
 		DetectedAt: now,
 	}
+}
+
+// firstDeactivatedSource 按候选序（id 升序，确定性）取首个源已失活（记录路径在盘上已不存在）的候选；
+// 源仍在盘（该记录正被在位副本占用）或 Stat 出错（权限等，状态不确定）的候选一律跳过——
+// 不确定时不改写记录，宁判 Untracked 交离线对账以记录身份锚定兜底。
+// 返回 nil 表示无可用候选。库根未配置时无法验证源活性，同样保守返回 nil。
+func firstDeactivatedSource(candidates []StoreRecord, workDir string) *StoreRecord {
+	if workDir == "" {
+		return nil
+	}
+	for i := range candidates {
+		abs := joinWorkDir(workDir, candidates[i].FilePath)
+		if _, err := os.Stat(abs); err != nil && os.IsNotExist(err) {
+			return &candidates[i]
+		}
+	}
+	return nil
 }
 
 // processRemove 处理文件消失：查 DB 该路径记录 → 命中=Delete，但跳过近期 Move 的源（去重）
@@ -210,10 +233,10 @@ func (c *Correlator) processDirCreate(ctx context.Context, ev FileChange, now in
 		if fpErr != nil {
 			return nil
 		}
-		old, _ := c.storeReader.GetByFingerprint(ctx, fp.Digest, ev.Path+"/")
-		if old != nil && old.FilePath != "" {
+		hits, _ := c.storeReader.ListByFingerprint(ctx, fp.Digest, ev.Path+"/")
+		if len(hits) > 0 && hits[0].FilePath != "" {
 			// filepath.Dir 在 Windows 会把正斜杠规范成反斜杠，需 ToSlash 还原（DB file_path 是正斜杠）
-			oldDir := filepath.ToSlash(filepath.Dir(old.FilePath))
+			oldDir := filepath.ToSlash(filepath.Dir(hits[0].FilePath))
 			prefixCount[oldDir]++
 		}
 		return nil

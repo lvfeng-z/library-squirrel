@@ -1549,12 +1549,16 @@ type storeReaderAdapter struct {
 	svc *persistentStore.Service
 }
 
-func (a *storeReaderAdapter) GetByFingerprint(ctx context.Context, fingerprint string, excludePath string) (*fsmonitor.StoreRecord, error) {
-	r, err := a.svc.GetByFingerprint(ctx, fingerprint, excludePath)
-	if err != nil || r == nil {
+func (a *storeReaderAdapter) ListByFingerprint(ctx context.Context, fingerprint string, excludePath string) ([]fsmonitor.StoreRecord, error) {
+	records, err := a.svc.ListByFingerprint(ctx, fingerprint, excludePath)
+	if err != nil {
 		return nil, err
 	}
-	return toStoreRecord(r), nil
+	result := make([]fsmonitor.StoreRecord, 0, len(records))
+	for _, r := range records {
+		result = append(result, *toStoreRecord(r))
+	}
+	return result, nil
 }
 
 func (a *storeReaderAdapter) GetByFilePathComplete(ctx context.Context, filePath string) (*fsmonitor.StoreRecord, error) {

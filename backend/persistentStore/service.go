@@ -311,26 +311,21 @@ func (s *Service) GetById(ctx context.Context, id int64) (*domain.PersistentStor
 	return s.repo.GetById(ctx, id)
 }
 
-// GetByFingerprint 按内容指纹查询已完成记录（排除指定路径），供文件移动关联匹配。
-// 指纹匹配=内容相同→判定为同一文件的移动；返回首条命中（理论上指纹唯一，多命中取首条）。
-// 已删行（外部删除裁决/作品软删）经 GORM 软删 scope 自动排除。无命中返回 (nil, nil)。
-func (s *Service) GetByFingerprint(ctx context.Context, fingerprint string, excludePath string) (*domain.PersistentStore, error) {
+// ListByFingerprint 按内容指纹查询已完成记录候选（排除指定路径），供文件移动关联匹配。
+// 返回全部候选并按 id 升序（入库序）确定性排序——同指纹多副本（CA 方案各作品各存一份）下
+// 「首条」不再依赖引擎扫描序（此前无 ORDER BY，正确性依赖扫描序属「碰巧正确」）。
+// 候选是否可判移动（记录源路径是否仍在盘）由关联层源活性检查裁决，本查询不做磁盘检查。
+// 已删行（外部删除裁决/作品软删）经 GORM 软删 scope 自动排除。无命中返回空切片。
+func (s *Service) ListByFingerprint(ctx context.Context, fingerprint string, excludePath string) ([]*domain.PersistentStore, error) {
 	opt := &database.QueryOption{
 		Conditions: []clause.Expression{
 			clause.Eq{Column: "content_fingerprint", Value: fingerprint},
 			clause.Neq{Column: "file_path", Value: excludePath},
 			clause.Expr{SQL: "completed_at > 0"},
 		},
-		Limit: 1,
+		OrderBy: []clause.Expression{clause.OrderBy{Columns: []clause.OrderByColumn{{Column: clause.Column{Name: "id"}}}}},
 	}
-	records, err := s.repo.List(ctx, opt)
-	if err != nil {
-		return nil, err
-	}
-	if len(records) == 0 {
-		return nil, nil
-	}
-	return records[0], nil
+	return s.repo.List(ctx, opt)
 }
 
 // GetByFilePathComplete 按路径查询已完成记录（移动场景：旧路径记录存在且已完成）

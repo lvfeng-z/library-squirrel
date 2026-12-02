@@ -45,7 +45,7 @@ func (p *startProbe) ChangesSince(ctx context.Context, cursor OfflineCursor) ([]
 	return nil, nil, nil
 }
 
-func (p *startProbe) GetByFingerprint(ctx context.Context, fp string, excludePath string) (*StoreRecord, error) {
+func (p *startProbe) ListByFingerprint(ctx context.Context, fp string, excludePath string) ([]StoreRecord, error) {
 	return nil, nil
 }
 
