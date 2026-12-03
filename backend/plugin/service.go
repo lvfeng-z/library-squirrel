@@ -109,6 +109,9 @@ type BackupProvider interface {
 	GetById(ctx context.Context, id int64) (*entity2.Backup, error)
 	// DeleteBackup 删除备份的磁盘文件与清单行（文件缺失容忍；卸载/换版直清旧备份）
 	DeleteBackup(ctx context.Context, id int64) error
+	// ResolveBackupPathById 按清单行 ID 解析备份文件绝对路径（重装入口统一经备份模块
+	// 解析可用文件：歧义路径拒绝，行缺失/无保管位置返回空串）
+	ResolveBackupPathById(ctx context.Context, backupId int64) (string, error)
 }
 
 // Service 插件服务
@@ -874,25 +877,15 @@ func (s *Service) Reinstall(ctx context.Context, pluginPublicId string, trusted 
 		return nil, "", ErrBackupNotFound
 	}
 
-	// 获取备份（行内 BackupID 直查保管清单）
-	backup, err := s.backupProvider.GetById(ctx, plugin.BackupID.Int64)
+	// 经备份模块解析可用安装包文件（统一消费入口：歧义路径拒绝——历史重复组的
+	// 共享路径不作为重装来源；行缺失/无保管位置按备份缺失处理）
+	packagePath, err := s.backupProvider.ResolveBackupPathById(ctx, plugin.BackupID.Int64)
 	if err != nil {
 		return nil, "", err
 	}
-	if backup == nil {
+	if packagePath == "" {
 		return nil, "", ErrBackupNotFound
 	}
-
-	// 构建备份文件路径
-	workdir := ""
-	if backup.Workdir.Valid {
-		workdir = backup.Workdir.String
-	}
-	filePath := ""
-	if backup.FilePath.Valid {
-		filePath = backup.FilePath.String
-	}
-	packagePath := filepath.Join(workdir, filePath)
 
 	return s.ReinstallFromPath(ctx, pluginPublicId, packagePath, trusted)
 }

@@ -127,11 +127,12 @@ type PendingChange struct {
 // RepairManager 修复管理：维护待修复变更队列 + 执行用户确认的修复动作。
 // store 域与 backup 域分立修复能力，按变更所属域路由
 type RepairManager struct {
-	repairer         StoreRepairer           // store 域修复（nil 时该域修复不可用，仅通知）
-	backupRepairer   BackupRepairer          // backup 域修复（nil 时该域不入修复队列）
-	backupRefCleaner BackupRefCleaner        // backup 域引用清列联动（nil 时悬空引用由治理对账兜底）
-	workDirGetter    func() string           // 复原(文件移回)时拼绝对路径
-	autoRepair       func() AutoRepairConfig // 自动修复设置读取器（nil = 未装配，自动修复不可用）
+	repairer           StoreRepairer           // store 域修复（nil 时该域修复不可用，仅通知）
+	backupRepairer     BackupRepairer          // backup 域移动同步（nil 时 backup 移动修复不可用）
+	backupFileRestorer BackupFileRestorer      // backup 域文件复原（经备份模块执行，nil 时复原降级报错）
+	missingConfirmer   BackupMissingConfirmer  // backup 域缺失确认（治理模块事务链，nil 时缺失确认不可用）
+	workDirGetter      func() string           // 复原(文件移回)时拼绝对路径
+	autoRepair         func() AutoRepairConfig // 自动修复设置读取器（nil = 未装配，自动修复不可用）
 
 	mu      sync.Mutex
 	nextID  int64
@@ -139,11 +140,11 @@ type RepairManager struct {
 }
 
 // NewRepairManager 创建修复管理器
-func NewRepairManager(repairer StoreRepairer, backupRepairer BackupRepairer, backupRefCleaner BackupRefCleaner, workDirGetter func() string) *RepairManager {
+func NewRepairManager(repairer StoreRepairer, backupRepairer BackupRepairer, missingConfirmer BackupMissingConfirmer, workDirGetter func() string) *RepairManager {
 	return &RepairManager{
 		repairer:         repairer,
 		backupRepairer:   backupRepairer,
-		backupRefCleaner: backupRefCleaner,
+		missingConfirmer: missingConfirmer,
 		workDirGetter:    workDirGetter,
 		pending:          make(map[int64]*PendingChange),
 	}
@@ -155,6 +156,13 @@ func (m *RepairManager) SetAutoRepairReader(reader func() AutoRepairConfig) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.autoRepair = reader
+}
+
+// SetBackupFileRestorer 注入 backup 域文件复原能力（app 装配注入 backup.Service；nil = 复原降级）
+func (m *RepairManager) SetBackupFileRestorer(restorer BackupFileRestorer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.backupFileRestorer = restorer
 }
 
 // AutoApply 自动修复：按当前策略表（用户覆盖 + 内置默认）查动作并执行。
@@ -196,8 +204,8 @@ func (m *RepairManager) Enqueue(sc *SemanticChange) int64 {
 		return 0
 	}
 	if sc.Domain == DomainBackup {
-		if m.backupRepairer == nil {
-			return 0 // backup 域修复能力不可用，不入队（前端只收到通知）
+		if m.backupRepairer == nil && m.missingConfirmer == nil {
+			return 0 // backup 域修复与确认能力均不可用，不入队（前端只收到通知）
 		}
 	} else if m.repairer == nil {
 		return 0 // store 域修复能力不可用，不入队（前端只收到通知）
@@ -263,26 +271,20 @@ func (m *RepairManager) apply(ctx context.Context, sc *SemanticChange, action Re
 	}
 }
 
-// applyBackup backup 域修复：Delete 的 ack=删清单行+清引用（文件已失，restore 不适用）；
-// Move 的 sync=行路径跟随新位置、restore=文件移回旧路径
+// applyBackup backup 域修复：Delete 的 ack=缺失确认（治理模块事务链：核验文件在位跳过误报、
+// 确定缺失单事务内清引用+删清单行，只影响数据库）；Move 的 sync=行路径跟随新位置、
+// restore=文件移回旧路径
 func (m *RepairManager) applyBackup(ctx context.Context, sc *SemanticChange, action RepairAction) error {
 	switch sc.Kind {
 	case SemanticDelete:
 		if action != ActionAck {
 			return fmt.Errorf("备份缺失变更不支持动作 %s（文件已失，无从复原）", action)
 		}
-		// 删行幂等（行不存在视为成功，容忍重复条目确认）
-		if err := m.backupRepairer.DeleteRow(ctx, sc.BackupID); err != nil {
-			return fmt.Errorf("删除缺失备份清单行 %d 失败: %w", sc.BackupID, err)
+		if m.missingConfirmer == nil {
+			return fmt.Errorf("备份缺失确认能力不可用")
 		}
-		if m.backupRefCleaner != nil {
-			if err := m.backupRefCleaner.ClearBackupRefs(ctx, []int64{sc.BackupID}); err != nil {
-				// 清列失败不阻断确认——悬空引用由备份治理既有反向对账兜底
-				logger.Log.Warnf("[fsmonitor] 清除备份 %d 的悬空引用失败（将由治理对账兜底）: %v", sc.BackupID, err)
-			}
-		}
-		logger.Log.Infof("[fsmonitor] 备份缺失确认完成：清单行 %d 已删除（%s）", sc.BackupID, sc.FromPath)
-		return nil
+		// 确认链只影响数据库：失败时清单行保留可重新确认，错误原样上抛（治理实现已给出用户可读原因）
+		return m.missingConfirmer.ConfirmMissingBackup(ctx, sc.BackupID)
 	case SemanticMove:
 		switch action {
 		case ActionSync:
@@ -292,16 +294,16 @@ func (m *RepairManager) applyBackup(ctx context.Context, sc *SemanticChange, act
 			}
 			return nil
 		case ActionRestore:
-			// 文件从新路径移回清单行记录的旧路径（行不动，移回后一致）；
-			// 两端登记抑制，避免复原触发自身的移动事件（自反馈）
-			storeRegistry.Suppress(sc.FromPath)
-			storeRegistry.Suppress(sc.ToPath)
-			defer storeRegistry.Release(sc.FromPath)
-			defer storeRegistry.Release(sc.ToPath)
-			workDir := m.workDirGetter()
-			fromAbs := filepath.Join(workDir, filepath.FromSlash(sc.ToPath))
-			toAbs := filepath.Join(workDir, filepath.FromSlash(sc.FromPath))
-			if err := os.Rename(fromAbs, toAbs); err != nil {
+			// 复原统一经备份模块执行（歧义路径拒绝、禁止覆盖移回清单行记录的保管位置；
+			// 目标被占用返回冲突，两边文件保留——模块内判断记录是否共享实际文件，
+			// 调用方不自行改名或覆盖）。文件从新位置（ToPath）移回清单行记录的旧位置
+			m.mu.Lock()
+			restorer := m.backupFileRestorer
+			m.mu.Unlock()
+			if restorer == nil {
+				return fmt.Errorf("备份复原(文件移回)能力不可用")
+			}
+			if err := restorer.RestoreBackupFile(ctx, sc.BackupID, sc.ToPath); err != nil {
 				return fmt.Errorf("备份复原(文件移回)失败: %w", err)
 			}
 			return nil

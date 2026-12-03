@@ -88,11 +88,15 @@ type ReplaceRowHardDeleter interface {
 	HardDelete(ctx context.Context, id int64, backup bool) (int64, error)
 }
 
-// ReplaceBackupRestorer 备份文件还原（由 backup.Service 实现）
+// ReplaceBackupRestorer 备份文件还原与清理（由 backup.Service 实现）。
+// 还原与删除统一经备份模块执行——模块内判断记录是否共享实际文件，歧义路径（历史重复组）
+// 拒绝消费，调用方不自行拼接备份路径或建立防碰撞逻辑
 type ReplaceBackupRestorer interface {
-	GetById(ctx context.Context, id int64) (*domain.Backup, error)
-	GetBackupPath(backup *domain.Backup) string
-	RestoreFile(ctx context.Context, backupPath string, targetPath string) error
+	// RestoreBackupById 把清单行 ID 指向的备份文件还原到目标绝对路径
+	//（统一还原入口：歧义路径拒绝；源端 backup/ 域操作抑制在实现内登记；
+	// 目标端 store/ 白名单抑制仍由调用方登记）
+	RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error
+	// DeleteBackup 删除备份的磁盘文件与清单行（文件缺失容忍；真实删除失败不删记录并返回错误）
 	DeleteBackup(ctx context.Context, id int64) error
 }
 
@@ -255,21 +259,16 @@ func (s *ReplacementService) RestoreReplacedStores(ctx context.Context, scope Re
 	for _, ref := range victims {
 		// 无备份 victim（未完成行废弃分支）：仅复活，文件缺席交文件监控对账裁决
 		if ref.BackupID > 0 && ref.FilePath != "" {
-			backup, berr := s.backups.GetById(ctx, ref.BackupID)
-			if berr != nil || backup == nil {
-				logger.Log.Warnf("[Resource] 查询备份 %d 失败，跳过该行文件还原: %v", ref.BackupID, berr)
-			} else {
-				relPath := ref.FilePath
-				storeRegistry.Suppress(relPath)
-				targetAbs := filepath.Join(s.workDir.GetWorkDir(), relPath)
-				rerr := s.backups.RestoreFile(ctx, s.backups.GetBackupPath(backup), targetAbs)
-				storeRegistry.Release(relPath)
-				if rerr != nil {
-					logger.Log.Warnf("[Resource] 还原 store 文件失败(跳过该行): %v", rerr)
-					continue
-				}
-				restoredBackups = append(restoredBackups, ref.BackupID)
+			relPath := ref.FilePath
+			storeRegistry.Suppress(relPath)
+			targetAbs := filepath.Join(s.workDir.GetWorkDir(), relPath)
+			rerr := s.backups.RestoreBackupById(ctx, ref.BackupID, targetAbs)
+			storeRegistry.Release(relPath)
+			if rerr != nil {
+				logger.Log.Warnf("[Resource] 还原 store 文件失败(跳过该行): %v", rerr)
+				continue
 			}
+			restoredBackups = append(restoredBackups, ref.BackupID)
 		}
 		reviveIds = append(reviveIds, ref.StoreID)
 	}

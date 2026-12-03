@@ -86,11 +86,7 @@ func newLockTestService(deleter *lockTestDeleter, lock shareLock.ShareLockRegist
 // noopBackupRestorer 备份还原桩（守卫测试不触达回滚链）
 type noopBackupRestorer struct{}
 
-func (noopBackupRestorer) GetById(ctx context.Context, id int64) (*domain.Backup, error) {
-	return nil, nil
-}
-func (noopBackupRestorer) GetBackupPath(backup *domain.Backup) string { return "" }
-func (noopBackupRestorer) RestoreFile(ctx context.Context, backupPath string, targetPath string) error {
+func (noopBackupRestorer) RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error {
 	return nil
 }
 func (noopBackupRestorer) DeleteBackup(ctx context.Context, id int64) error { return nil }

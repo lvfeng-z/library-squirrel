@@ -6,9 +6,9 @@
 
 ## 边界
 
-- 与 **backup**：backup 是纯叶子能力包（只记保管位置与时间）；本模块是第三方编排者（ORCHESTRATION_BY_CALLER），经 `BackupCatalog` 接口消费其清单查询与删除能力，backup 不感知治理与引用方。
+- 与 **backup**：backup 是纯叶子能力包（只记保管位置与时间）；本模块是第三方编排者（ORCHESTRATION_BY_CALLER），经 `BackupCatalog` 接口消费其清单查询、在位核验（`BackupFilePresent` 三态）与仅删记录（`DeleteBackupRecord`）能力，backup 不感知治理与引用方。
 - 与 **persistentStore / plugin**：两者以 `BackupReferencer` 身份提供各自的引用集与清列能力（接口由本模块定义、提供方实现，SERVICE_DEPENDENCY_VIA_INTERFACE）；本模块不直接读写他模块表。
-- 定位对齐 **fsmonitor**：横切维护域，纯 DB 对账（清单行存在性为限）——不做备份文件存在性校验（外部文件变更感知属 fsmonitor 域）。
+- 定位对齐 **fsmonitor**：横切维护域。对账保持纯 DB（清单行存在性为限）；备份文件存在性感知的**缺失确认**由 fsmonitor 发起、本模块编排——核验按 backup 模块的路径语义执行（文件在位即误报，不动任何数据）。
 
 ## 对外接口
 
@@ -25,7 +25,7 @@ Wails Handler（备份管理面板 `views/BackupManage.vue` 消费，「备份�
 
 - app 启动序列 `Start()` / 退出 `Stop()`（后台 goroutine：启动即巡检一次 + 每 24h）
 - `RunOnce(ctx)`：单轮对账（返回清理统计；与定时巡检经 runMu 串行）
-- `ClearBackupRefs(ctx, ids)`：按 ID 即时清除各引用方对清单行的引用（实现 fsmonitor.BackupRefCleaner——fsmonitor backup 域确认删除清单行后联动调用，令回收站可复原状态即时准确；单方失败 Warn，残余悬空由既有反向对账兜底）
+- `ConfirmMissingBackup(ctx, backupId)`：缺失确认（实现 fsmonitor.BackupMissingConfirmer——fsmonitor backup 域手动确认与自动修复共用，经 app.go 注入；批量/重复确认经 confirmMu 串行）。流程：按 ID 重读记录与最新保管路径 → 行不存在幂等成功；文件在位属误报，结束提示零改动；无法核验（权限/设备/路径非法）保留记录报诊断错误；确定缺失才经 `Transactor`（SetMissingConfirmTx 注入，app.go 装配 dbTransactorAdapter）在**单事务**内先严格清除各已登记引用方 backup_id（逐方 fail-fast）、再删备份清单行——任一引用方失败或清单行核验后被并发改动即整体回滚，条目保留可重新确认。全链只影响数据库，不触碰磁盘文件
 
 ## 核心概念
 
@@ -36,11 +36,12 @@ Wails Handler（备份管理面板 `views/BackupManage.vue` 消费，「备份�
 
 ## 依赖关系
 
-- 依赖：backup（BackupCatalog）、persistentStore 与 plugin（BackupReferencer，经 app.go 注入的枚举切片）、settings（RetentionDaysProvider）
-- 被依赖：app（启动/退出挂钩 + Handler 装配）、前端备份管理页（Handler 四方法）、fsmonitor（BackupRefCleaner：backup 域确认删行后的即时清列联动，经 app.go 闭包适配注入——装配次序上治理服务晚于 fsmonitor 创建）
+- 依赖：backup（BackupCatalog）、persistentStore 与 plugin（BackupReferencer，经 app.go 注入的枚举切片）、settings（RetentionDaysProvider）、数据库事务执行器（Transactor，app.go 以 dbTransactorAdapter 装配——确认链引用清列与删行同事务）
+- 被依赖：app（启动/退出挂钩 + Handler 装配）、前端备份管理页（Handler 四方法）、fsmonitor（BackupMissingConfirmer：backup 域缺失确认事务链，经 app.go 闭包适配注入——装配次序上治理服务晚于 fsmonitor 创建）
 
 ## 关键设计
 
+- **引用方清列事务参与**：缺失确认链在事务内逐方调 `ClearBackupRefsByBackupIDs`——各引用方仓储实现必须经 ctx 事务句柄（`dbFromCtx` 形态）并入调用方事务，否则回滚不还原本方已清引用（persistentStore 与 plugin 均按此形态实现）。
 - **引用集查询失败熔断**：任一引用方 `ListReferencedBackupIDs` 失败（哨兵 nil 标记）时本轮正向清理整体跳过——该方引用呈现为零，进候选即误清活备份。
 - **非法态防御清列**：`IllegalBackupRefSanitizer` 可选接口（persistentStore 实现）——活行携带备份引用构造上不可达（backup_id 与 deleted_at 单条 UPDATE 同生共死），检出即外部直改数据库痕迹。
 - **无主清理不可逆**：`DeleteBackup` 直接删文件与清单行（无隔离区/软删缓冲），对齐其既有语义。

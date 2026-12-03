@@ -36,20 +36,32 @@ type BackupReader interface {
 	ListAllInWorkDir(ctx context.Context) ([]BackupRecord, error)
 }
 
-// BackupRepairer backup 保管清单修复能力（由 backup.Service 经 app 装配适配注入，nil = backup 域不入修复队列）
+// BackupRepairer backup 保管清单移动同步能力（由 backup.Service 经 app 装配适配注入，nil =
+// backup 移动修复不可用）。缺失确认不经此接口——走 BackupMissingConfirmer（治理模块事务链，
+// 只影响数据库；删行能力在确认链外的消费面由治理正向清理经 BackupCatalog.DeleteBackup 承担）
 type BackupRepairer interface {
-	// DeleteRow 删除清单行与磁盘文件（文件缺失容忍、行不存在幂等）
-	DeleteRow(ctx context.Context, id int64) error
 	// UpdateFilePath 更新清单行保管路径（移动同步：行路径跟随文件新位置）
 	UpdateFilePath(ctx context.Context, id int64, newFilePath string) error
 }
 
-// BackupRefCleaner 引用清列联动（由 backupGovernance.Service 实现）：清单行删除后，
-// 清除业务行（persistent_store.backup_id / plugin.BackupID 等）对该行的悬空引用，
-// 令回收站可复原状态即时准确。引用方枚举知识归治理方，本接口只收 ID 集
-type BackupRefCleaner interface {
-	// ClearBackupRefs 按 ID 清除各引用方对该清单行的引用列
-	ClearBackupRefs(ctx context.Context, backupIds []int64) error
+// BackupMissingConfirmer backup 域缺失确认能力（backupGovernance.Service 实现，app.go 注入）：
+// 按清单行 ID 完整执行一次缺失确认——重读记录与最新保管路径、核验文件在位（在位属误报，
+// 跳过且不改动）、确定缺失才在单事务内先清各业务引用再删清单行（只影响数据库）。
+// 手动确认与自动修复共用此链路；实现返回的错误为用户可读原因，原样上抛
+type BackupMissingConfirmer interface {
+	// ConfirmMissingBackup 确认缺失：清单行不存在幂等成功；文件在位结束提示；
+	// 失败返回错误且清单行保留，可重新确认
+	ConfirmMissingBackup(ctx context.Context, backupId int64) error
+}
+
+// BackupFileRestorer backup 域文件复原能力（backup.Service 实现，app.go 注入，nil = 复原降级）：
+// 文件监听「复原」动作统一经备份模块执行——歧义路径拒绝、禁止覆盖移回清单行记录的保管位置。
+// 移动语义由模块内决定：目标被占用返回冲突错误，两边文件保留
+type BackupFileRestorer interface {
+	// RestoreBackupFile 把备份文件从当前位置移回清单行记录的保管位置。
+	// currentRelPath 为文件当前位置（workDir 相对正斜杠路径）；目标取清单行当前记录。
+	// 清单行不存在幂等成功；失败返回用户可读原因
+	RestoreBackupFile(ctx context.Context, backupId int64, currentRelPath string) error
 }
 
 // backupWatcher backup 域关联层：消费 backup 子树的 FileChange，按路径/前缀对照保管清单行，
@@ -115,6 +127,21 @@ func (w *backupWatcher) processRemove(ctx context.Context, ev FileChange) []*Sem
 	}
 	if row == nil {
 		// 无清单行的外部文件消失，不报告
+		return nil
+	}
+	// 上报前核验清单行当前所指路径：文件在位即跳过（覆盖/改名等瞬态误报——事件发生时
+	// 文件曾被短暂移走，上报时已回到位）；确定不存在才上报；无法核验（权限/设备/路径错误）
+	// 保留记录报诊断错误，不入缺失队列
+	workDir := w.workDirGetter()
+	if workDir == "" {
+		return nil // 工作目录未配置：路径无法定位，保守不报
+	}
+	_, statErr := os.Stat(joinWorkDir(workDir, ev.Path))
+	if statErr == nil {
+		return nil
+	}
+	if !os.IsNotExist(statErr) {
+		logger.Log.Warnw("[fsmonitor] backup 域核验文件状态失败（保留记录，不入缺失队列）", "path", ev.Path, "error", statErr)
 		return nil
 	}
 	return []*SemanticChange{{

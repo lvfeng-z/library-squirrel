@@ -381,6 +381,17 @@ func AutoMigrate(db *gorm.DB) error {
 		return err
 	}
 
+	// 命名迁移(后置)：备份保管路径唯一组合索引安装（显式可重跑）。先按当前平台口径回填
+	// 规范化路径键（创建/查询/路径同步/迁移共用 backup 模块规范化函数），再盘点存量：
+	// 同键多行的历史重复组阻塞索引安装（不猜归属不合并，行与文件保全待逐组核对，阻塞组
+	// 与无效路径行进启动日志）；无重复才在单事务内回填+建索引，索引实际生效（在册+唯一
+	// 属性+键列核对）才视为迁移完成。核对完成后重启触发同一幂等迁移补装
+	blocks, err := MigrateBackupPathUnique(db)
+	if err != nil {
+		return fmt.Errorf("迁移安装 backup 路径唯一索引失败: %w", err)
+	}
+	logBackupPathBlocks(blocks)
+
 	return nil
 }
 

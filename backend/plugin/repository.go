@@ -53,11 +53,17 @@ func (r *PluginRepository) GetByPublicId(ctx context.Context, publicId string) (
 	return &plugin, nil
 }
 
+// dbFromCtx 获取当前 context 对应的 GORM DB 实例，支持事务感知
+func (r *PluginRepository) dbFromCtx(ctx context.Context) *gorm.DB {
+	return database.DBFromContext(ctx, r.GORM())
+}
+
 // ListReferencedBackupIds 全量投影行内 BackupID（DISTINCT，非 NULL 且 >0；供备份治理引用集对账）。
-// 卸载链清空 backup_id，已卸载行不再持有备份引用——投影集即当前已安装版本的现役引用
+// 卸载链清空 backup_id，已卸载行不再持有备份引用——投影集即当前已安装版本的现役引用。
+// dbFromCtx 模式：调用方可能包事务，可安全用于事务内
 func (r *PluginRepository) ListReferencedBackupIds(ctx context.Context) ([]int64, error) {
 	var ids []int64
-	err := r.GORM().WithContext(ctx).Model(&domain.Plugin{}).
+	err := r.dbFromCtx(ctx).WithContext(ctx).Model(&domain.Plugin{}).
 		Where("backup_id IS NOT NULL AND backup_id > 0").
 		Distinct().
 		Pluck("backup_id", &ids).Error
@@ -87,12 +93,14 @@ func (r *PluginRepository) MarkUninstalledAndClearBackup(ctx context.Context, pu
 	return nil
 }
 
-// ClearBackupRefsByBackupIds 按引用目标清列（悬空引用清列，BackupID 置 NULL——NullInt64 语义）
+// ClearBackupRefsByBackupIds 按引用目标清列（悬空引用清列，BackupID 置 NULL——NullInt64 语义）。
+// dbFromCtx 模式：备份治理缺失确认链在事务内逐方清列（任一引用方失败即整体回滚），
+// 必须并入调用方事务，否则回滚不还原本方已清引用
 func (r *PluginRepository) ClearBackupRefsByBackupIds(ctx context.Context, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	return r.GORM().WithContext(ctx).Model(&domain.Plugin{}).
+	return r.dbFromCtx(ctx).WithContext(ctx).Model(&domain.Plugin{}).
 		Where("backup_id IN ?", ids).
 		Update("backup_id", nil).Error
 }

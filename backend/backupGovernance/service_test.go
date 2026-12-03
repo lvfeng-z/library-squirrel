@@ -365,7 +365,10 @@ func TestEndToEndRestoreAfterGovernance(t *testing.T) {
 	}
 
 	// 4. 复原全链：按行内 backup_id 定位备份 → 文件还原回原路径 → 行复活（引用双清）
-	backupAbs := backupSvc.ResolveBackupPathById(ctx, backupId)
+	backupAbs, err := backupSvc.ResolveBackupPathById(ctx, backupId)
+	if err != nil {
+		t.Fatalf("备份路径解析失败: %v", err)
+	}
 	if backupAbs == "" || !util.FileExists(backupAbs) {
 		t.Fatalf("备份文件应存在: %q", backupAbs)
 	}

@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ElMessage } from 'element-plus'
 import { useChangeConfirmStore, CHANGE_KIND, CHANGE_DOMAIN } from '@renderer/store/UseChangeConfirmStore'
 import { fsmonitorConfirmChange } from '@renderer/apis/http/wrappers/fsmonitor'
 import type { ChangeInfo } from '@renderer/store/UseChangeConfirmStore'
@@ -11,20 +10,26 @@ function isSyncKind(kind: number): boolean {
   return kind === CHANGE_KIND.Move || kind === CHANGE_KIND.DirMove
 }
 
-/** 是否为 backup 域条目（保管清单行；Delete 的接受语义=删除清单行并清除引用） */
+/** 是否为 backup 域条目（保管清单行；Delete 的接受语义=确认缺失） */
 function isBackupDomain(item: ChangeInfo): boolean {
   return item.domain === CHANGE_DOMAIN.Backup
 }
 
-/** 接受现状：Move/DirMove→sync(同步路径)，Delete→ack(标记失效/删除清单行) */
+/** 处理失败：条目保留在列表内可重新确认，失败原因（后端用户可读消息）进对话框错误横幅 */
+function handleFailure(e: unknown) {
+  store.setError(e instanceof Error ? e.message : String(e))
+}
+
+/** 接受现状：Move/DirMove→sync(同步路径)，Delete→ack(确认缺失/标记失效) */
 async function handleAccept(item: ChangeInfo) {
+  if (store.batchRunning) return
   store.setLoading(item.id, true)
   try {
     const action = isSyncKind(item.kind) ? 'sync' : 'ack'
     await fsmonitorConfirmChange(item.id, action)
     store.remove(item.id)
-  } catch (e: any) {
-    ElMessage.error(e.message)
+  } catch (e: unknown) {
+    handleFailure(e)
   } finally {
     store.setLoading(item.id, false)
   }
@@ -32,28 +37,41 @@ async function handleAccept(item: ChangeInfo) {
 
 /** 复原：Move/DirMove→restore(文件/目录移回旧路径) */
 async function handleRestore(item: ChangeInfo) {
+  if (store.batchRunning) return
   store.setLoading(item.id, true)
   try {
     await fsmonitorConfirmChange(item.id, 'restore')
     store.remove(item.id)
-  } catch (e: any) {
-    ElMessage.error(e.message)
+  } catch (e: unknown) {
+    handleFailure(e)
   } finally {
     store.setLoading(item.id, false)
   }
 }
 
-/** 批量：全部接受现状（逐条调，Move/DirMove→sync, Delete→ack） */
+/** 批量：全部接受现状（逐条处理，成功条目移除、失败条目保留，失败原因进横幅）。
+ * 失败不中断余条处理；全部结束后失败项仍在列表内，可再次点击重试 */
 async function handleAcceptAll() {
+  if (store.batchRunning) return
   const items = [...store.list]
-  store.clear()
-  for (const item of items) {
-    try {
-      const action = isSyncKind(item.kind) ? 'sync' : 'ack'
-      await fsmonitorConfirmChange(item.id, action)
-    } catch (e: any) {
-      ElMessage.error(e.message)
+  if (items.length === 0) return
+  store.batchRunning = true
+  store.clearError()
+  try {
+    for (const item of items) {
+      store.setLoading(item.id, true)
+      try {
+        const action = isSyncKind(item.kind) ? 'sync' : 'ack'
+        await fsmonitorConfirmChange(item.id, action)
+        store.remove(item.id)
+      } catch (e: unknown) {
+        handleFailure(e)
+      } finally {
+        store.setLoading(item.id, false)
+      }
     }
+  } finally {
+    store.batchRunning = false
   }
 }
 
@@ -83,43 +101,72 @@ function describe(item: ChangeInfo): string {
     :close-on-press-escape="false"
     :show-close="false"
   >
-    <div class="change-list">
-      <div
-        v-for="item in store.list"
-        :key="item.id"
-        class="change-item"
-      >
-        <div class="change-item-content">
-          <span class="change-item-kind">{{ item.kindName }}</span>
-          <span class="change-item-path">{{ describe(item) }}</span>
+    <div v-if="store.lastError" class="error-banner">{{ store.lastError }}</div>
+    <div class="change-list-wrap">
+      <span v-if="store.totalCount > 1" class="remaining-badge">✚{{ store.totalCount - 1 }}</span>
+      <div class="change-list">
+        <div
+          v-for="item in store.list"
+          :key="item.id"
+          class="change-item"
+        >
+          <div class="change-item-content">
+            <span class="change-item-kind">{{ item.kindName }}</span>
+            <span class="change-item-path">{{ describe(item) }}</span>
+          </div>
+          <el-button-group class="change-item-actions">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="store.isLoading(item.id)"
+              :disabled="store.batchRunning"
+              @click="handleAccept(item)"
+            >
+              {{ acceptLabel(item) }}
+            </el-button>
+            <el-button
+              v-if="isSyncKind(item.kind)"
+              size="small"
+              :loading="store.isLoading(item.id)"
+              :disabled="store.batchRunning"
+              @click="handleRestore(item)"
+            >
+              复原
+            </el-button>
+          </el-button-group>
         </div>
-        <el-button-group class="change-item-actions">
-          <el-button
-            size="small"
-            type="primary"
-            :loading="store.isLoading(item.id)"
-            @click="handleAccept(item)"
-          >
-            {{ acceptLabel(item) }}
-          </el-button>
-          <el-button
-            v-if="isSyncKind(item.kind)"
-            size="small"
-            :loading="store.isLoading(item.id)"
-            @click="handleRestore(item)"
-          >
-            复原
-          </el-button>
-        </el-button-group>
       </div>
     </div>
     <template #footer>
-      <el-button type="primary" @click="handleAcceptAll">全部接受现状</el-button>
+      <el-button type="primary" :loading="store.batchRunning" @click="handleAcceptAll">全部接受现状</el-button>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+.error-banner {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--app-status-fail-border);
+  border-radius: 4px;
+  background: var(--app-status-fail-bg);
+  color: var(--app-status-fail-text);
+  word-break: break-all;
+}
+
+.change-list-wrap {
+  position: relative;
+}
+
+.remaining-badge {
+  position: absolute;
+  top: -8px;
+  right: 0;
+  color: var(--app-color-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .change-list {
   max-height: 360px;
   overflow-x: hidden;

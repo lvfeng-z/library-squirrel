@@ -65,7 +65,10 @@ func NewService(deps *Deps, workDirGetter func() string, emitter func() EventEmi
 		s.backupWatcher = newBackupWatcher(deps.BackupReader, workDirGetter)
 	}
 	if deps.StoreRepairer != nil {
-		s.repair = NewRepairManager(deps.StoreRepairer, deps.BackupRepairer, deps.BackupRefCleaner, workDirGetter)
+		s.repair = NewRepairManager(deps.StoreRepairer, deps.BackupRepairer, deps.BackupMissingConfirmer, workDirGetter)
+		if deps.BackupFileRestorer != nil {
+			s.repair.SetBackupFileRestorer(deps.BackupFileRestorer)
+		}
 	}
 	return s
 }

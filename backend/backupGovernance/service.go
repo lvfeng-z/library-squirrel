@@ -2,6 +2,8 @@ package backupGovernance
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,9 +13,11 @@ import (
 	"github.com/library-squirrel/backend/base/model"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/util"
+
+	"gorm.io/gorm"
 )
 
-// BackupCatalog 备份保管清单的目录面（由 backup.Service 实现）：治理对账的清单数据源。
+// BackupCatalog 备份保管清单的目录面（由 backup.Service 实现）：治理对账与缺失确认链的清单数据源。
 // backup 是纯叶子能力包，只实现本接口，不感知治理与引用方
 type BackupCatalog interface {
 	// ListCreatedBefore 查询创建时间早于 beforeMs（毫秒）的清单行（正向无主候选扫描）
@@ -29,6 +33,17 @@ type BackupCatalog interface {
 	DeleteBackupFile(ctx context.Context, id int64) error
 	// DeleteBackupRecord 仅删除备份清单行（不动磁盘文件）——文件删除失败后用户明确选择「仅删记录」的降级路径
 	DeleteBackupRecord(ctx context.Context, id int64) error
+	// GetById 按ID查清单行（缺失确认链重读记录与最新保管路径；无命中返回 gorm.ErrRecordNotFound）
+	GetById(ctx context.Context, id int64) (*entity.Backup, error)
+	// BackupFilePresent 检查清单行保管路径当前是否有文件（三态：在位 true/确定缺失 false,nil/
+	// 无法核验 false,err）——缺失确认链据此跳过误报或保留诊断错误
+	BackupFilePresent(ctx context.Context, backup *entity.Backup) (bool, error)
+}
+
+// Transactor 数据库事务执行器（事务 DB 实例经 ctx 传递，各仓储事务感知后并入同一事务；
+// app.go 以 dbTransactorAdapter 装配）。缺失确认链用它把引用清列与清单行删除收进单事务
+type Transactor interface {
+	ExecInTransaction(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
 // BackupReferencer 备份引用方（由行内嵌 backup_id 列的业务方实现：persistentStore.Service、plugin.Service）。
@@ -80,9 +95,15 @@ type Service struct {
 	catalog     BackupCatalog
 	referencers []BackupReferencer
 	retention   RetentionDaysProvider
-	stopCh      chan struct{}
-	stopOnce    sync.Once
-	runMu       sync.Mutex // 对账轮次互斥（手动触发与定时巡检并发时串行，避免双轮并跑重复清列）
+	// confirmTx 缺失确认链的事务执行器（SetMissingConfirmTx 注入；未注入时确认返回装配错误，
+	// 不降级为无事务执行——引用清列与清单行删除必须同事务）
+	confirmTx Transactor
+	// confirmMu 缺失确认串行锁：批量确认与重复确认（手动/自动修复）并发提交时逐条执行，
+	// 避免同一清单行被并发确认
+	confirmMu sync.Mutex
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	runMu     sync.Mutex // 对账轮次互斥（手动触发与定时巡检并发时串行，避免双轮并跑重复清列）
 	// 备份管理面板统计缓存：逐行文件字节数（全量 os.Stat 大库可达秒级，TTL 内复用；
 	// 删除/巡检后失效）。引用态计数与超期圈定不进缓存——保留期调整/引用变化即时生效，
 	// 「清理全部无主」不拿旧圈定。statsMu 同时串行化统计计算（缓存 map 的补写在锁内共享）
@@ -164,24 +185,80 @@ func (s *Service) RunOnce(ctx context.Context) ReconciliationResult {
 	return result
 }
 
-// ClearBackupRefs 按 ID 清除各引用方对清单行的引用（backup 行已被删除后的联动清列，
-// 供 fsmonitor 确认流在删行后即时调用——回收站可复原状态随之即时准确）。
-// 与反向对账共用引用方枚举与清列能力，即时形态；单方失败 Warn 不中断，
-// 残余悬空引用由既有反向对账兜底。返回首个失败错误供调用方记日志
-func (s *Service) ClearBackupRefs(ctx context.Context, backupIds []int64) error {
-	if len(backupIds) == 0 {
+// SetMissingConfirmTx 注入缺失确认链的事务执行器（app.go 以 dbTransactorAdapter 装配）。
+// 未注入时缺失确认返回装配错误，不降级为无事务执行
+func (s *Service) SetMissingConfirmTx(tx Transactor) {
+	s.confirmTx = tx
+}
+
+// ConfirmMissingBackup 确认一份备份缺失（实现 fsmonitor.BackupMissingConfirmer：
+// app.go 注入 fsmonitor，手动确认与自动修复共用本链路）。
+// 按 ID 重读记录与最新保管路径：清单行已不存在按幂等成功处理；文件在位属缺失误报，
+// 结束提示且不改动任何数据；无法核验（权限/设备/路径非法）保留记录返回诊断错误；
+// 确定缺失才在单事务内先严格清除各已登记引用方的 backup_id、再删备份清单行——
+// 本链路只影响数据库，任何分支都不删除磁盘文件。任一引用方失败或清单行在核验后
+// 被并发改动（路径更新）即整体回滚并返回错误，条目保留可重新确认
+func (s *Service) ConfirmMissingBackup(ctx context.Context, backupId int64) error {
+	s.confirmMu.Lock()
+	defer s.confirmMu.Unlock()
+
+	if s.confirmTx == nil {
+		return fmt.Errorf("缺失确认事务能力未装配，已保留清单行 %d", backupId)
+	}
+	verified, err := s.catalog.GetById(ctx, backupId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil // 清单行已不存在（重复确认/并发确认）：幂等成功
+		}
+		return fmt.Errorf("读取备份清单行 %d 失败: %w", backupId, err)
+	}
+	if verified == nil {
 		return nil
 	}
-	var firstErr error
+	present, err := s.catalog.BackupFilePresent(ctx, verified)
+	if err != nil {
+		return err // 无法核验：保留记录，报诊断错误
+	}
+	if present {
+		// 文件在位：缺失误报（事件与核验之间文件移回等瞬态），结束该缺失提示
+		logger.Log.Infow("[backupGovernance] 备份缺失确认为误报，文件在位保留清单行", "backupId", backupId, "filePath", verified.FilePath.String)
+		return nil
+	}
+	if err := s.confirmTx.ExecInTransaction(ctx, func(txCtx context.Context) error {
+		return s.confirmMissingInTx(txCtx, backupId, verified)
+	}); err != nil {
+		logger.Log.Warnw("[backupGovernance] 备份缺失确认失败，事务已回滚，清单行保留可重新确认", "backupId", backupId, "error", err)
+		return err
+	}
+	logger.Log.Infow("[backupGovernance] 备份缺失确认完成：引用已清、清单行已删除", "backupId", backupId, "filePath", verified.FilePath.String)
+	return nil
+}
+
+// confirmMissingInTx 缺失确认的事务内段：以核验时点为准校验并发改动，先严格清除各引用方
+// （逐方 fail-fast，任一失败即回滚），再删备份清单行（仅删记录，不动磁盘文件）
+func (s *Service) confirmMissingInTx(ctx context.Context, backupId int64, verified *entity.Backup) error {
+	current, err := s.catalog.GetById(ctx, backupId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil // 事务开启前已被并发确认删除：幂等成功
+		}
+		return fmt.Errorf("读取备份清单行 %d 失败: %w", backupId, err)
+	}
+	if current == nil {
+		return nil
+	}
+	if current.Workdir.String != verified.Workdir.String || current.FilePath.String != verified.FilePath.String {
+		return fmt.Errorf("备份清单行 %d 在核验后已被更新（保管路径变更），请重新确认", backupId)
+	}
 	for _, ref := range s.referencers {
-		if err := ref.ClearBackupRefsByBackupIDs(ctx, backupIds); err != nil {
-			logger.Log.Warnw("[backupGovernance] 联动清列失败", "referencer", ref.Name(), "backupIds", backupIds, "error", err)
-			if firstErr == nil {
-				firstErr = err
-			}
+		if err := ref.ClearBackupRefsByBackupIDs(ctx, []int64{backupId}); err != nil {
+			return fmt.Errorf("清除备份 %d 的业务引用失败（%s）: %w", backupId, ref.Name(), err)
 		}
 	}
-	return firstErr
+	if err := s.catalog.DeleteBackupRecord(ctx, backupId); err != nil {
+		return fmt.Errorf("删除缺失备份清单行 %d 失败: %w", backupId, err)
+	}
+	return nil
 }
 
 // collectReferenced 汇总各引用方的引用集；返回按方分组的引用列表与并集

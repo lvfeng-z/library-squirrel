@@ -61,18 +61,10 @@ func (f *fakeBackupReader) ListAllInWorkDir(ctx context.Context) ([]BackupRecord
 	return f.rows, nil
 }
 
-// fakeBackupRepairer 修复替身（记录删行/改路径调用）
+// fakeBackupRepairer 移动同步替身（记录改路径调用）
 type fakeBackupRepairer struct {
-	mu         sync.Mutex
-	deletedIds []int64
-	updated    map[int64]string
-}
-
-func (f *fakeBackupRepairer) DeleteRow(ctx context.Context, id int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.deletedIds = append(f.deletedIds, id)
-	return nil
+	mu      sync.Mutex
+	updated map[int64]string
 }
 
 func (f *fakeBackupRepairer) UpdateFilePath(ctx context.Context, id int64, newFilePath string) error {
@@ -85,17 +77,53 @@ func (f *fakeBackupRepairer) UpdateFilePath(ctx context.Context, id int64, newFi
 	return nil
 }
 
-// fakeRefCleaner 引用清列替身（记录调用 ID 集）
-type fakeRefCleaner struct {
-	mu  sync.Mutex
-	ids []int64
+// fakeMissingConfirmer 缺失确认替身（记录确认的清单行 ID；failErr 非空时模拟确认失败）
+type fakeMissingConfirmer struct {
+	mu      sync.Mutex
+	ids     []int64
+	failErr error
 }
 
-func (f *fakeRefCleaner) ClearBackupRefs(ctx context.Context, backupIds []int64) error {
+func (f *fakeMissingConfirmer) ConfirmMissingBackup(ctx context.Context, backupId int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ids = append(f.ids, backupIds...)
-	return nil
+	f.ids = append(f.ids, backupId)
+	return f.failErr
+}
+
+func (f *fakeMissingConfirmer) confirmedIds() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.ids...)
+}
+
+// fakeBackupFileRestorer 文件复原替身：按预置的「清单行 → 保管位置」映射执行移回
+// （backup.Service 同语义——文件从当前位置移回清单行记录的旧位置），记录复原的清单行 ID
+type fakeBackupFileRestorer struct {
+	mu      sync.Mutex
+	workDir string
+	homeBy  map[int64]string
+	ids     []int64
+}
+
+func (f *fakeBackupFileRestorer) RestoreBackupFile(ctx context.Context, backupId int64, currentRelPath string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	home, ok := f.homeBy[backupId]
+	if !ok {
+		return fmt.Errorf("未知清单行 %d 的保管位置", backupId)
+	}
+	f.ids = append(f.ids, backupId)
+	return os.Rename(
+		filepath.Join(f.workDir, filepath.FromSlash(currentRelPath)),
+		filepath.Join(f.workDir, filepath.FromSlash(home)),
+	)
+}
+
+func (f *fakeBackupFileRestorer) restoredIds() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.ids...)
 }
 
 // noopStoreRepairer store 域修复占位（Service 构造修复层的门槛条件，本组测试不触达其方法）
@@ -109,11 +137,14 @@ func (noopStoreRepairer) RenameDirectoryPrefix(ctx context.Context, oldPrefix, n
 	return 0, nil
 }
 
-// TestBackupWatcherFileRemove 文件 Remove：清单行命中产 backup 域 Delete；无行不报（外部无关文件）
+// TestBackupWatcherFileRemove 文件 Remove：清单行命中且文件确定缺失产 backup 域 Delete；
+// 文件在位（瞬态误报）跳过；无行不报（外部无关文件）
 func TestBackupWatcherFileRemove(t *testing.T) {
+	workDir := t.TempDir()
 	reader := &fakeBackupReader{rows: []BackupRecord{{ID: 7, FilePath: "backup/2026/08/23/a.mp4"}}}
-	w := newBackupWatcher(reader, func() string { return t.TempDir() })
+	w := newBackupWatcher(reader, func() string { return workDir })
 
+	// 文件确定缺失：上报 Delete
 	items := w.Process(context.Background(), FileChange{Kind: ChangeRemove, Path: "backup/2026/08/23/a.mp4", DetectedAt: 100})
 	if len(items) != 1 {
 		t.Fatalf("命中清单行的 Remove 应产 1 条，实际 %d", len(items))
@@ -121,6 +152,18 @@ func TestBackupWatcherFileRemove(t *testing.T) {
 	sc := items[0]
 	if sc.Domain != DomainBackup || sc.Kind != SemanticDelete || sc.BackupID != 7 || sc.FromPath != "backup/2026/08/23/a.mp4" {
 		t.Fatalf("语义变更字段不符: %+v", sc)
+	}
+
+	// 文件在位：瞬态误报，跳过缺失上报（核验按记录当前所指路径）
+	if err := os.MkdirAll(filepath.Join(workDir, "backup/2026/08/23"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "backup/2026/08/23/alive.mp4"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reader.rows = append(reader.rows, BackupRecord{ID: 8, FilePath: "backup/2026/08/23/alive.mp4"})
+	if items = w.Process(context.Background(), FileChange{Kind: ChangeRemove, Path: "backup/2026/08/23/alive.mp4", DetectedAt: 101}); len(items) != 0 {
+		t.Fatalf("文件在位的删除事件不应上报缺失（误报守卫），实际 %v", items)
 	}
 
 	items = w.Process(context.Background(), FileChange{Kind: ChangeRemove, Path: "backup/2026/08/23/unknown.mp4"})
@@ -213,8 +256,9 @@ func TestBackupScanSection(t *testing.T) {
 	}
 }
 
-// TestBackupAckRepair 确认联动：Delete.ack=删清单行+清引用；Delete.restore 拒绝（文件已失无从复原）；
-// Move.sync=行路径跟随；Move.restore=文件移回旧行路径
+// TestBackupAckRepair 确认联动：Delete.ack 经缺失确认链（确认方收到 ID；确认失败条目保留
+// 可重新确认）；Delete.restore 拒绝（文件已失无从复原）；Move.sync=行路径跟随；
+// Move.restore=文件移回旧行路径
 func TestBackupAckRepair(t *testing.T) {
 	workDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workDir, "backup/2026"), 0o755); err != nil {
@@ -224,11 +268,13 @@ func TestBackupAckRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	repairer := &fakeBackupRepairer{}
-	cleaner := &fakeRefCleaner{}
-	rm := NewRepairManager(noopStoreRepairer{}, repairer, cleaner, func() string { return workDir })
+	confirmer := &fakeMissingConfirmer{}
+	rm := NewRepairManager(noopStoreRepairer{}, repairer, confirmer, func() string { return workDir })
+	restorer := &fakeBackupFileRestorer{workDir: workDir, homeBy: map[int64]string{9: "backup/2026/old.mp4"}}
+	rm.SetBackupFileRestorer(restorer)
 	ctx := context.Background()
 
-	// Delete.ack
+	// Delete.ack：缺失确认链收到清单行 ID，成功后条目移除
 	id := rm.Enqueue(&SemanticChange{Domain: DomainBackup, Kind: SemanticDelete, FromPath: "backup/2026/a.mp4", BackupID: 7})
 	if id == 0 {
 		t.Fatal("backup 域 Delete 应入队")
@@ -236,11 +282,25 @@ func TestBackupAckRepair(t *testing.T) {
 	if err := rm.Confirm(ctx, id, ActionAck); err != nil {
 		t.Fatalf("ack 确认失败: %v", err)
 	}
-	if len(repairer.deletedIds) != 1 || repairer.deletedIds[0] != 7 {
-		t.Fatalf("应删除清单行 7，实际 %v", repairer.deletedIds)
+	if got := confirmer.confirmedIds(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("缺失确认应收到清单行 7，实际 %v", got)
 	}
-	if len(cleaner.ids) != 1 || cleaner.ids[0] != 7 {
-		t.Fatalf("应清除行 7 的引用，实际 %v", cleaner.ids)
+	if got := len(rm.ListPending()); got != 0 {
+		t.Fatalf("确认成功后条目应移除，实际剩余 %d 条", got)
+	}
+
+	// Delete.ack 失败：错误上抛且条目保留（可重新确认）
+	confirmer.failErr = fmt.Errorf("模拟引用清理失败")
+	id = rm.Enqueue(&SemanticChange{Domain: DomainBackup, Kind: SemanticDelete, FromPath: "backup/2026/a.mp4", BackupID: 8})
+	if err := rm.Confirm(ctx, id, ActionAck); err == nil {
+		t.Fatal("确认失败应返回错误")
+	}
+	if got := len(rm.ListPending()); got != 1 {
+		t.Fatalf("确认失败后条目应保留待重试，实际 %d 条", got)
+	}
+	confirmer.failErr = nil
+	if err := rm.Confirm(ctx, id, ActionAck); err != nil {
+		t.Fatalf("重试确认应成功: %v", err)
 	}
 
 	// Delete.restore 拒绝
@@ -258,10 +318,13 @@ func TestBackupAckRepair(t *testing.T) {
 		t.Fatalf("清单行 9 路径应同步到新位置，实际 %v", repairer.updated)
 	}
 
-	// Move.restore：文件从新路径移回旧行路径
+	// Move.restore：复原统一经备份模块执行（restorer 收到清单行 ID，文件从新路径移回旧行路径）
 	id = rm.Enqueue(&SemanticChange{Domain: DomainBackup, Kind: SemanticMove, FromPath: "backup/2026/old.mp4", ToPath: "backup/2026/moved.mp4", BackupID: 9})
 	if err := rm.Confirm(ctx, id, ActionRestore); err != nil {
 		t.Fatalf("restore 确认失败: %v", err)
+	}
+	if got := restorer.restoredIds(); len(got) != 1 || got[0] != 9 {
+		t.Fatalf("复原应经备份模块收到清单行 9，实际 %v", got)
 	}
 	if _, err := os.Stat(filepath.Join(workDir, "backup/2026/old.mp4")); err != nil {
 		t.Fatalf("文件应已移回旧路径: %v", err)

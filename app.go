@@ -225,6 +225,21 @@ type App struct {
 	WorkDirGuardHandler          *workdirGuard.Handler
 	AuthorInfoHandler            *authorInfo.Handler
 	WindowHandler                *window.Handler
+	// BackupAuditHandler 备份保管路径核对只读查询 Handler（旧库升级核对命令的 Wails 绑定入口，
+	// main 包内定义——核对能力跨 backup 与治理引用方装配面，不落单一业务模块）
+	BackupAuditHandler *BackupAuditHandler
+}
+
+// BackupAuditHandler 备份保管路径核对只读查询（Wails Service）：转发 App 同名命令。
+// 只读——不改写任何记录、不触碰任何文件
+type BackupAuditHandler struct {
+	app *App
+}
+
+// ListBackupPathDuplicates 只读查询备份保管路径重复组与无效路径行（旧库升级核对用）。
+// 逐组逐行含旧清单 ID、引用方、文件状态与内容校验值（SHA-256）
+func (h *BackupAuditHandler) ListBackupPathDuplicates(ctx context.Context) (*backup.BackupPathAuditReport, error) {
+	return h.app.ListBackupPathDuplicates(ctx)
 }
 
 // NewApp 创建Wails应用实例
@@ -323,6 +338,56 @@ func (app *App) SetMainWindow(window application.Window) {
 	if app.FileSysUtilService != nil {
 		app.FileSysUtilService.SetWindow(window)
 	}
+}
+
+// ListBackupPathDuplicates 只读查询命令：备份保管路径重复组与无效路径行清单（旧库升级
+// 核对用）。逐组逐行给出旧清单 ID、引用方、文件状态与内容校验值（SHA-256），引用方标注
+// 取自装配期登记的 BackupReferencer 枚举（persistent_store / plugin 现役引用集）。
+// 不改写任何记录、不触碰任何文件——历史重复组归属确认后的人工处置走既有删除/确认链路
+func (app *App) ListBackupPathDuplicates(ctx context.Context) (*backup.BackupPathAuditReport, error) {
+	report, err := app.BackupService.AuditBackupPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 引用方标注：各引用方引用集一次查齐构建集合（禁逐行查询），行内 ID 命中即补引用方名
+	type refSource struct {
+		name string
+		ids  map[int64]struct{}
+	}
+	sources := make([]refSource, 0, 2)
+	for _, s := range []struct {
+		name   string
+		lookup func() ([]int64, error)
+	}{
+		{"persistentStore", func() ([]int64, error) { return app.PersistentStoreService.ListReferencedBackupIDs(ctx) }},
+		{"plugin", func() ([]int64, error) { return app.PluginService.ListReferencedBackupIDs(ctx) }},
+	} {
+		ids, err := s.lookup()
+		if err != nil {
+			// 引用集查询失败标注留空（与治理对账的失败熔断同形：宁可少标不误标）
+			logger.Log.Warnw("备份路径核对引用集查询失败（引用方标注留空）", "referencer", s.name, "error", err)
+			continue
+		}
+		set := make(map[int64]struct{}, len(ids))
+		for _, id := range ids {
+			set[id] = struct{}{}
+		}
+		sources = append(sources, refSource{name: s.name, ids: set})
+	}
+	mark := func(rows []backup.BackupPathRowAudit) {
+		for i := range rows {
+			for _, src := range sources {
+				if _, hit := src.ids[rows[i].ManifestID]; hit {
+					rows[i].ReferencedBy = append(rows[i].ReferencedBy, src.name)
+				}
+			}
+		}
+	}
+	for gi := range report.Duplicates {
+		mark(report.Duplicates[gi].Rows)
+	}
+	mark(report.InvalidRows)
+	return report, nil
 }
 
 // LoadPlugins 加载已安装的插件（必须在 SetEventEmitter 之后、主窗口 native handle 就绪后调用）。
@@ -1062,6 +1127,12 @@ func (app *App) initAdvancedServices() error {
 	} else if n > 0 {
 		logger.Log.Infof("[backup] file_path 分隔符规范化完成，共 %d 条", n)
 	}
+	// 备份落位中断恢复（须早于 fsmonitor/治理启动——文件收口动作先于任何监控事件与
+	// 治理巡检发生）：逐条收敛 backup/recovery/ 下未决账本（幂等）；工作目录未配置时内部短路。
+	// 仍处于恢复中的清单行已排除在治理清理候选之外（ListCreatedBefore）
+	if err := app.BackupService.RecoverPendingOperations(context.Background()); err != nil {
+		logger.Log.Warnf("[backup] 落位中断恢复失败（待决现场保留，下次启动重试）: %v", err)
+	}
 	// store 存储目录注册（须先于 fsmonitor 启动——对账扫描根与 USN 缓存种子在监控启动时取注册
 	// 快照）：各业务域的库内持久数据子树在此登记，persistentStore 据白名单代管（落盘校验、指纹、
 	// 记录行、抑制登记）。前缀冲突/路径非法属装配错误，fail-fast 阻断启动
@@ -1075,8 +1146,11 @@ func (app *App) initAdvancedServices() error {
 	fsmonitorDeps.StoreRepairer = &storeRepairerAdapter{svc: app.PersistentStoreService}
 	fsmonitorDeps.BackupReader = &backupReaderAdapter{svc: app.BackupService}
 	fsmonitorDeps.BackupRepairer = &backupRepairerAdapter{svc: app.BackupService}
+	// backup 域文件复原（「复原」动作统一经备份模块：歧义路径拒绝、禁止覆盖移回、
+	// 目标占用返回冲突保留两边文件）
+	fsmonitorDeps.BackupFileRestorer = app.BackupService
 	// 治理服务在 fsmonitor 之后创建（引用方枚举依赖 plugin），闭包延迟解析——确认流调用发生在运行期，届时已就绪
-	fsmonitorDeps.BackupRefCleaner = &backupRefCleanerAdapter{getSvc: func() *backupGovernance.Service { return app.BackupGovernanceService }}
+	fsmonitorDeps.BackupMissingConfirmer = &backupMissingConfirmerAdapter{getSvc: func() *backupGovernance.Service { return app.BackupGovernanceService }}
 	fsmonitorDeps.Scanner = fsmonitor.NewScanner(fsmonitorDeps.StoreReader, fsmonitorDeps.BackupReader, func() string { return app.SettingsService.GetWorkDir() })
 	app.FsmonitorService = fsmonitor.NewService(
 		fsmonitorDeps,
@@ -1246,13 +1320,15 @@ func (app *App) initAdvancedServices() error {
 	// 追加其 BackupReferencer 实现——漏登记=该方备份被治理误判无主清理；登记时须确认该方自带终态清理
 	// 路径（消费式复原/物理删联动/手工入口），否则其引用永不释放、备份永不清（监视哨按年龄暴露）
 	app.BackupGovernanceService = backupGovernance.NewService(
-		app.BackupService, // BackupCatalog（保管清单目录面）
+		app.BackupService, // BackupCatalog（保管清单目录面 + 缺失确认链的在位核验/仅删记录）
 		[]backupGovernance.BackupReferencer{
 			app.PersistentStoreService, // persistent_store.backup_id（作品软删链，含已删行引用）
 			app.PluginService,          // plugin.backup_id（安装包备份，仅服务已安装版本的重装修复；卸载/换版直清，无长寿命引用）
 		},
 		app.SettingsService, // RetentionDaysProvider（无主备份保留期）
 	)
+	// 缺失确认链事务执行器：引用清列与清单行删除收进单事务（失败整体回滚，条目保留可重新确认）
+	app.BackupGovernanceService.SetMissingConfirmTx(&dbTransactorAdapter{db: app.db})
 	// 启动治理巡检后台 goroutine（启动即巡检一次 + 每 24h）
 	app.BackupGovernanceService.Start()
 
@@ -1648,27 +1724,24 @@ func (a *backupReaderAdapter) ListAllInWorkDir(ctx context.Context) ([]fsmonitor
 	return result, nil
 }
 
-// backupRepairerAdapter 将 backup.Service 适配为 fsmonitor.BackupRepairer
+// backupRepairerAdapter 将 backup.Service 适配为 fsmonitor.BackupRepairer（移动同步：改清单行保管路径）
 type backupRepairerAdapter struct {
 	svc *backup.Service
-}
-
-func (a *backupRepairerAdapter) DeleteRow(ctx context.Context, id int64) error {
-	return a.svc.DeleteBackup(ctx, id)
 }
 
 func (a *backupRepairerAdapter) UpdateFilePath(ctx context.Context, id int64, newFilePath string) error {
 	return a.svc.UpdateFilePath(ctx, id, newFilePath)
 }
 
-// backupRefCleanerAdapter 延迟解析 backupGovernance.Service 的引用清列适配器。
-// 装配时治理服务尚未创建（fsmonitor 段在前、治理段依赖 plugin 在后），经闭包运行期取用
-type backupRefCleanerAdapter struct {
+// backupMissingConfirmerAdapter 延迟解析 backupGovernance.Service 的缺失确认适配器。
+// 装配时治理服务尚未创建（fsmonitor 段在前、治理段依赖 plugin 在后），经闭包运行期取用。
+// 确认链只影响数据库：文件在位由治理侧核验跳过误报，真实缺失单事务内清引用+删清单行
+type backupMissingConfirmerAdapter struct {
 	getSvc func() *backupGovernance.Service
 }
 
-func (a *backupRefCleanerAdapter) ClearBackupRefs(ctx context.Context, backupIds []int64) error {
-	return a.getSvc().ClearBackupRefs(ctx, backupIds)
+func (a *backupMissingConfirmerAdapter) ConfirmMissingBackup(ctx context.Context, backupId int64) error {
+	return a.getSvc().ConfirmMissingBackup(ctx, backupId)
 }
 
 // toBackupRecord entity.Backup → fsmonitor.BackupRecord
@@ -1784,6 +1857,8 @@ func (app *App) initHandlers() {
 	)
 	app.FsmonitorHandler = fsmonitor.NewHandler(app.FsmonitorService)
 	app.BackupGovernanceHandler = backupGovernance.NewHandler(app.BackupGovernanceService)
+	// 备份保管路径核对只读查询 Handler（旧库升级核对命令；转发 App.ListBackupPathDuplicates）
+	app.BackupAuditHandler = &BackupAuditHandler{app: app}
 	app.WorkDirGuardHandler = workdirGuard.NewHandler(app.WorkDirGuard)
 	app.AuthorInfoHandler = authorInfo.NewHandler(app.AuthorInfoService)
 	// 主窗口句柄实时获取（构造时窗口尚未创建，运行时通过 mainWindow 实时读取原生句柄）

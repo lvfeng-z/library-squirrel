@@ -171,6 +171,8 @@ func main() {
 			application.NewService(app.ImportHandler),
 			application.NewService(app.FsmonitorHandler),
 			application.NewService(app.BackupGovernanceHandler),
+			// 备份保管路径核对只读查询（旧库升级核对命令：重复组+无效路径行+引用方+内容校验值）
+			application.NewService(app.BackupAuditHandler),
 			application.NewService(app.WorkDirGuardHandler),
 			application.NewService(app.AuthorInfoHandler),
 			application.NewService(app.WindowHandler),

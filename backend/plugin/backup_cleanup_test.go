@@ -65,6 +65,21 @@ func (f *fakeBackupProvider) DeleteBackup(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (f *fakeBackupProvider) ResolveBackupPathById(ctx context.Context, backupId int64) (string, error) {
+	row, ok := f.rows[backupId]
+	if !ok {
+		return "", nil
+	}
+	workdir, filePath := "", ""
+	if row.Workdir.Valid {
+		workdir = row.Workdir.String
+	}
+	if row.FilePath.Valid {
+		filePath = row.FilePath.String
+	}
+	return filepath.Join(workdir, filePath), nil
+}
+
 // markFailRepo 仓储装饰器：全方法委托真实仓储，MarkUninstalledAndClearBackup 注入失败
 // （模拟标记步骤 DB 错误，验证卸载整体中止且备份未动）
 type markFailRepo struct {

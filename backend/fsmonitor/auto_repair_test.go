@@ -84,8 +84,8 @@ func (r *payloadEmitter) lastPayload() (map[string]any, bool) {
 }
 
 // newAutoRepairService 构造带自动修复读取器的 Service 替身（emitter 可为 nil）
-func newAutoRepairService(repairer StoreRepairer, backupRepairer BackupRepairer, cleaner BackupRefCleaner, emitter EventEmitter, cfg AutoRepairConfig) *Service {
-	deps := &Deps{StoreRepairer: repairer, BackupRepairer: backupRepairer, BackupRefCleaner: cleaner}
+func newAutoRepairService(repairer StoreRepairer, backupRepairer BackupRepairer, confirmer BackupMissingConfirmer, emitter EventEmitter, cfg AutoRepairConfig) *Service {
+	deps := &Deps{StoreRepairer: repairer, BackupRepairer: backupRepairer, BackupMissingConfirmer: confirmer}
 	svc := NewService(deps, func() string { return "X:/wd" }, func() EventEmitter { return emitter })
 	if cfg.Enabled || cfg.Policies != nil {
 		svc.SetAutoRepairReader(func() AutoRepairConfig { return cfg })
@@ -270,22 +270,22 @@ func TestAutoRepairStoreDeleteAck(t *testing.T) {
 	}
 }
 
-// TestAutoRepairBackupDeleteAck 风险5：backup Delete 自动 ack 走删清单行 + 清引用方列（不可逆性高于 store 域）
+// TestAutoRepairBackupDeleteAck 风险5：backup Delete 自动 ack 走缺失确认链（治理模块事务链，
+// 只影响数据库；不可逆性高于 store 域）
 func TestAutoRepairBackupDeleteAck(t *testing.T) {
-	repairer := &fakeBackupRepairer{}
-	cleaner := &fakeRefCleaner{}
-	svc := newAutoRepairService(noopStoreRepairer{}, repairer, cleaner, nil, AutoRepairConfig{
+	confirmer := &fakeMissingConfirmer{}
+	svc := newAutoRepairService(noopStoreRepairer{}, nil, confirmer, nil, AutoRepairConfig{
 		Enabled:  true,
 		Policies: map[string]string{"backup:Delete": "ack"},
 	})
 	svc.dispatchSemanticChange(context.Background(),
 		&SemanticChange{Domain: DomainBackup, Kind: SemanticDelete, FromPath: "backup/2026/a.mp4", BackupID: 7},
 		changeSourceLive)
-	if len(repairer.deletedIds) != 1 || repairer.deletedIds[0] != 7 {
-		t.Fatalf("backup Delete 自动 ack 应删清单行 7，实际 %v", repairer.deletedIds)
+	if got := confirmer.confirmedIds(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("backup Delete 自动 ack 应经缺失确认链确认行 7，实际 %v", got)
 	}
-	if len(cleaner.ids) != 1 || cleaner.ids[0] != 7 {
-		t.Fatalf("backup Delete 自动 ack 应清引用 7，实际 %v", cleaner.ids)
+	if len(svc.ListPendingChanges()) != 0 {
+		t.Fatalf("自动确认成功后不应入队，实际 %d 条待修复", len(svc.ListPendingChanges()))
 	}
 }
 

@@ -20,10 +20,12 @@ type StoreStateResolver interface {
 	ResolveFileState(ctx context.Context, relPath string) (completed bool, deleted bool, backupId int64)
 }
 
-// BackupPathResolver 按备份清单行 ID 取备份文件绝对路径（/store/ 兜底：软删记录文件在 backup/）
+// BackupPathResolver 按备份清单行 ID 取备份文件绝对路径（/store/ 兜底：软删记录文件在 backup/）。
+// 还原消费统一经备份模块判断记录是否共享实际文件——歧义路径（历史重复组）拒绝服务，
+// 返回错误由调用方按 404 降级并记诊断日志
 type BackupPathResolver interface {
-	// ResolveBackupPathById 无备份返回空串
-	ResolveBackupPathById(ctx context.Context, backupId int64) string
+	// ResolveBackupPathById 无备份/行缺失返回空串，歧义路径返回错误
+	ResolveBackupPathById(ctx context.Context, backupId int64) (string, error)
 }
 
 // StoreFileHandler 从工作目录提供文件服务的 HTTP Handler
@@ -114,7 +116,14 @@ func (h *StoreFileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if deleted {
 			if h.backupResolver != nil && backupId > 0 {
-				if backupPath := h.backupResolver.ResolveBackupPathById(r.Context(), backupId); backupPath != "" {
+				backupPath, resolveErr := h.backupResolver.ResolveBackupPathById(r.Context(), backupId)
+				if resolveErr != nil {
+					// 歧义路径（历史重复组归属未核对）：拒绝以备份兜底服务，按 404 降级并记诊断日志
+					logger.Log.Warnw("/store/ 软删记录备份路径解析被拒绝（歧义路径保全）", "relPath", lookupPath, "backupId", backupId, "error", resolveErr)
+					http.NotFound(w, r)
+					return
+				}
+				if backupPath != "" {
 					if bInfo, bErr := os.Stat(backupPath); bErr == nil && !bInfo.IsDir() {
 						h.serveFile(w, r, backupPath)
 						return

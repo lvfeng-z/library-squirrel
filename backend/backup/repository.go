@@ -28,6 +28,12 @@ func NewRepository(db *gorm.DB) *BackupRepository {
 	}
 }
 
+// dbFromCtx 获取当前 context 对应的 GORM DB 实例（事务感知）。消费守卫在治理确认链的
+// 事务内被调用，键占用查询须沿用调用方事务连接（单写者连接池下另取连接会死锁）
+func (r *BackupRepository) dbFromCtx(ctx context.Context) *gorm.DB {
+	return database.DBFromContext(ctx, r.GORM())
+}
+
 // ListCreatedBefore 查询创建时间早于 beforeMs（毫秒）的清单行（backup 表无软删，普通查询；
 // 供备份治理正向无主候选扫描）
 func (r *BackupRepository) ListCreatedBefore(ctx context.Context, beforeMs int64) ([]*entity.Backup, error) {
@@ -44,6 +50,25 @@ func (r *BackupRepository) ListAllIDs(ctx context.Context) ([]int64, error) {
 	var ids []int64
 	err := r.GORM().WithContext(ctx).Model(&entity.Backup{}).Pluck("id", &ids).Error
 	return ids, err
+}
+
+// CountAll 全量清单行计数（审计报告的总量预读）
+func (r *BackupRepository) CountAll(ctx context.Context) (int64, error) {
+	var total int64
+	err := r.dbFromCtx(ctx).Model(&entity.Backup{}).Count(&total).Error
+	return total, err
+}
+
+// ListByKey 按规范化保管路径键查清单行（唯一索引键列精确匹配）。
+// 占用检查、消费守卫与路径同步冲突判定共用；键列为 NULL 的行（空路径旧行、键列未回填行）
+// 不命中——键列完备性由启动迁移回填与写入侧维护保证。dbFromCtx 模式：守卫在治理确认链
+// 事务内被调用，须沿用调用方事务连接
+func (r *BackupRepository) ListByKey(ctx context.Context, workdirKey string, filePathKey string) ([]*entity.Backup, error) {
+	rows := make([]*entity.Backup, 0)
+	err := r.dbFromCtx(ctx).
+		Where("workdir_key = ? AND file_path_key = ?", workdirKey, filePathKey).
+		Find(&rows).Error
+	return rows, err
 }
 
 // GetByFilePathInWorkDir 按保管路径精确查指定工作目录的清单行，无命中返回 (nil, nil)。
@@ -82,9 +107,11 @@ func (r *BackupRepository) ListAllInWorkDir(ctx context.Context, workDir string)
 	return rows, err
 }
 
-// UpdateFilePath 更新清单行保管路径（fsmonitor backup 域移动同步：行路径跟随文件新位置）
-func (r *BackupRepository) UpdateFilePath(ctx context.Context, id int64, filePath string) error {
-	return r.GORM().WithContext(ctx).Model(&entity.Backup{}).Where("id = ?", id).Update("file_path", filePath).Error
+// UpdateFilePath 更新清单行保管路径及其规范化键（fsmonitor backup 域移动同步：
+// 行路径跟随文件新位置；键由调用方按备份模块规范化函数算好传入，与索引键列口径一致）
+func (r *BackupRepository) UpdateFilePath(ctx context.Context, id int64, filePath string, filePathKey string) error {
+	return r.dbFromCtx(ctx).Model(&entity.Backup{}).Where("id = ?", id).
+		Updates(map[string]any{"file_path": filePath, "file_path_key": filePathKey}).Error
 }
 
 // NormalizeFilePaths 规范化 file_path 分隔符为正斜杠（历史行曾以反斜杠入库，与

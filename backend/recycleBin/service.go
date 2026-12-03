@@ -57,14 +57,14 @@ type WorkRestorer interface {
 	DeleteWorkAndSurroundingData(ctx context.Context, id int64) error
 }
 
-// BackupReader 备份读取/还原能力接口（由 backup.Service 实现）
+// BackupReader 备份消费能力接口（由 backup.Service 实现）。
+// 还原与删除统一经备份模块执行——模块内判断记录是否共享实际文件，歧义路径（历史重复组）
+// 拒绝消费，调用方不自行拼接备份路径或建立防碰撞逻辑
 type BackupReader interface {
-	// GetById 根据 ID 获取备份保管清单行
-	GetById(ctx context.Context, id int64) (*domain.Backup, error)
-	// GetBackupPath 获取备份文件的绝对路径
-	GetBackupPath(backup *domain.Backup) string
-	// RestoreFile 从备份路径还原文件到目标绝对路径
-	RestoreFile(ctx context.Context, backupPath string, targetPath string) error
+	// RestoreBackupById 把清单行 ID 指向的备份文件还原到目标绝对路径
+	//（统一还原入口：歧义路径拒绝；源端 backup/ 域操作抑制在实现内登记；
+	// 目标端 store/ 白名单抑制仍由调用方登记）
+	RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error
 	// DeleteBackup 删除备份的磁盘文件与清单行（文件缺失容忍；真实删除失败不删记录并返回错误）
 	DeleteBackup(ctx context.Context, id int64) error
 	// DeleteBackupFile 仅删除备份的磁盘文件（清单行不动；文件缺失容忍，真实删除失败返回错误）——
@@ -371,16 +371,10 @@ func (s *Service) restoreWorkFiles(ctx context.Context, workId int64) ([]int64, 
 			// 无备份行（外部删除失效或备份失败残留）无文件可还原
 			continue
 		}
-		backup, err := s.backupReader.GetById(ctx, st.BackupID.Int64)
-		if err != nil || backup == nil {
-			logger.Log.Warnf("还原作品 %d 备份 %d 失败（清单行缺失，跳过）: %v", workId, st.BackupID.Int64, err)
-			continue
-		}
 		relPath := st.FilePath.String
 		storeRegistry.Suppress(relPath)
-		backupAbsPath := s.backupReader.GetBackupPath(backup)
 		targetAbs := filepath.Join(s.workDirGetter(), relPath)
-		err = s.backupReader.RestoreFile(ctx, backupAbsPath, targetAbs)
+		err := s.backupReader.RestoreBackupById(ctx, st.BackupID.Int64, targetAbs)
 		storeRegistry.Release(relPath)
 		if err != nil {
 			logger.Log.Warnf("还原作品 %d 备份文件失败（跳过继续，部分复原）: %v", workId, err)
@@ -608,16 +602,11 @@ func (s *Service) RestoreStore(ctx context.Context, storeId int64) error {
 		}
 	}
 
-	// 4. 文件还原（backup → 原路径；操作抑制登记防 fsmonitor 误报）
-	backup, err := s.backupReader.GetById(ctx, st.BackupID.Int64)
-	if err != nil || backup == nil {
-		return fmt.Errorf("查询备份 %d 失败: %w", st.BackupID.Int64, err)
-	}
+	// 4. 文件还原（backup → 原路径；操作抑制登记防 fsmonitor 误报；歧义路径由备份模块拒绝）
 	relPath := st.FilePath.String
 	storeRegistry.Suppress(relPath)
-	backupAbsPath := s.backupReader.GetBackupPath(backup)
 	targetAbs := filepath.Join(s.workDirGetter(), relPath)
-	rerr := s.backupReader.RestoreFile(ctx, backupAbsPath, targetAbs)
+	rerr := s.backupReader.RestoreBackupById(ctx, st.BackupID.Int64, targetAbs)
 	storeRegistry.Release(relPath)
 	if rerr != nil {
 		return fmt.Errorf("还原备份文件失败: %w", rerr)

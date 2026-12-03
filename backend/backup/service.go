@@ -2,14 +2,11 @@ package backup
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model"
@@ -24,6 +21,18 @@ import (
 // BackupRootDirName 备份根目录名（单一源在 storeRegistry.BackupDirPath，本常量供模块内外引用）
 const BackupRootDirName = storeRegistry.BackupDirPath
 
+// 保管路径消费守卫错误（调用方按 errors.Is 分流；文案为用户可读原因）
+var (
+	// ErrAmbiguousBackupPath 多条清单行共享同一规范化保管路径（历史重复组，归属未核对）：
+	// 拒绝删除/还原/路径解析等直接消费，文件与记录保全，待核对后处置
+	ErrAmbiguousBackupPath = errors.New("备份路径由多条清单行共享（历史重复未核对），已拒绝操作以保全文件")
+	// ErrBackupPathOccupied 目标保管路径已被其他清单行占用（路径同步/移动同步拒绝改写，
+	// 不覆盖文件、不动其他记录）
+	ErrBackupPathOccupied = errors.New("备份路径已被其他清单行占用，拒绝改写")
+	// ErrRestoreTargetOccupied 复原移动的目标位置已被占用：禁止覆盖，两边文件保留
+	ErrRestoreTargetOccupied = errors.New("复原目标位置已有文件，两边文件均保留，请人工核对")
+)
+
 // Repository 备份仓储接口（由 service 定义需要的数据库操作方法）
 type Repository interface {
 	// Create 新建备份清单行
@@ -36,29 +45,39 @@ type Repository interface {
 	ListCreatedBefore(ctx context.Context, beforeMs int64) ([]*entity.Backup, error)
 	// ListAllIDs 全量投影清单行 ID（治理反向悬空判定的现存集）
 	ListAllIDs(ctx context.Context) ([]int64, error)
+	// CountAll 全量清单行计数（审计报告的总量预读）
+	CountAll(ctx context.Context) (int64, error)
 	// PageBackups 分页查询保管清单（create_time 倒序）；includeIDs/excludeIDs 为 ID 集过滤，nil=无该向过滤
 	PageBackups(ctx context.Context, pageNumber, pageSize int, includeIDs []int64, excludeIDs []int64) (*model.Page[entity.Backup], error)
 	// GetByFilePathInWorkDir 按保管路径精确查指定工作目录的清单行（无命中返回 nil）
 	GetByFilePathInWorkDir(ctx context.Context, workDir string, filePath string) (*entity.Backup, error)
+	// ListByKey 按规范化保管路径键查清单行（唯一索引键列匹配；键列未回填的行不命中——
+	// 键列由迁移回填与写入侧维护保证完备）。占用检查、消费守卫与路径同步冲突判定共用
+	ListByKey(ctx context.Context, workdirKey string, filePathKey string) ([]*entity.Backup, error)
 	// ListByPathPrefixInWorkDir 按路径前缀查指定工作目录的清单行（目录前缀圈定受影响行）
 	ListByPathPrefixInWorkDir(ctx context.Context, workDir string, prefix string) ([]*entity.Backup, error)
 	// ListAllInWorkDir 全量查指定工作目录中保管路径有效的清单行（离线对账数据源）
 	ListAllInWorkDir(ctx context.Context, workDir string) ([]*entity.Backup, error)
-	// UpdateFilePath 更新清单行保管路径（移动同步）
-	UpdateFilePath(ctx context.Context, id int64, filePath string) error
+	// UpdateFilePath 更新清单行保管路径及其规范化键（移动同步；键由调用方按规范化函数算好传入）
+	UpdateFilePath(ctx context.Context, id int64, filePath string, filePathKey string) error
 	// NormalizeFilePaths 规范化 file_path 分隔符为正斜杠，返回修正行数（启动迁移：历史反斜杠行修正）
 	NormalizeFilePaths(ctx context.Context) (int64, error)
 }
 
-// Service 备份服务（纯文件仓库：移入保管/取回/清理，不感知备份来源）
+// Service 备份服务（纯文件仓库：移入保管/取回/清理，不感知备份来源）。
+// 新备份文件的独占落位与中断恢复由本模块独家负责：调用方只提供源路径并消费结果，
+// 禁止预检目标、拼备份文件名、加锁、占位、序列化任务或自行换名重试
 type Service struct {
 	repo          Repository
 	workDirGetter func() string // 每次调用获取最新的 workDir（从设置管理器读取）
+	// removeSourceFile 跨卷移动的源文件删除口（默认 os.Remove；唯一注入用途是
+	// 测试模拟删除失败——文件被占用/只读时删除报错的真实形态）
+	removeSource func(path string) error
 }
 
 // NewService 创建备份服务
 func NewService(repo Repository, workDirGetter func() string) *Service {
-	return &Service{repo: repo, workDirGetter: workDirGetter}
+	return &Service{repo: repo, workDirGetter: workDirGetter, removeSource: os.Remove}
 }
 
 // getWorkDir 获取当前 workDir（每次从设置管理器读取最新值）
@@ -80,97 +99,33 @@ func (s *Service) suppressWithinWorkDir(absPath string) func() {
 	return func() { storeRegistry.Release(rel) }
 }
 
-// storeFile 将源文件收入备份目录并建保管清单行；copy=true 复制保留源文件（安装包备份），false 移动（O(1) 同文件系统）
-func (s *Service) storeFile(ctx context.Context, sourcePath string, copy bool) (*entity.Backup, error) {
-	// 备份目录与清单行 Workdir 都以已配置的库根为基准，未配置即拒绝（清单行不再落空串 Workdir）
-	if err := settings.RefuseIfUnconfigured(s.getWorkDir(), "backup"); err != nil {
-		return nil, err
-	}
-	if !util.FileExists(sourcePath) {
-		return nil, fmt.Errorf("备份失败，源文件不存在: %s", sourcePath)
-	}
-
-	workDir := s.getWorkDir()
-	fileName := filepath.Base(sourcePath)
-
-	// 源文件移出扫描目录会触发旧路径 Remove 事件（跨目录 rename 旧路径事件不被
-	// fsnotify 吞掉），在文件操作点登记抑制，避免 fsmonitor 将内部移动误报为外部
-	// 删除。源路径不在 workDir 内（Rel 逃逸）时不登记——监控树外路径本就无事件。
-	if !copy {
-		if rel, err := filepath.Rel(workDir, sourcePath); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			storeRegistry.Suppress(rel)
-			defer storeRegistry.Release(rel)
-		}
-	}
-
-	// 按日期构建备份目录：backup/YYYY/MM/DD/
-	now := time.Now()
-	// relPath 域用 path.Join（正斜杠基准，入库/做键）；absPath 拼接才用 filepath.Join
-	relativeDir := path.Join(
-		BackupRootDirName,
-		fmt.Sprintf("%04d", now.Year()),
-		fmt.Sprintf("%02d", now.Month()),
-		fmt.Sprintf("%02d", now.Day()),
-	)
-	absoluteDir := filepath.Join(workDir, relativeDir)
-	if err := util.CreateDirIfNotExists(absoluteDir); err != nil {
-		return nil, err
-	}
-
-	// 处理文件名冲突
-	finalFileName := fileName
-	finalAbsolutePath := filepath.Join(absoluteDir, finalFileName)
-	maxRetries := 50
-	for util.FileExists(finalAbsolutePath) {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("备份失败，上下文已取消: %w", ctx.Err())
-		}
-		if maxRetries <= 0 {
-			return nil, fmt.Errorf("备份失败，文件名冲突重试次数超限: %s", fileName)
-		}
-		maxRetries--
-		finalFileName = addSuffix(finalFileName, fmt.Sprintf("_%d", util.GetCurrentTimestamp()))
-		finalAbsolutePath = filepath.Join(absoluteDir, finalFileName)
-		logger.Log.Infof("文件已存在，尝试文件名: %s", finalFileName)
-	}
-
-	if copy {
-		if err := util.CopyFile(sourcePath, finalAbsolutePath); err != nil {
-			return nil, fmt.Errorf("备份失败，复制文件出错: %w", err)
-		}
-	} else {
-		// 移动源文件到备份目录（同文件系统下 O(1)）
-		if err := os.Rename(sourcePath, finalAbsolutePath); err != nil {
-			// 跨文件系统时回退为复制
-			logger.Log.Warnf("移动备份失败（回退为复制）: %v", err)
-			if copyErr := util.CopyFile(sourcePath, finalAbsolutePath); copyErr != nil {
-				return nil, fmt.Errorf("移动备份失败，回退复制也失败: %w（原始移动错误: %v）", copyErr, err)
-			}
-			// 复制成功后删除源文件
-			_ = os.Remove(sourcePath)
-		}
-	}
-
-	// 建保管清单行，file_path 存储相对路径
-	backup := entity.NewBackup()
-	backup.FileName = sql.NullString{String: finalFileName, Valid: true}
-	backup.FilePath = sql.NullString{String: path.Join(relativeDir, finalFileName), Valid: true}
-	backup.Workdir = sql.NullString{String: workDir, Valid: true}
-	if err := s.repo.Create(ctx, backup); err != nil {
-		return nil, err
-	}
-	return backup, nil
+// CreateBackup 复制源文件到备份目录并建保管清单行（保留源文件；供安装包备份等需保留源的场景）。
+// 落位由本模块独占完成：同名并发各自保留原始内容，预置目标不受影响
+func (s *Service) CreateBackup(ctx context.Context, sourcePath string) (*entity.Backup, error) {
+	return s.placeStoreFile(ctx, sourcePath, newOperationID(), true, false)
 }
 
-// CreateBackup 复制源文件到备份目录并建保管清单行（保留源文件；供安装包备份等需保留源的场景）
-func (s *Service) CreateBackup(ctx context.Context, sourcePath string) (*entity.Backup, error) {
-	return s.storeFile(ctx, sourcePath, true)
+// CreateBackupWithOperation 带调用方操作标识的复制备份：调用方在发起前生成操作标识，
+// 清单提交后调用方未拿到 ID（进程中断）时，可凭同一标识重试或经 ClaimBackupByOperation
+// 认领同一备份，不会产生重复备份
+func (s *Service) CreateBackupWithOperation(ctx context.Context, opID string, sourcePath string) (*entity.Backup, error) {
+	return s.placeStoreFile(ctx, sourcePath, opID, true, true)
 }
 
 // MoveToBackup 移动源文件到备份目录并建保管清单行，返回清单行 ID
-// （供 store 软删链：文件离开 store/ 移入 backup/，行内嵌 backup_id 引用本清单行）
+// （供 store 软删链：文件离开 store/ 移入 backup/，行内嵌 backup_id 引用本清单行）。
+// 同卷移动使用文件系统级禁止覆盖操作，跨卷自动转暂存复制并在清单提交后核验删源
 func (s *Service) MoveToBackup(ctx context.Context, absFilePath string) (int64, error) {
-	backup, err := s.storeFile(ctx, absFilePath, false)
+	backup, err := s.placeStoreFile(ctx, absFilePath, newOperationID(), false, false)
+	if err != nil {
+		return 0, err
+	}
+	return backup.GetID(), nil
+}
+
+// MoveToBackupWithOperation 带调用方操作标识的移动备份（幂等语义同 CreateBackupWithOperation）
+func (s *Service) MoveToBackupWithOperation(ctx context.Context, opID string, absFilePath string) (int64, error) {
+	backup, err := s.placeStoreFile(ctx, absFilePath, opID, false, true)
 	if err != nil {
 		return 0, err
 	}
@@ -182,13 +137,33 @@ func (s *Service) GetById(ctx context.Context, id int64) (*entity.Backup, error)
 	return s.repo.GetById(ctx, id)
 }
 
-// ListCreatedBefore 查询创建时间早于 beforeMs（毫秒）的备份清单行
-// （实现 backupGovernance.BackupCatalog：正向无主候选的扫描数据源）
+// ListCreatedBefore 查询创建时间早于 beforeMs 的备份清单行
+// （实现 backupGovernance.BackupCatalog：正向无主候选的扫描数据源）。
+// 仍处于恢复中的清单行排除在候选之外——恢复未收敛前不受保留期清理
 func (s *Service) ListCreatedBefore(ctx context.Context, beforeMs int64) ([]*entity.Backup, error) {
-	return s.repo.ListCreatedBefore(ctx, beforeMs)
+	rows, err := s.repo.ListCreatedBefore(ctx, beforeMs)
+	if err != nil {
+		return nil, err
+	}
+	recovering := s.pendingRecoveryManifestIDs()
+	if len(recovering) == 0 || len(rows) == 0 {
+		return rows, nil
+	}
+	recoveringSet := make(map[int64]struct{}, len(recovering))
+	for _, id := range recovering {
+		recoveringSet[id] = struct{}{}
+	}
+	filtered := make([]*entity.Backup, 0, len(rows))
+	for _, row := range rows {
+		if _, hit := recoveringSet[row.GetID()]; !hit {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered, nil
 }
 
-// ListAllIDs 全量投影备份清单行 ID（实现 backupGovernance.BackupCatalog：反向悬空判定的现存集）
+// ListAllIDs 全量投影备份清单行 ID（实现 backupGovernance.BackupCatalog：反向悬空判定的现存集）。
+// 全量真值面，不排除恢复中的行——已写入业务引用的行不可被判定悬空清列
 func (s *Service) ListAllIDs(ctx context.Context) ([]int64, error) {
 	return s.repo.ListAllIDs(ctx)
 }
@@ -218,9 +193,65 @@ func (s *Service) ListAllInWorkDir(ctx context.Context) ([]*entity.Backup, error
 	return s.repo.ListAllInWorkDir(ctx, s.getWorkDir())
 }
 
-// UpdateFilePath 更新清单行保管路径（fsmonitor backup 域移动同步：行路径跟随文件新位置）
+// UpdateFilePath 更新清单行保管路径（fsmonitor backup 域移动同步：行路径跟随文件新位置）。
+// 目标规范化键已被其他清单行占用时拒绝（ErrBackupPathOccupied）——路径同步不得覆盖文件
+// 或把其他记录改写出歧义；同步到本行自身的等价路径（大小写/分隔符变体）放行
 func (s *Service) UpdateFilePath(ctx context.Context, id int64, newFilePath string) error {
-	return s.repo.UpdateFilePath(ctx, id, newFilePath)
+	row, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		return fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if row == nil {
+		return nil
+	}
+	newKey := entity.NormalizeBackupRelPathKey(newFilePath)
+	if err := s.ensureKeyFreeFor(ctx, row, newKey); err != nil {
+		return err
+	}
+	return s.repo.UpdateFilePath(ctx, id, newFilePath, newKey)
+}
+
+// ensureKeyFreeFor 校验目标规范化键未被其他清单行占用（本行自身等价路径放行）。
+// 行的规范化键无效（缺工作目录或路径异常）时跳过占用判定——此类行由审计报告为阻塞项
+func (s *Service) ensureKeyFreeFor(ctx context.Context, row *entity.Backup, newKey string) error {
+	if newKey == "" || !row.Workdir.Valid || entity.NormalizeBackupWorkdirKey(row.Workdir.String) == "" {
+		return nil
+	}
+	others, err := s.repo.ListByKey(ctx, entity.NormalizeBackupWorkdirKey(row.Workdir.String), newKey)
+	if err != nil {
+		return fmt.Errorf("查询备份路径占用失败: %w", err)
+	}
+	for _, other := range others {
+		if other.GetID() != row.GetID() {
+			return fmt.Errorf("%w: 清单行 %d 已占用 %s", ErrBackupPathOccupied, other.GetID(), newKey)
+		}
+	}
+	return nil
+}
+
+// ensureConsumable 消费守卫：该行与其他清单行共享同一物理保管路径（规范化键相同）时
+// 拒绝消费（ErrAmbiguousBackupPath）——历史重复组归属未核对，删除/还原/预览一律拒绝，
+// 文件与记录保全待核对。行的路径形态无效（空路径/异常形态）时跳过判定，由审计报告暴露。
+// 唯一索引生效后新重复不可再产生，守卫覆盖存量阻塞库与索引安装前的窗口
+func (s *Service) ensureConsumable(ctx context.Context, row *entity.Backup) error {
+	if !row.Workdir.Valid || row.Workdir.String == "" || !row.FilePath.Valid {
+		return nil
+	}
+	if entity.BackupFilePathAnomaly(row.FilePath.String) != "" {
+		return nil
+	}
+	others, err := s.repo.ListByKey(ctx, entity.NormalizeBackupWorkdirKey(row.Workdir.String), entity.NormalizeBackupRelPathKey(row.FilePath.String))
+	if err != nil {
+		return fmt.Errorf("查询备份路径占用失败: %w", err)
+	}
+	if len(others) > 1 {
+		ids := make([]int64, 0, len(others))
+		for _, other := range others {
+			ids = append(ids, other.GetID())
+		}
+		return fmt.Errorf("%w: 清单行 %v 共享路径 %s", ErrAmbiguousBackupPath, ids, row.FilePath.String)
+	}
+	return nil
 }
 
 // NormalizeFilePaths 规范化 file_path 分隔符为正斜杠（启动时调用一次；镜像 persistentStore 同名迁移）
@@ -240,17 +271,103 @@ func (s *Service) GetBackupPath(backup *entity.Backup) string {
 	return filepath.Join(workdir, filePath)
 }
 
-// ResolveBackupPathById 按清单行 ID 取备份文件绝对路径（无记录/查询失败返回空串）
-// 供 /store/ 文件服务：软删记录行内嵌 backup_id，据此定位备份文件
-func (s *Service) ResolveBackupPathById(ctx context.Context, backupId int64) string {
+// ResolveBackupPathById 按清单行 ID 取备份文件绝对路径（消费守卫入口：歧义路径拒绝，
+// 记录缺失/无保管位置返回空串）。供 /store/ 文件服务（软删记录按行内 backup_id 定位
+// 备份文件）与插件重装（安装包按 BackupID 定位）——各消费入口统一经本方法判断
+// 记录是否共享实际文件，模块内拒绝歧义路径
+func (s *Service) ResolveBackupPathById(ctx context.Context, backupId int64) (string, error) {
 	if backupId <= 0 {
-		return ""
+		return "", nil
 	}
 	backup, err := s.repo.GetById(ctx, backupId)
 	if err != nil || backup == nil {
-		return ""
+		return "", err
 	}
-	return s.GetBackupPath(backup)
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return "", err
+	}
+	return s.GetBackupPath(backup), nil
+}
+
+// RestoreBackupById 把清单行 ID 指向的备份文件还原到目标绝对路径（回收站复原与替换回滚
+// 的统一还原入口）。消费守卫：歧义路径（历史重复组）拒绝还原，文件与记录保全。
+// 目标落在 store/ 白名单内的 fsmonitor 操作抑制由调用方负责（抑制键为 workDir 相对路径）；
+// 源端（backup/ 域）抑制在本方法内登记
+func (s *Service) RestoreBackupById(ctx context.Context, id int64, targetAbs string) error {
+	backup, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		return fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if backup == nil {
+		return fmt.Errorf("备份清单行 %d 不存在", id)
+	}
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return err
+	}
+	return s.RestoreFile(ctx, s.GetBackupPath(backup), targetAbs)
+}
+
+// RestoreBackupFile 文件监听「复原」的备份文件移回：把备份文件从当前位置（清单行记录
+// 位置之外的新位置）移回清单行记录的保管位置。currentRelPath 为文件当前位置
+// （workDir 相对正斜杠路径）；目标取清单行当前记录。禁止覆盖移动——目标被占用返回
+// ErrRestoreTargetOccupied，两边文件保留；消费守卫拒绝歧义路径。两端登记操作抑制
+// （复原触发的移动事件会同时命中本行旧路径与新位置）
+func (s *Service) RestoreBackupFile(ctx context.Context, id int64, currentRelPath string) error {
+	if err := settings.RefuseIfUnconfigured(s.getWorkDir(), "backup"); err != nil {
+		return err
+	}
+	backup, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		return fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if backup == nil {
+		return nil
+	}
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return err
+	}
+	if !backup.FilePath.Valid || backup.FilePath.String == "" {
+		return fmt.Errorf("备份 %d 缺少保管位置，无法复原", id)
+	}
+	workDir := s.getWorkDir()
+	fromAbs := filepath.Join(workDir, filepath.FromSlash(currentRelPath))
+	toAbs := filepath.Join(workDir, filepath.FromSlash(backup.FilePath.String))
+	if !util.FileExists(fromAbs) {
+		return fmt.Errorf("复原失败，备份文件在当前位置不存在: %s", fromAbs)
+	}
+	// 确保目标目录存在（复原期间原目录可能已被外部删除）
+	if err := util.CreateDirIfNotExists(filepath.Dir(toAbs)); err != nil {
+		return fmt.Errorf("复原失败，创建目标目录出错: %w", err)
+	}
+	releaseFrom := s.suppressWithinWorkDir(fromAbs)
+	defer releaseFrom()
+	releaseTo := s.suppressWithinWorkDir(toAbs)
+	defer releaseTo()
+	if err := moveNoReplace(fromAbs, toAbs); err != nil {
+		if isTargetOccupiedErr(err) {
+			return fmt.Errorf("%w: 备份 %d 复原目标 %s 已被占用", ErrRestoreTargetOccupied, id, backup.FilePath.String)
+		}
+		return fmt.Errorf("复原失败，文件移回出错: %w", err)
+	}
+	return nil
+}
+
+// BackupFilePresent 检查清单行保管路径当前是否有文件，供缺失确认链核验误报。
+// 三态返回：(true,nil)=在位；(false,nil)=确定缺失；(false,err)=无法核验——
+// 清单行缺保管位置（历史空路径行）或 Stat 报出非缺失错误（权限/设备/路径非法）
+// 时缺失与故障不可区分，调用方必须保留记录并按诊断错误处理
+func (s *Service) BackupFilePresent(ctx context.Context, backup *entity.Backup) (bool, error) {
+	if !backup.Workdir.Valid || !backup.FilePath.Valid || backup.Workdir.String == "" || backup.FilePath.String == "" {
+		return false, fmt.Errorf("备份 %d 缺少保管位置，无法核验文件状态", backup.GetID())
+	}
+	_, err := os.Stat(s.GetBackupPath(backup))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("核验备份 %d 的文件状态失败: %w", backup.GetID(), err)
 }
 
 // DeleteBackup 删除备份的磁盘文件与清单行（文件缺失容忍；行不存在幂等成功——
@@ -278,6 +395,10 @@ func (s *Service) DeleteBackupFile(ctx context.Context, id int64) error {
 	if backup == nil {
 		return nil
 	}
+	// 消费守卫：歧义路径（历史重复组）拒绝删除，文件保全待核对
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return err
+	}
 	if absPath := s.GetBackupPath(backup); absPath != "" {
 		// 文件先删、清单行后删的窗口内 Remove 事件会命中本行，登记抑制防误报
 		release := s.suppressWithinWorkDir(absPath)
@@ -292,8 +413,22 @@ func (s *Service) DeleteBackupFile(ctx context.Context, id int64) error {
 
 // DeleteBackupRecord 仅删除备份清单行（不动磁盘文件）——用户对文件删除失败明确选择
 // 「仅删记录」的降级路径（Phase B 记录侧）：文件被占用/只读保留在磁盘，记录不再指向它
-// （与 DeleteBackup 的「文件缺失容忍」同属用户知情例外，缺省路径仍是不删记录）
+// （与 DeleteBackup 的「文件缺失容忍」同属用户知情例外，缺省路径仍是不删记录）。
+// 歧义路径（历史重复组）拒绝删行——共享路径的记录组归属未核对，删除单行会破坏组完整性
 func (s *Service) DeleteBackupRecord(ctx context.Context, id int64) error {
+	backup, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if backup == nil {
+		return nil
+	}
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return err
+	}
 	return s.repo.Delete(ctx, id)
 }
 
@@ -338,4 +473,108 @@ func addSuffix(filename string, suffix string) string {
 	ext := filepath.Ext(filename)
 	name := filename[:len(filename)-len(ext)]
 	return name + suffix + ext
+}
+
+// BackupPathRowAudit 审计视图：清单行快照 + 文件实况（只读核对用，逐组记录
+// 旧清单 ID、文件状态与内容校验值；引用方标注由装配方补齐——本模块不感知业务引用）
+type BackupPathRowAudit struct {
+	ManifestID   int64
+	Workdir      string
+	FilePath     string
+	Anomaly      string // 路径无效形态描述（空路径/绝对形态/../上溯），正常为空串
+	FilePresent  bool   // 保管路径当前是否有文件
+	SizeBytes    int64
+	SHA256       string   // 文件在位时计算的内容校验值，缺失/不可读为空串
+	ReferencedBy []string // 引用方名清单（装配方经 BackupReferencer 枚举补齐）
+}
+
+// BackupPathGroupAudit 重复路径组：同规范化键下的多条清单行（归属未核对的历史重复组）
+type BackupPathGroupAudit struct {
+	WorkdirKey  string
+	FilePathKey string
+	Rows        []BackupPathRowAudit
+}
+
+// BackupPathAuditReport 保管路径审计报告（只读）：重复组与无效路径行。
+// 唯一索引安装的阻塞面 = Duplicates；InvalidRows 不阻塞索引（键 NULL 或单键不撞唯一性）
+// 但属核对清单的一部分
+type BackupPathAuditReport struct {
+	Duplicates  []BackupPathGroupAudit
+	InvalidRows []BackupPathRowAudit
+}
+
+// AuditBackupPaths 只读审计全部清单行的保管路径：按规范化键分组找出共享同一物理路径
+// 的重复组，逐组记录清单 ID、文件状态与内容校验值；无效路径行（空路径/绝对形态/../上溯）
+// 单列。不改写任何记录、不触碰任何文件——历史重复组的归属核对与处置由用户主导，
+// 禁止按最早/最新 ID 猜测归属或复制文件冒充多份
+func (s *Service) AuditBackupPaths(ctx context.Context) (*BackupPathAuditReport, error) {
+	total, err := s.repo.CountAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	report := &BackupPathAuditReport{Duplicates: []BackupPathGroupAudit{}, InvalidRows: []BackupPathRowAudit{}}
+	if total == 0 {
+		return report, nil
+	}
+	// 分页拉全量（治理面板同款分页面，大清单逐页取，避免一次性载入上限）
+	groups := make(map[string]*BackupPathGroupAudit)
+	for page := 1; page <= maxAuditPages; page++ {
+		pageRows, err := s.repo.PageBackups(ctx, page, auditPageSize, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range pageRows.Data {
+			audit := s.auditRow(ctx, row)
+			if audit.Anomaly != "" {
+				report.InvalidRows = append(report.InvalidRows, *audit)
+				continue
+			}
+			key := entity.NormalizeBackupWorkdirKey(audit.Workdir) + "\x00" + entity.NormalizeBackupRelPathKey(audit.FilePath)
+			g := groups[key]
+			if g == nil {
+				g = &BackupPathGroupAudit{WorkdirKey: entity.NormalizeBackupWorkdirKey(audit.Workdir), FilePathKey: entity.NormalizeBackupRelPathKey(audit.FilePath)}
+				groups[key] = g
+			}
+			g.Rows = append(g.Rows, *audit)
+		}
+		if int64(page*auditPageSize) >= total {
+			break
+		}
+	}
+	for _, g := range groups {
+		if len(g.Rows) > 1 {
+			report.Duplicates = append(report.Duplicates, *g)
+		}
+	}
+	return report, nil
+}
+
+const (
+	auditPageSize = 500
+	maxAuditPages = 1000
+)
+
+// auditRow 单行只读快照：Stat 文件在位 + 在位时流式算内容摘要（重复组罕见，逐行全量读取可接受）
+func (s *Service) auditRow(ctx context.Context, row *entity.Backup) *BackupPathRowAudit {
+	audit := &BackupPathRowAudit{ManifestID: row.GetID(), ReferencedBy: []string{}}
+	if row.Workdir.Valid {
+		audit.Workdir = row.Workdir.String
+	}
+	if row.FilePath.Valid {
+		audit.FilePath = row.FilePath.String
+	}
+	audit.Anomaly = entity.BackupFilePathAnomaly(audit.FilePath)
+	if audit.Workdir == "" || audit.Anomaly != "" {
+		return audit
+	}
+	info, err := os.Stat(s.GetBackupPath(row))
+	if err != nil {
+		return audit
+	}
+	audit.FilePresent = true
+	audit.SizeBytes = info.Size()
+	if hash, hashErr := fileHashSHA256(s.GetBackupPath(row)); hashErr == nil {
+		audit.SHA256 = hash
+	}
+	return audit
 }

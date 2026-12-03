@@ -3,9 +3,6 @@ package recycleBin
 import (
 	"context"
 	"database/sql"
-	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	domain "github.com/library-squirrel/backend/base/model/entity"
@@ -44,21 +41,14 @@ func (m *mockWorkRestorer) DeleteWorkAndSurroundingData(ctx context.Context, id 
 	return nil
 }
 
-// recordingBackupReader BackupReader 测试替身：记录被取回与被删除的清单行 ID
+// recordingBackupReader BackupReader 测试替身：记录被还原与被删除的清单行 ID
 type recordingBackupReader struct {
 	restoredIds []int64
 	deletedIds  []int64
 }
 
-func (r *recordingBackupReader) GetById(ctx context.Context, id int64) (*domain.Backup, error) {
-	b := domain.NewBackup()
-	b.SetID(id)
-	return b, nil
-}
-func (r *recordingBackupReader) GetBackupPath(backup *domain.Backup) string {
-	return filepath.Join(os.TempDir(), "mock_backup", fmt.Sprintf("%d.mp4", backup.GetID()))
-}
-func (r *recordingBackupReader) RestoreFile(ctx context.Context, backupPath string, targetPath string) error {
+func (r *recordingBackupReader) RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error {
+	r.restoredIds = append(r.restoredIds, backupId)
 	return nil
 }
 func (r *recordingBackupReader) DeleteBackup(ctx context.Context, id int64) error {

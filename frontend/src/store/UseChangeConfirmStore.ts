@@ -50,10 +50,16 @@ export interface ChangeInfo {
 /**
  * 待修复文件变更确认 store。
  * 由 MainIpcListener 监听 'fsmonitor:change' 事件推入；ChangeConfirmDialog 消费。
+ * 处理结果按条生效：成功条目移除，失败条目保留在列表内可重新确认，
+ * 失败原因经 lastError 在对话框错误横幅展示
  */
 export const useChangeConfirmStore = defineStore('changeConfirm', () => {
   const list = ref<ChangeInfo[]>([])
   const loadingIds = ref<Set<number>>(new Set())
+  /** 最近一次处理失败的用户可读原因（null=无待展示失败） */
+  const lastError = ref<string | null>(null)
+  /** 批量确认进行中（期间抑制再次批量/逐条提交） */
+  const batchRunning = ref(false)
 
   const visible = computed(() => list.value.length > 0)
   const totalCount = computed(() => list.value.length)
@@ -71,11 +77,23 @@ export const useChangeConfirmStore = defineStore('changeConfirm', () => {
       list.value.splice(idx, 1)
     }
     loadingIds.value.delete(id)
+    if (list.value.length === 0) {
+      lastError.value = null
+    }
   }
 
   function clear() {
     list.value.splice(0, list.value.length)
     loadingIds.value.clear()
+    lastError.value = null
+  }
+
+  function setError(message: string) {
+    lastError.value = message
+  }
+
+  function clearError() {
+    lastError.value = null
   }
 
   function setLoading(id: number, loading: boolean) {
@@ -95,9 +113,13 @@ export const useChangeConfirmStore = defineStore('changeConfirm', () => {
     visible,
     totalCount,
     loadingIds,
+    lastError,
+    batchRunning,
     add,
     remove,
     clear,
+    setError,
+    clearError,
     setLoading,
     isLoading
   }
