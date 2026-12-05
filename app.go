@@ -776,7 +776,6 @@ type wailsFrontendEventProvider struct {
 func (p *wailsFrontendEventProvider) PublishToFrontend(topic string, data []byte) error {
 	emitter := p.emitterFunc()
 	if emitter != nil {
-		logger.Log.Infow("插件事件转发到前端", "topic", topic, "dataLen", len(data))
 		emitter.Emit(topic, data)
 	} else {
 		logger.Log.Warnw("插件事件转发失败: emitter 为 nil", "topic", topic)
