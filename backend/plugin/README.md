@@ -53,7 +53,7 @@
 
 ## 依赖关系
 
-- 依赖：`extension/`（扩展点加载）、插件 SDK（HostService 桥接）、settings（激活配置）、`util/crypto`（自存信息加解密）、backup（BackupProvider：安装包备份的建立/查询/删除）
+- 依赖：`extension/`（扩展点加载）、插件 SDK（HostService 桥接）、settings（激活配置）、`util/crypto`（自存信息加解密）、[backup](../backup/README.md#调用方接入)（BackupProvider：安装包备份的建立/解析/删除）
 - 被依赖：app.go 初始化（`LoadPlugins`）、前端插件管理页、backupGovernance（BackupReferencer：安装包备份引用集投影 `ListReferencedBackupIDs`——卸载链清空 backup_id，已卸载行不再持有引用，投影集即当前已安装版本的现役引用；悬空清列 `ClearBackupRefsByBackupIDs` 置 NULL）
 
 ## 关键设计

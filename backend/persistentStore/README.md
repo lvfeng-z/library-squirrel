@@ -7,7 +7,7 @@
 ## 边界
 
 - 与 **resource**：resource 管 Resource 实体（作品的资源元数据抽象）；persistentStore 管具体的文件落盘与 `persistent_store` 记录。
-- 与 **backup**：persistentStore 定义 `FileMover` 接口（移文件入 backup 建保管清单行，backup.Service 实现、经构造注入）；`DeleteWithBackup` 经它实现「移文件 + 软删记录 + 写行内 backup_id」同生共死。
+- 与 **backup**：persistentStore 定义 `FileMover` 接口（移文件入 backup 建保管清单行，backup.Service 实现、经构造注入）；`DeleteWithBackup` 经它实现「移文件 + 软删记录 + 写行内 backup_id」同生共死。见[备份调用说明](../backup/README.md#调用方接入)。
 - 与 **storeRegistry**：所有存储路径必须以已注册子目录开头（白名单单一源在 storeRegistry，见下），禁止裸路径。
 
 ## 对外能力（无 Handler，供内部调用）

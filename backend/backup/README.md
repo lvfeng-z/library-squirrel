@@ -12,6 +12,18 @@
 - 与 **persistentStore**：persistentStore 管源资源文件与 DB 记录（行内 `backup_id` 引用备份）；backup 管保管副本与清单。persistentStore 经其自定义的 `FileMover` 接口消费 backup（app 装配注入），`HardDelete(id, backup=true)`（物理删除联动留档）与 `DeleteWithBackup(id)`（软删链的文件侧：移文件入 backup、行内写 backup_id 并软删）都经此移动文件。
 - 替换/板块重执行的**作品级多 store 软删与回滚编排归发起方 taskManager**（ORCHESTRATION_BY_CALLER）：经 TaskDeps 持久 StoreReplacer/StoreBackupReader/BackupFileRestorer 组合本模块与 persistentStore 能力自行串联；本模块不驻留业务编排器。
 
+## 调用方接入
+
+| 场景 | 接入方式 |
+| --- | --- |
+| 留存插件安装包 | 通过 [插件模块](../plugin/README.md) 的 `BackupProvider` 调用 `CreateBackup`，保留原文件，把清单行 ID 写入 `plugin.BackupID`。重装时用 `ResolveBackupPathById` 取得安装源。 |
+| 软删已完成的资源文件 | 调用 [persistentStore](../persistentStore/README.md) 的 `DeleteWithBackup`。它通过 `FileMover` 移动文件，并在同一次记录更新中写入软删状态和 `backup_id`。替换流程对未完成的文件走废弃分支。 |
+| 替换失败回滚或回收站复原 | 业务编排见 [resource](../resource/README.md) 和 [recycleBin](../recycleBin/README.md)。用 `RestoreBackupById` 按清单 ID 还原，目标位于 `store/` 时由调用方登记文件监听抑制。还原后先复活业务行并清掉 `backup_id`，再消费式删除备份清单行，满足外键约束。 |
+
+- 创建时传入源路径即可。保管目录、文件名、碰撞处理和中断恢复由 backup 模块负责。还原和解析使用清单行记录的保管位置，业务方通过清单 ID 调用对应入口。
+- 创建结果需要跨重启找回时，在首次调用前生成操作标识，使用带 `WithOperation` 的方法。同一次操作重试沿用原标识，也可用 `ClaimBackupByOperation` 找回已提交的清单行。
+- 新增持久化引用方时，将清单 ID 存在业务行，实现 [backupGovernance](../backupGovernance/README.md) 的 `BackupReferencer`，并在 [app.go](../../app.go) 装配时登记。接入时同时落实释放引用的终态路径，供治理正确识别无主备份和悬空引用。
+
 ## 对外接口（Service）
 
 | 方法 | 作用 |

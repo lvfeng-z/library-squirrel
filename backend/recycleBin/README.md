@@ -48,7 +48,7 @@
 
 ## 依赖关系
 
-- 依赖：work（WorkRestorer：含 ListRevivableWorkStores 复活集派生）、workSet（WorkSetRestorer：软删/复原/级联）、backup（BackupReader：GetById/GetBackupPath/RestoreFile/DeleteBackup/DeleteBackupFile/DeleteBackupRecord）、search（RecycleWorkQuerier：QueryRecycleWorkPage；RecycleStoreQuerier：QueryRecycleStorePage/ListRecycleStoreIdsDeletedBefore/GetRecycleStoreMount/GetAliveStoreIdByKey；RecycleWorkSetQuerier：QueryRecycleWorkSetPage）、persistentStore（StoreCleaner + StoreRestorer）、resource（ResourceRecomputer + ResourceWorkReader=Service 行查询反查所属作品 + StoreAssociationCleaner=ResourceStoreRepository 关联摘除）、database（Transactor 事务执行器）、settings（TTL 配置 + workDir）、shareLock（WorkLockChecker 作品锁守卫，Handler 另直通 ShareLockRegistry 供 ForceUnlockWork）
+- 依赖：work（WorkRestorer：含 ListRevivableWorkStores 复活集派生）、workSet（WorkSetRestorer：软删/复原/级联）、[backup](../backup/README.md#调用方接入)（BackupReader：RestoreBackupById/DeleteBackup/DeleteBackupFile/DeleteBackupRecord）、search（RecycleWorkQuerier：QueryRecycleWorkPage；RecycleStoreQuerier：QueryRecycleStorePage/ListRecycleStoreIdsDeletedBefore/GetRecycleStoreMount/GetAliveStoreIdByKey；RecycleWorkSetQuerier：QueryRecycleWorkSetPage）、persistentStore（StoreCleaner + StoreRestorer）、resource（ResourceRecomputer + ResourceWorkReader=Service 行查询反查所属作品 + StoreAssociationCleaner=ResourceStoreRepository 关联摘除）、database（Transactor 事务执行器）、settings（TTL 配置 + workDir）、shareLock（WorkLockChecker 作品锁守卫，Handler 另直通 ShareLockRegistry 供 ForceUnlockWork）
 - 被依赖：前端回收站页面（作品/文件/作品集三 tab）
 
 ## 关键设计
