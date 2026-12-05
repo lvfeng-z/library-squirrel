@@ -132,7 +132,7 @@ task build:plugins:official  # 同上并显式官方化——指纹入 locked_co
 ├── frontend/                 # Vue 3 + TypeScript 前端
 │   └── src/                  # views / components / store / composables 等
 ├── resources/bundled-plugins/ # 捆绑插件 ZIP 包（首次启动自动安装）
-├── doc/                      # 项目文档与开发计划
+├── doc/                      # 开发指南与规约
 └── build/                    # 构建配置（多平台）
 ```
 
