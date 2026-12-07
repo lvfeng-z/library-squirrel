@@ -217,9 +217,9 @@ var videoResourceTypeSpec = ResourceTypeSpec{
 	Roles: []StoreRoleSpec{
 		// videoMain 为可播放主体(必含):封装原文件(downloaded,本地导入)或分离流合并产物(derived,MergeService 合成)
 		{StoreType: StoreTypeVideoMain, Min: 1, Max: 1},
-		// videoTrack/audioTrack 为分离流原料(可选):仅远程分离流场景产出,本地封装视频无需拆轨
+		// videoTrack 是可选的分离流视频原料。audioTrack 可来自分离流或本地外挂音轨。
 		{StoreType: StoreTypeVideoTrack, Min: 0, Max: 1},
-		{StoreType: StoreTypeAudioTrack, Min: 0, Max: 1},
+		{StoreType: StoreTypeAudioTrack, Min: 0, Max: 0},
 		// subtitle 为字幕轨(可选,不限数量):多语言字幕每语言一轨,语言维度由文件名承载
 		{StoreType: StoreTypeSubtitle, Min: 0, Max: 0},
 		{StoreType: StoreTypeThumbnail, Min: 0, Max: 1},
@@ -228,7 +228,7 @@ var videoResourceTypeSpec = ResourceTypeSpec{
 	StoreStandards: map[string]StoreStandard{
 		StoreTypeVideoMain:  {Description: "可播放视频主体(封装原文件 downloaded 或合并产物 derived)", Formats: []string{".mp4"}, Generation: ""}, // generation 不固定:封装原文件 downloaded、分离流合并产物 derived,以产出方声明为准
 		StoreTypeVideoTrack: {Description: "分离流视频原料(无音频)", Formats: []string{".mp4"}, Generation: GenerationDownloaded},
-		StoreTypeAudioTrack: {Description: "分离流音频原料", Formats: []string{".m4a", ".mp3", ".aac"}, Generation: GenerationDownloaded},
+		StoreTypeAudioTrack: {Description: "分离流或外挂音轨", Formats: []string{".m4a", ".mp3", ".aac"}, Generation: GenerationDownloaded},
 		StoreTypeSubtitle:   {Description: "字幕轨(多语言字幕每语言一轨,语言由文件名承载)", Formats: []string{".srt", ".ass", ".ssa", ".sub", ".vtt"}, Generation: GenerationDownloaded},
 		StoreTypeThumbnail:  {Description: "封面/缩略图", Formats: []string{".jpg", ".png", ".webp"}, Generation: GenerationDerived},
 	},
@@ -263,7 +263,7 @@ var documentResourceTypeSpec = ResourceTypeSpec{
 }
 
 // audioResourceTypeSpec 纯音频资源:audioMain(可播放主体,必含) + thumbnail(可选封面)。
-// audioMain 为新增可播放主体角色(对称 videoMain);audioTrack 仍属 video 分离流原料,不复用为 audio 主体。
+// audioMain 为新增可播放主体角色(对称 videoMain);audioTrack 属于 video 的独立音轨,不复用为 audio 主体。
 var audioResourceTypeSpec = ResourceTypeSpec{
 	ResourceType: ResourceTypeAudio,
 	Roles: []StoreRoleSpec{

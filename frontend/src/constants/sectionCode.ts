@@ -4,7 +4,7 @@ export const StoreRole = {
   DOCUMENT: 'document', // 文档文件(article 正文 .md;document 原文件 .pdf/.docx)
   THUMBNAIL: 'thumbnail', // 缩略图/封面
   VIDEO_TRACK: 'videoTrack', // 分离流视频原料(无音频)
-  AUDIO_TRACK: 'audioTrack', // 分离流音频原料
+  AUDIO_TRACK: 'audioTrack', // 分离流或外挂音轨
   VIDEO_MAIN: 'videoMain', // 视频可播放主体(封装原文件 downloaded 或合并产物 derived)
   AUDIO_MAIN: 'audioMain', // 音频可播放主体(独立音频资源主体)
   SUBTITLE: 'subtitle' // 字幕轨(video 可选轨;多语言字幕每语言一轨,语言由文件名承载)
@@ -28,7 +28,7 @@ export const StoreRoleLabels: Record<string, string> = {
   [StoreRole.DOCUMENT]: '文档',
   [StoreRole.THUMBNAIL]: '缩略图',
   [StoreRole.VIDEO_TRACK]: '分离流视频',
-  [StoreRole.AUDIO_TRACK]: '分离流音频',
+  [StoreRole.AUDIO_TRACK]: '独立音轨',
   [StoreRole.VIDEO_MAIN]: '视频主体',
   [StoreRole.AUDIO_MAIN]: '音频主体',
   [StoreRole.SUBTITLE]: '字幕'

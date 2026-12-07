@@ -220,6 +220,13 @@ func (s *MergeService) MergeResource(ctx context.Context, resourceId int64) erro
 		}
 		return fmt.Errorf("查询视频轨失败: %w", err)
 	}
+	counts, err := s.resourceStoreRepo.CountAliveTypesByResourceId(ctx, resourceId)
+	if err != nil {
+		return fmt.Errorf("统计资源轨道失败: %w", err)
+	}
+	if counts[domain.StoreTypeAudioTrack] > 1 {
+		return errors.New("该资源包含多条音频轨，无法执行单音轨合并")
+	}
 	audioRS, err := s.resourceStoreRepo.GetByType(ctx, resourceId, domain.StoreTypeAudioTrack)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

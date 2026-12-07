@@ -15,18 +15,18 @@ function getFileExtension(filePath?: string | null): string {
 }
 
 /**
- * 资源是否可合并：同时具备视频轨与音频轨。
+ * 分离流合并需要一条视频轨与一条音频轨。
  */
 export function isResourceMergeable(resource: ResourceFullDTO | null | undefined): boolean {
   const stores = resource?.stores
   if (!stores || stores.length === 0) return false
   let hasVideo = false
-  let hasAudio = false
+  let audioCount = 0
   for (const rs of stores) {
     if (rs.storeType === StoreRole.VIDEO_TRACK) hasVideo = true
-    else if (rs.storeType === StoreRole.AUDIO_TRACK) hasAudio = true
+    else if (rs.storeType === StoreRole.AUDIO_TRACK) audioCount++
   }
-  return hasVideo && hasAudio
+  return hasVideo && audioCount === 1
 }
 
 /**

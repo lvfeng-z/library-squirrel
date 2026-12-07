@@ -49,10 +49,10 @@ Roles 记法 `角色(Min~Max)`：Min=最少数量（0=可选，1=必含）；Max
 
 ### video — 视频资源
 
-- **Roles**：`videoMain(1~1)`、`videoTrack(0~1)`、`audioTrack(0~1)`、`subtitle(0~不限)`、`thumbnail(0~1)`
+- **Roles**：`videoMain(1~1)`、`videoTrack(0~1)`、`audioTrack(0~不限)`、`subtitle(0~不限)`、`thumbnail(0~1)`
 - **PrimaryRoles**：`[videoMain]`（唯一可播放主体；subtitle 为伴随字幕轨，不进主体优先级链）
-- **文件标准**：videoMain=可播放主体(`.mp4`，封装原文件 downloaded / 合并产物 derived)；videoTrack=分离流视频原料(`.mp4`，downloaded)；audioTrack=分离流音频原料(`.m4a`/`.mp3`/`.aac`，downloaded)；subtitle=字幕轨(`.srt`/`.ass`/`.ssa`/`.sub`/`.vtt`，downloaded)；thumbnail=封面(derived)
-- **典型**：本地封装视频（仅 videoMain）；bilibili 分离流（videoTrack+audioTrack，合并后增 videoMain）；视频+外挂字幕聚合（videoMain+subtitle 多轨，多语言字幕各一轨）
+- **文件标准**：videoMain=可播放主体(`.mp4`，封装原文件 downloaded / 合并产物 derived)；videoTrack=分离流视频原料(`.mp4`，downloaded)；audioTrack=分离流音频原料或外挂音轨(`.m4a`/`.mp3`/`.aac`，downloaded)；subtitle=字幕轨(`.srt`/`.ass`/`.ssa`/`.sub`/`.vtt`，downloaded)；thumbnail=封面(derived)
+- **典型**：本地封装视频（仅 videoMain）；bilibili 分离流（videoTrack+audioTrack，合并后增 videoMain）；视频与外挂音轨或字幕聚合（videoMain 加多个 audioTrack 或 subtitle，原文件独立存储）
 
 ### article — 图文紧密结合文档
 
@@ -73,7 +73,7 @@ Roles 记法 `角色(Min~Max)`：Min=最少数量（0=可选，1=必含）；Max
 - **Roles**：`audioMain(1~1)`、`thumbnail(0~1)`
 - **PrimaryRoles**：`[audioMain]`（唯一可播放主体）
 - **文件标准**：audioMain=可播放音频主体(`.mp3`/`.m4a`/`.aac`/`.flac`/`.wav`/`.ogg`，downloaded)；thumbnail=封面(derived)
-- **典型**：纯音频资源（独立音频主体；audioTrack 仍属 video 分离流原料，不复用为 audio 主体）
+- **典型**：纯音频资源（独立音频主体；audioTrack 属于 video 的独立音轨，不复用为 audio 主体）
 
 ### unknown — 无法分类（合法显式值）
 

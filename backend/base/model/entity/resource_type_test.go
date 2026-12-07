@@ -74,6 +74,11 @@ func TestValidateResourceStructure(t *testing.T) {
 			counts: map[string]int{StoreTypeVideoTrack: 1, StoreTypeVideoMain: 1},
 		},
 		{
+			name:   "video 本地主体及两条外挂音轨",
+			rt:     ResourceTypeVideo,
+			counts: map[string]int{StoreTypeVideoMain: 1, StoreTypeAudioTrack: 2, StoreTypeSubtitle: 1},
+		},
+		{
 			name:       "video videoMain 超量(2>Max1)",
 			rt:         ResourceTypeVideo,
 			counts:     map[string]int{StoreTypeVideoMain: 2},
