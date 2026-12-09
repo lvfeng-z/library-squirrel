@@ -1,5 +1,9 @@
-﻿# 一键构建全部插件并把安装包复制到主仓库 resources/bundled-plugins/
+﻿# 一键构建全部（或指定）插件并把安装包复制到主仓库 resources/bundled-plugins/
 # 复用各插件仓库自带的 build.ps1（以各自仓库根为工作目录运行）。用法：task build:plugins
+# 只构建指定插件：task build:plugins PLUGINS=local,pixiv
+#   （逗号分隔；名字取短名 local/pixiv/bilibili/test、完整仓库名或 zip 名均可，大小写不敏感；
+#    不给 PLUGINS 即构建全部；未知名直接报错，不会静默构建空集）
+#   直接调用等价写法：powershell -NoProfile -ExecutionPolicy Bypass -File build/plugins.ps1 -Plugin local,pixiv
 # 插件仓库默认位于主仓库同级目录；不同开发环境位置不同时，用本地配置 build/plugins.local.json 覆盖
 # （不入库，格式见 build/plugins.local.example.json）：reposRoot 改全部仓库的共同父目录，
 # plugins 按仓库名逐个覆盖（优先级更高）；两者均可缺省/留空，未覆盖的插件回落同级目录默认
@@ -12,7 +16,7 @@
 # NOTE: this file REQUIRES the UTF-8 BOM - powershell -File (PS 5.1) decodes no-BOM
 # scripts as GBK and CJK text then swallows line breaks / closing quotes (parse cascade).
 # Editors or tools that rewrite the file must preserve the BOM.
-param([switch]$Official)
+param([switch]$Official, [string[]]$Plugin)
 $ErrorActionPreference = "Stop"
 # 重定向/管道场景下 PS 5.1 默认按 OEM 代码页输出中文会乱码，强制 UTF-8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -56,6 +60,47 @@ $plugins = @(
     @{ Repo = 'library-squirrel-plugin-test';     Zip = 'test-plugin.zip'; Direct = $true }
 )
 
+# 选中插件的判定：短名（去掉 library-squirrel-plugin- 前缀）、完整仓库名、zip 名（去 .zip）三者任一命中即选中；
+# -eq 默认大小写不敏感。空 -Plugin = 全部。
+function Get-PluginAlias($entry) {
+    return ($entry.Repo -replace '^library-squirrel-plugin-', '')
+}
+
+# 解析 -Plugin：拆成逗号/分号/空白分隔的记号；有未知名直接失败（无静默空构建），返回按清单顺序排列的选中项
+function Select-Plugins([string[]]$names) {
+    $tokens = @()
+    foreach ($name in $names) {
+        foreach ($token in ($name -split '[,;\s]+')) {
+            if (-not [string]::IsNullOrWhiteSpace($token)) { $tokens += $token.Trim() }
+        }
+    }
+    if ($tokens.Count -eq 0) { return @($plugins) }
+
+    $selectedRepos = @()
+    $unknown = @()
+    foreach ($token in $tokens) {
+        $hits = @($plugins | Where-Object {
+            $_.Repo -eq $token -or (Get-PluginAlias $_) -eq $token -or ($_.Zip -replace '\.zip$', '') -eq $token
+        })
+        if ($hits.Count -eq 0) { $unknown += $token }
+        foreach ($hit in $hits) {
+            if ($selectedRepos -notcontains $hit.Repo) { $selectedRepos += $hit.Repo }
+        }
+    }
+    if ($unknown.Count -gt 0) {
+        Write-Host "未知插件：$($unknown -join ', ')" -ForegroundColor Red
+        Write-Host "可用插件：$(($plugins | ForEach-Object { Get-PluginAlias $_ }) -join ', ')" -ForegroundColor Yellow
+        exit 1
+    }
+    return @($plugins | Where-Object { $selectedRepos -contains $_.Repo })
+}
+
+$selectedPlugins = @($plugins)
+if ($Plugin) {
+    $selectedPlugins = @(Select-Plugins $Plugin)
+    Write-Host "选择性构建：$(($selectedPlugins | ForEach-Object { Get-PluginAlias $_ }) -join ', ')（共 $($selectedPlugins.Count)/$($plugins.Count) 个）" -ForegroundColor Cyan
+}
+
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 
 # 校验产物 zip 内 plugin.json 带非空 buildId（构建身份标识，主程序升级判据依赖）且无 BOM（Go json 拒绝 BOM）。
@@ -98,9 +143,11 @@ function Add-OfficialRosterEntry([string]$zipPath) {
 $failedPlugins = @()
 $skippedPlugins = @()
 
-foreach ($plugin in $plugins) {
-    $repoName = $plugin.Repo
-    $zipName = $plugin.Zip
+# 注意：循环变量不能叫 $plugin——它与 param 的 $Plugin 同名（变量名大小写不敏感），
+# 会继承 [string[]] 类型约束把哈希表强转成字符串数组
+foreach ($item in $selectedPlugins) {
+    $repoName = $item.Repo
+    $zipName = $item.Zip
     $repoDir = Resolve-RepoDir $repoName
     $buildScript = Join-Path $repoDir 'build.ps1'
 
@@ -126,7 +173,7 @@ foreach ($plugin in $plugins) {
         Pop-Location
     }
 
-    if ($plugin.Direct) {
+    if ($item.Direct) {
         $directZip = Join-Path $targetDir $zipName
         if (-not (Test-Path $directZip)) {
             Write-Host "[失败] $repoName ：目标目录未生成 $zipName" -ForegroundColor Red
@@ -179,9 +226,13 @@ if ($failedPlugins.Count -gt 0) {
     Write-Host "构建失败：$($failedPlugins -join ', ')" -ForegroundColor Red
     exit 1
 }
-# 全部跳过通常意味着本地配置的仓库路径全都不对，按失败处理以免误以为构建成功
-if ($skippedPlugins.Count -eq $plugins.Count) {
+# 全部跳过通常意味着本地配置的仓库路径不对（或指定的插件仓库都不存在），按失败处理以免误以为构建成功
+if ($skippedPlugins.Count -eq $selectedPlugins.Count) {
     Write-Host "未构建任何插件（全部跳过）：请检查 build/plugins.local.json 中配置的仓库路径" -ForegroundColor Red
     exit 1
 }
-Write-Host "全部插件构建完成，安装包已就位于 resources\bundled-plugins\" -ForegroundColor Green
+if ($selectedPlugins.Count -eq $plugins.Count) {
+    Write-Host "全部插件构建完成，安装包已就位于 resources\bundled-plugins\" -ForegroundColor Green
+} else {
+    Write-Host "所选 $($selectedPlugins.Count) 个插件构建完成，安装包已就位于 resources\bundled-plugins\" -ForegroundColor Green
+}

@@ -45,14 +45,14 @@ tasks:
       - task: common:setup:docker
 
   build:plugins:
-    summary: Builds all sibling plugin repos and copies their zips into resources/bundled-plugins (roster untouched)
+    summary: Builds bundled plugin repos and copies their zips into resources/bundled-plugins (roster untouched); PLUGINS=local,pixiv limits to the named plugins
     cmds:
-      - powershell -NoProfile -ExecutionPolicy Bypass -File build/plugins.ps1
+      - powershell -NoProfile -ExecutionPolicy Bypass -File build/plugins.ps1{{if .PLUGINS}} -Plugin "{{.PLUGINS}}"{{end}}
 
   build:plugins:official:
-    summary: Same as build:plugins plus explicit officialization (fingerprint upsert into locked_config; refuses dirty builds)
+    summary: Same as build:plugins (also honors PLUGINS) plus explicit officialization (fingerprint upsert into locked_config; refuses dirty builds)
     cmds:
-      - powershell -NoProfile -ExecutionPolicy Bypass -File build/plugins.ps1 -Official
+      - powershell -NoProfile -ExecutionPolicy Bypass -File build/plugins.ps1 -Official{{if .PLUGINS}} -Plugin "{{.PLUGINS}}"{{end}}
 
   build:docker:
     summary: Builds a Docker image for server mode deployment

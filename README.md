@@ -111,6 +111,7 @@ task dev                # 开发模式（前端热重载，直接运行程序）
 task build              # 构建生产版本（输出到 bin/）
 task run                # 运行编译产物
 task build:plugins      # 构建全部捆绑插件并更新 resources/bundled-plugins/（不动官方指纹名单）
+task build:plugins PLUGINS=local,pixiv  # 只构建指定插件（短名 local/pixiv/bilibili/test、完整仓库名或 zip 名，逗号分隔）
 task build:plugins:official  # 同上并显式官方化——指纹入 locked_config（拒绝 dirty 构建，先提交干净树）
 ```
 
@@ -119,6 +120,8 @@ task build:plugins:official  # 同上并显式官方化——指纹入 locked_co
 > 修改 Go handler 后需执行 `wails3 generate bindings -ts` 重新生成前端 bindings。
 >
 > 构建插件时，插件仓库默认位于主仓库同级目录；位置不同时复制 `build/plugins.local.example.json` 为 `build/plugins.local.json` 覆盖。
+>
+> 不带 `PLUGINS` 即构建全部插件；`PLUGINS` 支持短名、完整仓库名和 zip 名（大小写不敏感），未知名直接报错退出（不会静默构建空集）。`build:plugins:official` 同样支持 `PLUGINS`，便于只对单个插件显式官方化。
 
 ### 项目结构
 
