@@ -11,6 +11,7 @@ import { useMenuOrderStore, reorderMenusByUserOrder } from '@renderer/store/UseM
 import { isBlank } from '@renderer/utils/StringUtil.ts'
 import { isNullish } from '@renderer/utils/CommonUtil.ts'
 import { resolveAttentionTarget } from './menuAttention'
+import { useViewportPopperKeeper, type ViewportPopperKeeperTarget } from '@renderer/composables/useViewportPopper'
 
 const props = defineProps<{
   width?: string
@@ -178,6 +179,113 @@ function handleMenuClick(item: MenuItem) {
     void router.push({ name: item.viewId }).finally(() => {
       isSelfNavigation = false
     })
+  }
+}
+
+// —— 二级菜单弹层的视口内定位与滚动退出关闭 ——
+// el-sub-menu 的弹层不接受 popper-options 注入，由共用修正循环接管：弹层跟随触发项并收拢进
+// 视口安全区，触发项退出侧栏滚动区或视口时按 el-menu 自身的悬停收起时序关闭
+
+// 弹层标记类：落在弹层根元素（.el-popper）与内容容器上，位置修正取根元素
+const SUBMENU_POPPER_CLASS = 'side-menu-submenu-viewport-keeper'
+// 收起后恢复弹层指针命中的等待时长：大于 el-menu 收起时序（hideTimeout 300ms + 收起过渡）
+const SUBMENU_DISMISS_POINTER_RESTORE_MS = 900
+
+const subMenuInstances = new Map<string, ComponentPublicInstance>()
+// 登记计数：computed 首次求值早于模板 ref 登记，先读计数建立依赖，登记后才逐实例读取
+// opened 建立开合依赖。ref 回调在 patch（渲染链）内执行，此处只缓冲登记，
+// 统一在 nextTick（渲染周期外）落账并递增计数，避免渲染链内的响应式写引发递归更新
+const subMenuRegistryVersion = ref(0)
+const pendingSubMenuRegistrations = new Map<string, ComponentPublicInstance | null>()
+let subMenuRegistryFlushQueued = false
+
+function registerSubMenu(slotId: string, instance: ComponentPublicInstance | null) {
+  pendingSubMenuRegistrations.set(slotId, instance)
+  scheduleSubMenuRegistryFlush()
+}
+
+function scheduleSubMenuRegistryFlush() {
+  if (subMenuRegistryFlushQueued) return
+  subMenuRegistryFlushQueued = true
+  void nextTick(() => {
+    subMenuRegistryFlushQueued = false
+    for (const [slotId, instance] of pendingSubMenuRegistrations) {
+      if (instance === null) subMenuInstances.delete(slotId)
+      else subMenuInstances.set(slotId, instance)
+    }
+    pendingSubMenuRegistrations.clear()
+    subMenuRegistryVersion.value++
+  })
+}
+
+// 条目 ref 生成器：模板里按 slotId 绑定，拿到 el-sub-menu 实例（其 $el 为触发条目根元素）
+function makeSubMenuRef(slotId: string) {
+  return (instance: unknown) => {
+    registerSubMenu(slotId, typeof instance === 'object' && instance !== null && '$el' in instance ? (instance as ComponentPublicInstance) : null)
+  }
+}
+
+// el-sub-menu 对外暴露 opened（rootMenu.openedMenus 的派生值），实例代理读取保持响应式
+function isSubMenuOpened(instance: ComponentPublicInstance): boolean {
+  return (instance as { opened?: boolean }).opened === true
+}
+
+// 处于展开态的分组子菜单 slotId
+const openedSubMenuSlotIds = computed<string[]>(() => {
+  subMenuRegistryVersion.value
+  const slotIds: string[] = []
+  for (const [slotId, instance] of subMenuInstances) {
+    if (isSubMenuOpened(instance)) slotIds.push(slotId)
+  }
+  return slotIds
+})
+
+const subMenuViewportKeeper = useViewportPopperKeeper()
+
+// post 队列：展开状态落定后弹层已挂载，实例与弹层元素可直接解析
+watch(openedSubMenuSlotIds, (slotIds) => {
+  const targets: ViewportPopperKeeperTarget[] = []
+  for (const slotId of slotIds) {
+    const triggerEl = subMenuInstances.get(slotId)?.$el
+    if (!(triggerEl instanceof HTMLElement)) continue
+    targets.push({
+      triggerEl,
+      popperElOf: () => resolveSubMenuPopperEl(slotId),
+      scrollContainerOf: () => triggerEl.closest('.el-scrollbar__wrap') as HTMLElement | null,
+      close: () => dismissSubMenu(slotId)
+    })
+  }
+  subMenuViewportKeeper.sync(targets)
+}, { flush: 'post' })
+
+// 弹层根元素按内容归属认领：persistent 弹层常驻 DOM（收起后隐藏），内容挂本组子项的 data-menu-slot
+function resolveSubMenuPopperEl(slotId: string): HTMLElement | null {
+  const group = menuItems.value.find((item) => item.slotId === slotId)
+  const childSlotId = group?.children[0]?.slotId
+  if (childSlotId === undefined) return null
+  const popperSelector = `.el-popper.${SUBMENU_POPPER_CLASS}`
+  for (const popper of document.querySelectorAll(popperSelector)) {
+    if (!(popper instanceof HTMLElement)) continue
+    if (popper.querySelector(`[data-menu-slot="${escapeAttributeValue(childSlotId)}"]`) === null) continue
+    return popper
+  }
+  return null
+}
+
+// 按悬停收起时序关闭：el-sub-menu 把收起监听挂在触发条目根元素上，合成 mouseleave 走同一链路。
+// 先掐断弹层的指针命中：收起时序进行中弹层仍在每帧位移，与停留指针反复合成 enter/leave，
+// 会把 mouseInChild 重新置位并取消收起时序；pointer-events none 令弹层不再参与命中。
+// 弹层为 persistent 常驻元素，收起完成后恢复指针命中供下次展开。
+function dismissSubMenu(slotId: string) {
+  const triggerEl = subMenuInstances.get(slotId)?.$el
+  if (!(triggerEl instanceof HTMLElement)) return
+  const popperEl = resolveSubMenuPopperEl(slotId)
+  if (popperEl !== null) popperEl.style.pointerEvents = 'none'
+  triggerEl.dispatchEvent(new MouseEvent('mouseleave'))
+  if (popperEl !== null) {
+    window.setTimeout(() => {
+      if (popperEl.style.pointerEvents === 'none') popperEl.style.pointerEvents = ''
+    }, SUBMENU_DISMISS_POINTER_RESTORE_MS)
   }
 }
 
@@ -355,6 +463,8 @@ function handleDragEnd() {
             :index="item.index"
             :data-menu-slot="item.slotId"
             :draggable="true"
+            :popper-class="SUBMENU_POPPER_CLASS"
+            :ref="makeSubMenuRef(item.slotId)"
             :class="topLevelDragClass(item)"
             @dragstart="handleDragStart(item, $event)"
             @dragover="handleDragOver(item, $event)"
@@ -466,5 +576,24 @@ function handleDragEnd() {
   50% {
     background-color: var(--app-color-primary-light-8);
   }
+}
+</style>
+
+<!-- 非 scoped：二级菜单弹层 teleport 到 body 级容器，scoped 选择器匹配不到，须全局规则 -->
+<style>
+/* —— 二级菜单弹层固定定位 containment（滚动越界残留防线）——
+   el-sub-menu 弹层为 absolute 定位且不接受 popper-options 注入（EP 2.14 SubMenu 渲染 ElTooltip
+   未透传 popperOptions），其 preventOverflow 仅主轴（popper.js 默认 altAxis=false，placement
+   right-start 的纵轴正是 altAxis）——纵向越界不收拢，弹层随锚点滑出视口下缘时直接计入文档
+   滚动范围（滚动条闪现）。修正循环（useViewportPopperKeeper）逐帧钳制，但实机出现过未钳制
+   形态下的持续增长（phase3 轮实测 doc.scrollHeight 增长最高 +131px，越界帧元凶即本弹层）。
+   固定定位使弹层脱离文档流：任何写入者（EP 滚动跟随 / keeper 钳制）在任何帧写的位置都不再
+   计入文档滚动范围——与操作栏弹层（useViewportPopper 的 strategy fixed）同构。前提：主布局
+   文档恒不滚动（外层守卫契约 doc scrollTop=0），此前提下 absolute 与 fixed 坐标系等值。
+   !important 用于覆盖 EP 经 Vue :style 绑定写入的内联 position:absolute（内联无 important，
+   样式表 !important 胜出）；选择器限定弹层根（带 .el-popper 类），内容容器
+   （.el-menu--popup-container 同挂 keeper 类但无 .el-popper）不受影响。 */
+.el-popper.side-menu-submenu-viewport-keeper {
+  position: fixed !important;
 }
 </style>

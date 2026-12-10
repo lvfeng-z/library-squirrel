@@ -10,6 +10,8 @@ import {arrayNotEmpty} from '@renderer/utils/CommonUtil.ts'
 import {getPropByPath, setPropByPath} from '@renderer/utils/ObjectUtil.ts'
 import {isBlank} from "@renderer/utils/StringUtil.ts";
 
+const operationPopperOptions = { strategy: 'fixed' as const }
+
 // props
 const props = withDefaults(
   defineProps<{
@@ -256,7 +258,11 @@ function getVisibleRows(offsetTop?: number, offsetBottom?: number) {
         </el-tag>
       </template>
       <template #default="{ row }">
-        <el-dropdown v-if="!customOperationButton">
+        <el-dropdown
+          v-if="!customOperationButton"
+          placement="left"
+          :popper-options="operationPopperOptions"
+        >
           <el-button
             :type="getOperateButton(row).buttonType"
             :icon="getOperateButton(row).icon"
