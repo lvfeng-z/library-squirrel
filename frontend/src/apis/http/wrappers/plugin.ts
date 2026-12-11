@@ -40,14 +40,14 @@ export async function pluginInstallFromPath(packagePath: string, trusted: boolea
   return requireResponse(await PluginHandler.InstallFromPath(packagePath, trusted), '安装插件')
 }
 
-/** 重新安装插件。trusted 透传用户知情同意结果（bundled 插件后端强制信任，此参数仅影响第三方） */
-export async function pluginReinstall(publicId: string, trusted: boolean = false): Promise<ApiResult<PluginDTO>> {
-  return requireResponse(await PluginHandler.Reinstall(publicId, trusted), '重新安装插件')
+/** 重新安装插件（修复）。信任沿用原记录：bundled 插件后端强制信任，第三方保持修复前的信任状态（重装不重写用户对插件的信任声明） */
+export async function pluginReinstall(publicId: string): Promise<ApiResult<PluginDTO>> {
+  return requireResponse(await PluginHandler.Reinstall(publicId), '重新安装插件')
 }
 
-/** 从路径重新安装插件。trusted 透传用户知情同意结果（bundled 插件后端强制信任，此参数仅影响第三方） */
-export async function pluginReinstallFromPath(pluginPublicId: string, packagePath: string, trusted: boolean = false): Promise<ApiResult<PluginDTO>> {
-  return requireResponse(await PluginHandler.ReinstallFromPath(pluginPublicId, packagePath, trusted), '重新安装插件')
+/** 从路径重新安装插件（选择安装包修复）。信任沿用原记录：bundled 强制已信任，第三方保持修复前的信任状态（换上新包同样保持） */
+export async function pluginReinstallFromPath(pluginPublicId: string, packagePath: string): Promise<ApiResult<PluginDTO>> {
+  return requireResponse(await PluginHandler.ReinstallFromPath(pluginPublicId, packagePath), '重新安装插件')
 }
 
 /** 卸载插件 */

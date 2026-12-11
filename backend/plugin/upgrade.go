@@ -26,8 +26,6 @@ const (
 var (
 	// ErrPendingUpgradeNotFound 待办项不存在（已被消费/移除或从未记录）
 	ErrPendingUpgradeNotFound = errors.New("pending upgrade not found")
-	// ErrPendingUpgradeExecuting 待办项正在执行换版（执行中守卫）
-	ErrPendingUpgradeExecuting = errors.New("pending upgrade is executing")
 	// ErrDeclineRequiresBuildID 跳过操作要求目标包带 buildId（未打标包不进检查更新流，无从跳过）
 	ErrDeclineRequiresBuildID = errors.New("decline requires a tagged build")
 )
@@ -45,7 +43,6 @@ type pendingUpgradeEntry struct {
 	Source           string // 更新来源，当前仅 SourceBundled
 	PackagePath      string // 捆绑 zip 绝对路径（服务端权威持有，Apply 时自用，不作前端操作参数）
 	Message          string // forced/error 类的说明文案
-	Executing        bool   // 执行中守卫：Apply 运行期置位，拦截重复触发与 Decline/Restore 竞态
 }
 
 // toDTO 转换为 IPC DTO
@@ -81,31 +78,16 @@ func (s *Service) removePending(publicId string) {
 	delete(s.pendingUpgrades, publicId)
 }
 
-// claimPending 锁内取待办项并置执行中守卫；不存在或执行中均返回错误（守卫以后端为权威，
-// 拦截双击重复触发与 Decline/Restore 并发竞态）
-func (s *Service) claimPending(publicId string) (*pendingUpgradeEntry, error) {
+// pendingOf 锁内取待办项；不存在返回 ErrPendingUpgradeNotFound。并发互斥由操作占位承担
+// （升级/跳过入口持占位判定与消费），待办条目自身不设执行中标记
+func (s *Service) pendingOf(publicId string) (*pendingUpgradeEntry, error) {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	entry, ok := s.pendingUpgrades[publicId]
 	if !ok {
 		return nil, ErrPendingUpgradeNotFound
 	}
-	if entry.Executing {
-		return nil, ErrPendingUpgradeExecuting
-	}
-	entry.Executing = true
 	return entry, nil
-}
-
-// finishPending 结束执行：成功移除待办项，失败复位守卫供重试
-func (s *Service) finishPending(publicId string, success bool) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	if success {
-		delete(s.pendingUpgrades, publicId)
-	} else if entry, ok := s.pendingUpgrades[publicId]; ok {
-		entry.Executing = false
-	}
 }
 
 // GetPendingUpgrades 返回检查更新待办项（available/forced/error 混合；available 数即前端红点计数）
@@ -120,68 +102,81 @@ func (s *Service) GetPendingUpgrades(ctx context.Context) []*domain.PendingUpgra
 }
 
 // ApplyPendingUpgrade 答复「升级」：对 available 待办执行运行期换版（当次会话生效）。
-// 走 ReinstallFromPath 内部链（参与者否决 → 停进程 → 删文件 → 重装并激活），zip 路径由服务端
+// 走 reinstallFromPath 内部链（参与者否决 → 停进程 → 删文件 → 重装并激活），zip 路径由服务端
 // 从待办项自持（检测期记录），不经前端回传；运行中任务由参与者否决（Paused 不拦）。
+// 待办判定与消费在操作占位内完成（升级进行中，该插件的其它改动操作被占位拒绝）；
 // degraded 非空表示换版成功但激活失败（降级文案，换版主体不回滚）
 func (s *Service) ApplyPendingUpgrade(ctx context.Context, publicId string) (*entity2.Plugin, string, error) {
-	entry, err := s.claimPending(publicId)
+	if err := s.opLocks.acquire(publicId, opNameUpgrade); err != nil {
+		return nil, "", err
+	}
+	defer s.opLocks.release(publicId, opNameUpgrade)
+
+	entry, err := s.pendingOf(publicId)
 	if err != nil {
 		return nil, "", err
 	}
 	if entry.Kind != PendingKindAvailable {
-		s.finishPending(publicId, false)
 		return nil, "", errors.New("only available pending upgrade can be applied")
 	}
 
-	plugin, degraded, err := s.ReinstallFromPath(ctx, publicId, entry.PackagePath, true)
-	s.finishPending(publicId, err == nil)
+	plugin, degraded, err := s.reinstallFromPath(ctx, publicId, entry.PackagePath)
 	if err != nil {
 		return nil, "", err
 	}
+	// 换版成功消费待办；失败保留待办供重试
+	s.removePending(publicId)
 	logger.Log.Infof("插件更新待办已执行换版: %s -> v%s (buildId=%s)", publicId, entry.TargetVersion, entry.TargetBuildID)
 	return plugin, degraded, nil
 }
 
 // DeclinePendingUpgrade 答复「跳过此构建」：把目标 buildId 写入拒绝标记并移除待办。
-// 下次启动检测对等值 buildId 静默跳过；新 buildId 到来自动失效；重装全字段覆盖自然清零
+// 下次启动检测对等值 buildId 静默跳过；新 buildId 到来自动失效；重装全字段覆盖自然清零。
+// 待办判定与消费在操作占位内完成
 func (s *Service) DeclinePendingUpgrade(ctx context.Context, publicId string) (*entity2.Plugin, error) {
-	entry, err := s.claimPending(publicId)
+	if err := s.opLocks.acquire(publicId, opNameDecline); err != nil {
+		return nil, err
+	}
+	defer s.opLocks.release(publicId, opNameDecline)
+
+	entry, err := s.pendingOf(publicId)
 	if err != nil {
 		return nil, err
 	}
 	if entry.Kind != PendingKindAvailable {
-		s.finishPending(publicId, false)
 		return nil, errors.New("only available pending upgrade can be declined")
 	}
 	if entry.TargetBuildID == "" {
-		s.finishPending(publicId, false)
 		return nil, ErrDeclineRequiresBuildID
 	}
 
 	plugin, err := s.repo.GetByPublicId(ctx, publicId)
 	if err != nil {
-		s.finishPending(publicId, false)
 		return nil, err
 	}
 	if plugin == nil {
-		s.finishPending(publicId, false)
 		return nil, ErrPluginNotFound
 	}
 
 	plugin.UpgradeDeclinedBuildID = sql.NullString{String: entry.TargetBuildID, Valid: true}
 	if err := s.repo.Updates(ctx, plugin); err != nil {
-		s.finishPending(publicId, false)
 		return nil, err
 	}
-	s.finishPending(publicId, true)
+	s.removePending(publicId)
 	logger.Log.Infof("插件更新待办已跳过此构建(buildId=%s): %s", entry.TargetBuildID, publicId)
 	return plugin, nil
 }
 
 // RestorePendingUpgrade 「重新提示」反悔入口：清除拒绝标记，并立即重跑该插件的捆绑包检测，
 // 判变成立则重建 available 待办（红点复亮），不必等下次启动。检测读包无副作用；
-// 已装契约不兼容时不在此强制换版（运行期换版必须走 Apply 的参与者否决链），仅记 available 待办
+// 已装契约不兼容时不在此强制换版（运行期换版必须走 Apply 的参与者否决链），仅记 available 待办。
+// 全程在操作占位内完成（重新提示进行中，该插件的其它改动操作被占位拒绝）
 func (s *Service) RestorePendingUpgrade(ctx context.Context, publicId string) (*entity2.Plugin, error) {
+	if err := s.opLocks.acquire(publicId, opNameRestore); err != nil {
+		return nil, err
+	}
+	defer s.opLocks.release(publicId, opNameRestore)
+
 	plugin, err := s.repo.GetByPublicId(ctx, publicId)
 	if err != nil {
 		return nil, err

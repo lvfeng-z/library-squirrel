@@ -815,38 +815,115 @@ func (m *Manager) IsIdle() bool {
 	return len(m.taskMap) == 0
 }
 
-// CountActiveByPlugin 统计插件名下运行中的任务数。运行中=Processing/Pausing/Stopping/
-// WaitingForInput（在途执行、执行中收敛或执行中待用户确认——插件停用会打断其插件交互）；
-// Created/Waiting/Paused/终态不计（未启动与已暂停的任务不阻塞插件停用，暂停任务随停用
-// 的存续由用户自行处置）。插件身份在作品任务领域行——先取内存活跃任务集，再经窄投影批量读
-// 领域行按插件身份内存过滤（调用频率=插件停用/换版拦截，低频）
-func (m *Manager) CountActiveByPlugin(pluginPublicId string) int {
+// pluginTaskScope 判定任务状态是否计入插件生命周期操作（停用/换版）名下的任务口径，并给出
+// 类别：运行中=Processing/Pausing/Stopping/WaitingForInput（在途执行、执行中收敛或执行中待
+// 用户确认——插件停用会打断其插件交互）；排队中=Waiting（未取得并发名额，名额一空即被自动
+// 唤醒）。Created/Paused/终态不计（未启动与已暂停的任务不阻塞插件停用，暂停任务随停用的
+// 存续由用户自行处置）。计数与按插件终止共用本判据
+func pluginTaskScope(s TaskState) (inScope, queued bool) {
+	switch s {
+	case TaskStateProcessing, TaskStatePausing, TaskStateStopping, TaskStateWaitingForInput:
+		return true, false
+	case TaskStateWaiting:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// CountByPlugin 统计插件名下运行中与排队中的任务数（口径见 pluginTaskScope）。插件身份在
+// 作品任务领域行——先取内存活跃任务集，再经窄投影批量读领域行按插件身份内存过滤（调用
+// 频率=插件停用/换版拦截，低频）。窄投影读库失败时返回错误：停用前检查与确认框拿不到如实
+// 数字，调用方按错误拒绝操作，不按零放行
+func (m *Manager) CountByPlugin(pluginPublicId string) (running, queued int, err error) {
 	m.mu.RLock()
 	ids := make([]int64, 0, len(m.taskMap))
+	queuedIds := make(map[int64]struct{})
 	for id, mt := range m.taskMap {
-		switch mt.GetState() {
-		case TaskStateProcessing, TaskStatePausing, TaskStateStopping, TaskStateWaitingForInput:
+		if inScope, isQueued := pluginTaskScope(mt.GetState()); inScope {
 			ids = append(ids, id)
+			if isQueued {
+				queuedIds[id] = struct{}{}
+			}
 		}
 	}
 	m.mu.RUnlock()
 
 	if m.workTaskProjector == nil || len(ids) == 0 {
-		return 0
+		return 0, 0, nil
 	}
 	rows, err := m.workTaskProjector.ListByIds(context.Background(), ids)
 	if err != nil {
-		logger.Log.Warnf("[TaskManager] 活跃插件计数投影作品任务领域行失败: %v", err)
-		return 0
+		logger.Log.Warnf("[TaskManager] 插件任务计数投影作品任务领域行失败: %v", err)
+		return 0, 0, fmt.Errorf("%w: %w", ErrPluginTaskStateUnknown, err)
 	}
-	count := 0
 	for _, id := range ids {
 		wt := rows[id]
-		if wt != nil && wt.PluginPublicID.Valid && wt.PluginPublicID.String == pluginPublicId {
-			count++
+		if wt == nil || !wt.PluginPublicID.Valid || wt.PluginPublicID.String != pluginPublicId {
+			continue
+		}
+		if _, isQueued := queuedIds[id]; isQueued {
+			queued++
+		} else {
+			running++
 		}
 	}
-	return count
+	return running, queued, nil
+}
+
+// StopTasksByPlugin 终止插件名下运行中与排队中的全部任务（口径见 pluginTaskScope；插件取消
+// 信任/强制停用链路调用，调用方传入失败原因写入各任务的 Failed 终态）。处置复用停止链路：
+// 先同步摘除等待中的队列条目与等待确认的确认条目——被终止的运行中任务释放并发名额唤醒
+// 队首时，已唤不醒本次要终止的等待中任务；再投递停止命令（带失败原因、跳过插件停止通知）。
+// 不等应答：调用方可能持插件状态机锁，终止与内存收口由各任务 actor 的停止命令处理异步
+// 完成。窄投影读库失败时返回错误（无法圈定该插件的任务，不部分终止）
+func (m *Manager) StopTasksByPlugin(ctx context.Context, pluginPublicId string, failReason string) error {
+	m.mu.RLock()
+	candidates := make([]*ManagedTask, 0, 4)
+	for _, mt := range m.taskMap {
+		if inScope, _ := pluginTaskScope(mt.GetState()); inScope {
+			candidates = append(candidates, mt)
+		}
+	}
+	m.mu.RUnlock()
+
+	if len(candidates) == 0 || m.workTaskProjector == nil {
+		return nil
+	}
+	ids := make([]int64, len(candidates))
+	for i, mt := range candidates {
+		ids[i] = mt.taskId
+	}
+	rows, err := m.workTaskProjector.ListByIds(ctx, ids)
+	if err != nil {
+		logger.Log.Warnf("[TaskManager] 按插件终止任务投影作品任务领域行失败: %v", err)
+		return fmt.Errorf("%w: %w", ErrPluginTaskStateUnknown, err)
+	}
+	targets := make([]*ManagedTask, 0, len(candidates))
+	for _, mt := range candidates {
+		wt := rows[mt.taskId]
+		if wt != nil && wt.PluginPublicID.Valid && wt.PluginPublicID.String == pluginPublicId {
+			targets = append(targets, mt)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	// 第一步：摘除排队与确认条目（按处置时刻的实时状态判定，条目可能已随状态推进消失）
+	for _, mt := range targets {
+		switch mt.GetState() {
+		case TaskStateWaiting:
+			m.removeFromQueue(mt.taskId)
+		case TaskStateWaitingForInput:
+			m.removeWaitingForInput(mt.taskId)
+		}
+	}
+	// 第二步：投递停止命令，fire-and-forget
+	for _, mt := range targets {
+		mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true})
+	}
+	return nil
 }
 
 // IsKnownTaskType 任务类型是否已注册：执行面策略表成员查询。

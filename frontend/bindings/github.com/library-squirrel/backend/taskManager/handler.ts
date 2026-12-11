@@ -38,8 +38,9 @@ export function ConfirmReplaceBatch(taskIds: number[], action: string): $Cancell
 }
 
 /**
- * GetActiveTaskCount 获取插件名下运行中任务数（Processing/Pausing/Stopping/WaitingForInput），
- * 供插件停用/换版确认框明示代价与拦截提醒
+ * GetActiveTaskCount 获取插件名下运行中或排队中的任务数（运行中=进行中/暂停中/停止中/
+ * 等待确认，排队中=等待中；返回两类合并数），供插件停用/换版确认框明示代价与拦截提醒。
+ * 窄投影读库失败时返回失败响应——拿不到如实数字不给数
  */
 export function GetActiveTaskCount(pluginPublicId: string): $CancellablePromise<model$0.ApiResponse<number> | null> {
     return $Call.ByID(1894382447, pluginPublicId).then(($result: any) => {

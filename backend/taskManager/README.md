@@ -23,7 +23,7 @@
 | `GetTaskTreeState(taskId)` | 查询任务状态：父任务返回聚合状态、叶子/独立任务返回自身状态 |
 | `GetTaskSnapshot()` | 获取所有活跃任务的完整状态快照 |
 | `IsIdle()` | 是否空闲（无运行中任务） |
-| `CountActiveByPlugin(pluginPublicId)` | 统计插件名下运行中任务数（Processing/Pausing/Stopping/WaitingForInput）——供插件停用/换版拦截判据与确认框代价明示；插件身份在作品任务领域行，经 `WorkTaskProjector` 窄投影批量读取后内存过滤 |
+| `GetActiveTaskCount(pluginPublicId)` | 统计插件名下运行中或排队中的任务数（运行中=进行中/暂停中/停止中/等待确认，排队中=等待中；返回两类合并数）——供插件停用/换版确认框代价明示；插件身份在作品任务领域行，经 `WorkTaskProjector` 窄投影批量读取后内存过滤，读库失败返回失败响应（拿不到如实数字不给数） |
 | `ConfirmReplace` / `ConfirmReplaceBatch` | 用户确认重复作品的替换 / 跳过。replace 答复投递前同步预检等待时记录的冲突作品集合的分享拉取锁，命中返回 `shareLock.ErrWorkLocked` 且不投递（单条不摘条目；批量整体不投递），前端强制解锁后重发即放行；skip 答复不查锁 |
 
 ## 控制语义
@@ -36,6 +36,7 @@
 - **静默跳过**：Pause/Stop/Resume 对不在内存的 taskId（`!ok`）静默跳过 return nil（控制操作幂等）。
 - **暂停应答语义**：`PauseTaskTrees` 按任务并行投 cmdPause 并有界等待应答（应答先于 Paused 置位，返回即收口——与 `StopTaskTrees` 同形，等待上界=命令应答超时 35s）。结果不假成功：命中的目标全部不可暂停（已终态/未派发）返回 `ErrTaskNotProcessing`；已投目标全部应答失败（如排空窗口内任务恰好完成转入终态，actor 终态分支回 `ErrTaskNotProcessing`）聚合上抛；部分成功返回 nil（混合树中的终态兄弟静默跳过，不阻塞其余目标）。
 - **停止即收口**：停止命令处理（`handleStopCmd`）置 Failed 后在同一处完成内存清理（taskMap 摘除、父任务全部子任务终态时连带清 parentMap、前端移除推送），应答后于清理——`StopTaskTrees` 返回即已收口。叶子/独立任务停止后可立即重试（重试重建对象重新执行）；不清理则对象滞留 taskMap（IsIdle 恒假）且重试复用滞留对象后被 dispatch 幂等丢弃。
+- **按插件任务口径与终止**：插件停用/换版观察插件名下任务的口径=运行中（Processing/Pausing/Stopping/WaitingForInput）加排队中（Waiting；已创建、已暂停与终态不计），单一判据 `pluginTaskScope` 供计数与终止共用。`CountByPlugin` 按口径返回运行中与排队中两数（插件身份经 `WorkTaskProjector` 窄投影读领域行内存过滤；读库失败返回 `ErrPluginTaskStateUnknown` 哨兵错误——停用前检查拿不到如实数字时按错误拒绝操作，不按零放行）；`StopTasksByPlugin(pluginPublicId, failReason)` 按同一口径圈定该插件任务并复用停止链路终止：等待中的先移出等待队列（之后并发名额释放不再唤醒它）、等待确认的摘掉确认条目，再投递带调用方给定失败原因且跳过插件停止通知的停止命令（插件即将停止，通知无意义且可能拖慢失败）；不等应答——调用方可能持插件状态机锁，终止与内存收口由各任务 actor 的停止命令处理异步完成。
 
 ## 状态与生命周期不变量
 
@@ -53,13 +54,13 @@
 
 ## 依赖关系
 
-- 依赖：`Repository`（任务树核心行查询 `ListTaskTreeCore`/批量状态设置/按站点作品反查）、`task` 包（TaskStatusEnum 状态枚举）、`WorkTaskProjector`（活跃插件计数的作品任务领域行窄投影，download 仓储实现）、`StagingCleaner`（work 删除链清下载暂存，task 模块暂存基建适配实现）、`SectionRecorder`（重下载板块选择写行，download 实现）、`TaskEventPusher`、任务类型执行面策略表（task_type → ExecutionStrategy，构造注入；plugin-download/share-receive 均经此）、 **shareLock**（WorkLockChecker——替换确认投递前置作品锁守卫）、resource 替换链复活能力（终态回滚单点）
+- 依赖：`Repository`（任务树核心行查询 `ListTaskTreeCore`/批量状态设置/按站点作品反查）、`task` 包（TaskStatusEnum 状态枚举）、`WorkTaskProjector`（活跃插件计数与按插件终止圈定的作品任务领域行窄投影，download 仓储实现）、`StagingCleaner`（work 删除链清下载暂存，task 模块暂存基建适配实现）、`SectionRecorder`（重下载板块选择写行，download 实现）、`TaskEventPusher`、任务类型执行面策略表（task_type → ExecutionStrategy，构造注入；plugin-download/share-receive 均经此）、 **shareLock**（WorkLockChecker——替换确认投递前置作品锁守卫）、resource 替换链复活能力（终态回滚单点）
 - 被依赖：前端任务执行面板（操作栏）、task（运行态任务删除编排的 `RunningStopper` 窄接口实现——`StopAndWaitTerminal(taskIds, timeout)` 停止任务树并按内存目标集轮询等待全部目标离开运行态〔目标解析复用 `resolveTargets`，运行集=可停集：非终态且非未派发的 Created；运行态瞬态不落库，DB 行判定恒漏识别〕，超时返回错误令调用方拒绝删除（删行但执行继续属不可预期态）；不在内存的行（未启动、已终态清理或崩溃残留）无 actor 可停可等，视为非运行直通）、download（实现 plugin-download 执行面策略）、share（实现 share-receive 执行面策略）、export（实现 export 执行面策略）
 
 ## 关键设计
 
 - **内存 + 数据库双轨状态**：运行态以内存为准（`GetTaskSnapshot` / `IsIdle`），查询态综合两者（`GetTaskState`）。
-- **程序关闭阻断点（`ShutdownGate`）**：程序退出的「等待全部任务真正暂停完成+落库后再继续退出」阻断封装——`Manager` 构造时创建 gate 并自注册优雅关闭（`GracefulShutdown`：暂停全部瞬态任务→等稳态→终刷落盘）为阻断项，app 在窗口销毁后（`Run()` 返回后）、关闭插件/数据库前调用 `WaitAll` 有界等待（40s=单任务暂停应答上界 35s+排空 2s+收口余量，超时记录后继续退出兜底）。不挂在窗口关闭事件上：wails v3 窗口事件监听器并发 fire-and-forget 分发、内建监听无条件销毁窗口，事件处理器内的等待拦不住 `Run()` 返回与进程退出。其他模块将来需要阻断程序关闭时经同一 gate `Register` 注册，不各自另写等待。
+- **程序关闭阻断点（`ShutdownGate`）**：程序退出的「等待全部任务真正暂停完成+落库后再继续退出」阻断封装——`Manager` 构造时创建 gate 并自注册优雅关闭（`GracefulShutdown`：暂停全部瞬态任务→等稳态→终刷落盘）为阻断项，app 在窗口销毁后（`Run()` 返回后）、关闭插件/数据库前调用 `WaitAll` 有界等待（任务优雅关闭 40s=单任务暂停应答上界 35s+排空 2s+收口余量；程序关闭总上界 60s=任务 40s+插件生命周期操作 20s——app.go 经 `RegisterWithBudget` 把 `plugin.Service.WaitOperationsIdle` 登记为 `plugin.lifecycleOps` 阻断项，排在任务优雅关闭之后；超时记录后继续退出兜底）。**按项预算**：登记阻断项可带上限——`Register` 不带预算（等待沿用调用方的原始上下文，整体时限由调用方控制，原行为、向后兼容），`RegisterWithBudget` 带预算（`WaitAll` 为该项单独派生带该上限的上下文，先到期者生效——前一项耗尽自己的预算后，后一项仍按自己的预算起算、不被挤占）；调用方总预算应取各项之和（带预算项之和加无预算项的等待需要）。单项错误记录后继续其余项、聚合上报。不挂在窗口关闭事件上：wails v3 窗口事件监听器并发 fire-and-forget 分发、内建监听无条件销毁窗口，事件处理器内的等待拦不住 `Run()` 返回与进程退出。其他模块需要阻断程序关闭时经同一 gate 注册，不各自另写等待。
 - **per-task actor 模型**：每个 `ManagedTask` 持一条常驻 goroutine(`actorLoop`) + 命令通道(`cmdCh`),任务级可变状态只在 actor goroutine 内修改。外部操作(`Pause`/`Resume`/`Stop`/`ConfirmReplace`/`dispatch`)退化为向 `cmdCh` 非阻塞投递命令(`postCmd`,投递路径不持 `m.mu` 防死锁),actor 串行处理(`handleRunCmd`/`handlePauseCmd`/`handleStopCmd`)。带应答命令(`Pause`/`Stop`)的等待有界：队列满丢弃即回写错误、actor 已退出立返错误、应答超时(默认 35s,覆盖中断通知 30s 上界)返回错误——控制操作不无限阻塞。actor 退出时取消任务 ctx 并以善后消费接管 `cmdCh`(消费残留命令后随 ctx 取消退出,不随任务对象常驻)。命令队列天然记忆(无丢失唤醒)且保证时序——pause 排在 resume 之后最终生效,从结构上消除滞后 goroutine 按陈旧标志重派发。创建层 `claimTask`/`claimParent`(`m.mu` 下 insert-or-get)保证同一 taskId 只有一个对象;`actorStarted` CAS 保证一任务一 actor。策略主体执行期间 `cmdWatcher` 并发监听 `cmdCh`,收到 pause/stop 按阶段分流（可排空阶段〔`drainPhase`，执行面经 MarkDrainPhase 上报〕走软暂停广播 + 2 秒排空超时兜底强制取消 vs 其余阶段立即 `runCancel` 中断在途）；`runCtx.Done` 统一中断执行面。
 - **执行入口与信号量**:`startTaskTrees`(开始/重试)与`resumeTaskTrees`(恢复)从 DB 加载任务树（只查核心行）后调 `dispatch`;`ResumeTaskTrees`(批量恢复:内存命中直接 postCmd,未命中收集走 `resumeTaskTrees` 从 DB 加载)与`ConfirmReplace`(向执行内挂起等待的确认通道投递答复)。`dispatch` 是首启入口(`actorStarted` CAS + 投 `cmdStart`/`cmdResume`)。信号量槽位获取移入 actor 内部(`handleRunCmd` 中 `select semaphore`,取不到则 `enqueueSelf` 入 `waitingQueue`);槽位释放后 `dispatchFromQueue` 向队首投 `cmdResume` 唤醒。策略任务确认挂起期间 `WaitReplaceConfirm` 自行释放槽位、答复后重新取槽(`releaseSlot` 按 slotHeld 守卫防重复释放)。`PauseTaskTrees`/`StopTaskTrees` 批量循环 `resolveTargets` 后对目标并行投命令(各 actor 独立处理,Stop 带 ack 有界等待收口后对去重 parent `cleanupStoppedTree`——子任务经停止命令自清理可能已连带清树,该清理幂等跳过已清树防重复推送)。优雅关闭(`GracefulShutdown`)的暂停阶段同样按任务并行发起——单任务的中断通知等待时长不叠加进整体关闭耗时(经 `ShutdownGate` 作程序退出阻断项,见关键设计)。
 - **依赖全部接口注入**：策略表、仓储、窄投影、事件推送器均通过构造函数注入，`Manager` 不直接持有具体 Service。

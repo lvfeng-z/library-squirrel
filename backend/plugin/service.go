@@ -56,8 +56,9 @@ type installContext struct {
 	Trusted bool   // 信任标记；bundled=true，第三方经用户确认后 true，绕过 UI 的异常安装为 false
 }
 
-// resolveReinstallContext 据原插件来源与调用方透传的 trusted 解析重装上下文：
-// 来源沿用原插件记录（NULL 兜底 local），bundled 强制信任（不论透传值），第三方沿用透传 trusted。
+// resolveReinstallContext 据原插件来源与原记录的信任值解析重装上下文：
+// 来源沿用原插件记录（NULL 兜底 local），bundled 强制信任（不论原记录值），第三方沿用
+// 原记录的信任值——重装不重写用户对插件的信任声明（修复/升级后信任状态保持不变）
 func resolveReinstallContext(source sql.NullString, trusted bool) installContext {
 	resolved := SourceLocal
 	if source.Valid {
@@ -68,6 +69,12 @@ func resolveReinstallContext(source sql.NullString, trusted bool) installContext
 		resolvedTrusted = true
 	}
 	return installContext{Source: resolved, Trusted: resolvedTrusted}
+}
+
+// trustedOf 取插件记录的信任值：NULL 视为未信任（与激活信任门控同口径），重装链读原记录
+// 信任值时统一经此取（修复保持原信任状态）
+func trustedOf(plugin *entity2.Plugin) bool {
+	return plugin.Trusted.Valid && plugin.Trusted.Bool
 }
 
 // Repository 插件仓储接口（由 service 定义需要的数据库操作方法）
@@ -125,8 +132,12 @@ type Service struct {
 	// 参与度概要提供者（真相层查询面）：GetPluginStatus 序列化时现读，无独立状态追踪
 	participationStatusProvider ParticipationStatusProvider
 
-	pendingMu       sync.Mutex                      // 检查更新待办列表互斥锁（含执行中守卫）
+	pendingMu       sync.Mutex                      // 检查更新待办列表互斥锁
 	pendingUpgrades map[string]*pendingUpgradeEntry // 启动期检测出的更新待办（内存态，重启重检）
+
+	// opLocks 操作占位表：同一插件一次只做一个改动操作的唯一互斥点。公开入口取占位、
+	// 内部实现不取；先取占位再进生命周期状态机锁
+	opLocks *opLockTable
 }
 
 // NewService 创建插件服务。激活期读清单时经声明面校验（加载期闸门）：不合格的清单不入参与者相位、
@@ -139,6 +150,7 @@ func NewService(repo Repository, backupProvider BackupProvider) *Service {
 		backupProvider:  backupProvider,
 		lifecycle:       lifecycle,
 		pendingUpgrades: make(map[string]*pendingUpgradeEntry),
+		opLocks:         newOpLockTable(),
 	}
 }
 
@@ -157,14 +169,24 @@ func readValidatedManifest(plugin *entity2.Plugin) (*domain.PluginManifest, erro
 	return parsePluginManifest(plugin.PublicID.String, manifestBytes)
 }
 
-// ActivatePlugin 激活插件（唯一激活入口，启动期批量加载/安装/信任三条路径共用）：
-// 信任门控与必填字段校验后，交生命周期状态机读 manifest 并按参与者相位编排注册。
+// ActivatePlugin 激活插件（公开入口，操作名「运行」；启动期批量加载/安装/信任/「设置」确认流
+// 四条路径共用）：持有操作占位后交内部实现。
 // 状态机内建幂等：已运行的插件直接跳过返回成功；与该插件进行中瞬态交错的调用被
-// ErrPluginLifecycleBusy 拒绝
+// ErrPluginLifecycleBusy 拒绝；与该插件进行中的其它改动操作交错被操作占位拒绝
 func (s *Service) ActivatePlugin(ctx context.Context, plugin *entity2.Plugin) error {
 	if !plugin.PublicID.Valid || plugin.PublicID.String == "" {
 		return fmt.Errorf("插件缺少 PublicID")
 	}
+	if err := s.opLocks.acquire(plugin.PublicID.String, opNameRun); err != nil {
+		return err
+	}
+	defer s.opLocks.release(plugin.PublicID.String, opNameRun)
+	return s.activatePlugin(ctx, plugin)
+}
+
+// activatePlugin 激活的内部实现（不取操作占位——install 与 SetTrusted 在各自占位内直达本方法）：
+// 信任门控与必填字段校验后，交生命周期状态机读 manifest 并按参与者相位编排注册
+func (s *Service) activatePlugin(ctx context.Context, plugin *entity2.Plugin) error {
 	// 信任门控：trusted 非真（未设置或显式 false）不激活，需用户在管理页显式信任后重新激活
 	if !plugin.Trusted.Valid || !plugin.Trusted.Bool {
 		return fmt.Errorf("插件未信任，拒绝激活: %s", plugin.PublicID.String)
@@ -173,6 +195,15 @@ func (s *Service) ActivatePlugin(ctx context.Context, plugin *entity2.Plugin) er
 		return fmt.Errorf("插件缺少 RootPath")
 	}
 	return s.lifecycle.activate(ctx, plugin)
+}
+
+// WaitOperationsIdle 等待全部插件的改动操作完成（操作占位表清空）：表空立即返回成功；
+// 等待期间超时/上下文结束返回错误并携带仍在进行的操作名（关窗等待据此判定截断风险）。
+// 供关窗等待闸门登记为退出阻断项（app.go 按项 20 秒预算登记——前序阻断项耗尽自己的预算
+// 不挤占这份等待）；关窗开始后不另设「拒绝新操作」的开关：窗口已销毁、前端调用方不复存在，
+// 外部接口监听在等待之前已停止
+func (s *Service) WaitOperationsIdle(ctx context.Context) error {
+	return s.opLocks.waitIdle(ctx)
 }
 
 // RuntimeStatusProvider 运行时状态提供者接口
@@ -277,6 +308,12 @@ func (s *Service) InstallFromPath(ctx context.Context, packagePath string, trust
 	if err != nil {
 		return nil, "", err
 	}
+
+	// 安装类入口在解析出包内插件身份后取占位（包解析失败不占位）
+	if err := s.opLocks.acquire(installDTO.PublicID, opNameInstall); err != nil {
+		return nil, "", err
+	}
+	defer s.opLocks.release(installDTO.PublicID, opNameInstall)
 
 	return s.install(ctx, installDTO, false, installContext{Source: SourceLocal, Trusted: trusted})
 }
@@ -608,7 +645,7 @@ func (s *Service) install(ctx context.Context, installDTO *domain.PluginInstallD
 	}
 
 	// 激活插件（含信任门控）；激活失败不回滚安装主体，原因经 degraded 透传前端
-	if err := s.ActivatePlugin(ctx, plugin); err != nil {
+	if err := s.activatePlugin(ctx, plugin); err != nil {
 		logger.Log.Warnf("插件激活失败: %s, %v", installDTO.PublicID, err)
 		if ictx.Trusted {
 			return plugin, fmt.Sprintf("已安装（已信任）但激活失败: %v", err), nil
@@ -637,6 +674,13 @@ func (s *Service) InstallBundled(ctx context.Context, packagePath string) (*enti
 		return nil, err
 	}
 
+	// 安装类入口在解析出包内插件身份后取占位（包解析失败不占位）；占位覆盖检测分支与
+	// 直装分支全程
+	if err := s.opLocks.acquire(installDTO.PublicID, opNameInstall); err != nil {
+		return nil, err
+	}
+	defer s.opLocks.release(installDTO.PublicID, opNameInstall)
+
 	// 检查是否已安装且未卸载
 	existing, err := s.repo.GetByPublicId(ctx, installDTO.PublicID)
 	if err != nil {
@@ -648,7 +692,7 @@ func (s *Service) InstallBundled(ctx context.Context, packagePath string) (*enti
 			// 无视拒绝标记），记 forced 待办供管理页告知
 			if forceErr := extension.ValidateContractVersion(contractVersionOf(existing)); forceErr != nil {
 				logger.Log.Warnf("已装插件契约不兼容，强制升级重装: %s, %v", installDTO.PublicID, forceErr)
-				plugin, installErr := s.installCore(ctx, installDTO, true, resolveReinstallContext(existing.Source, true))
+				plugin, installErr := s.installCore(ctx, installDTO, true, resolveReinstallContext(existing.Source, trustedOf(existing)))
 				if installErr != nil {
 					return nil, installErr
 				}
@@ -674,7 +718,7 @@ func (s *Service) InstallBundled(ctx context.Context, packagePath string) (*enti
 			// 未打标包：判据回落 version，维持静默升级（不进检查更新流；打标校验由构建管线兜底）
 			if installDTO.BuildID == "" {
 				logger.Log.Infof("捆绑插件包未打标，按 version 静默升级重装: %s", installDTO.PublicID)
-				return s.installCore(ctx, installDTO, true, resolveReinstallContext(existing.Source, true))
+				return s.installCore(ctx, installDTO, true, resolveReinstallContext(existing.Source, trustedOf(existing)))
 			}
 			// 可升级：记 available 待办，保留旧版继续运行（红点提醒，答复走 ApplyPendingUpgrade 当次生效）
 			logger.Log.Infof("捆绑插件有新构建(buildId=%s)，记入更新待办: %s", installDTO.BuildID, installDTO.PublicID)
@@ -862,9 +906,15 @@ func (s *Service) ClearBackupRefsByBackupIDs(ctx context.Context, ids []int64) e
 	return s.repo.ClearBackupRefsByBackupIds(ctx, ids)
 }
 
-// Reinstall 重新安装插件（trusted 由调用方透传；source 沿用原插件来源）。
-// degraded 非空表示重装成功但激活失败（降级文案，重装主体不回滚）
-func (s *Service) Reinstall(ctx context.Context, pluginPublicId string, trusted bool) (*entity2.Plugin, string, error) {
+// Reinstall 重新安装插件（公开入口，操作名「修复」；按行内备份引用解析安装包）。
+// 信任与来源均沿用原插件记录：bundled 强制已信任，第三方保持修复前的信任状态（重装不
+// 重写信任声明）。degraded 非空表示重装成功但激活失败（降级文案，重装主体不回滚）
+func (s *Service) Reinstall(ctx context.Context, pluginPublicId string) (*entity2.Plugin, string, error) {
+	if err := s.opLocks.acquire(pluginPublicId, opNameRepair); err != nil {
+		return nil, "", err
+	}
+	defer s.opLocks.release(pluginPublicId, opNameRepair)
+
 	// 获取插件
 	plugin, err := s.repo.GetByPublicId(ctx, pluginPublicId)
 	if err != nil {
@@ -887,12 +937,23 @@ func (s *Service) Reinstall(ctx context.Context, pluginPublicId string, trusted 
 		return nil, "", ErrBackupNotFound
 	}
 
-	return s.ReinstallFromPath(ctx, pluginPublicId, packagePath, trusted)
+	return s.reinstallFromPath(ctx, pluginPublicId, packagePath)
 }
 
-// ReinstallFromPath 从指定路径重新安装插件。source 沿用原插件来源；bundled 强制 trusted=true，第三方用调用方透传的 trusted。
-// degraded 非空表示重装成功但激活失败（降级文案，重装主体不回滚）
-func (s *Service) ReinstallFromPath(ctx context.Context, pluginPublicId string, packagePath string, trusted bool) (*entity2.Plugin, string, error) {
+// ReinstallFromPath 从指定路径重新安装插件（公开入口，操作名「修复」）。
+// 信任与来源均沿用原插件记录：bundled 强制已信任，第三方保持修复前的信任状态
+// （换上新安装包同样保持）。degraded 非空表示重装成功但激活失败（降级文案，重装主体不回滚）
+func (s *Service) ReinstallFromPath(ctx context.Context, pluginPublicId string, packagePath string) (*entity2.Plugin, string, error) {
+	if err := s.opLocks.acquire(pluginPublicId, opNameRepair); err != nil {
+		return nil, "", err
+	}
+	defer s.opLocks.release(pluginPublicId, opNameRepair)
+	return s.reinstallFromPath(ctx, pluginPublicId, packagePath)
+}
+
+// reinstallFromPath 从指定路径重装的内部实现（不取操作占位——修复与升级入口在各自占位内
+// 调用本方法）。停旧版、验包、重装并激活；信任与来源沿用原插件记录；degraded 语义同公开入口
+func (s *Service) reinstallFromPath(ctx context.Context, pluginPublicId string, packagePath string) (*entity2.Plugin, string, error) {
 	if packagePath == "" {
 		return nil, "", fmt.Errorf("package path is required")
 	}
@@ -922,12 +983,17 @@ func (s *Service) ReinstallFromPath(ctx context.Context, pluginPublicId string, 
 		return nil, "", fmt.Errorf("plugin publicId mismatch")
 	}
 
-	// 重新安装（来源沿用原插件、bundled 强制信任、第三方沿用透传 trusted）
-	return s.install(ctx, installDTO, true, resolveReinstallContext(plugin.Source, trusted))
+	// 重新安装（来源与信任沿用原插件记录：bundled 强制信任、第三方保持原信任值）
+	return s.install(ctx, installDTO, true, resolveReinstallContext(plugin.Source, trustedOf(plugin)))
 }
 
-// Uninstall 卸载插件
+// Uninstall 卸载插件（公开入口，操作名「卸载」）
 func (s *Service) Uninstall(ctx context.Context, pluginPublicId string) error {
+	if err := s.opLocks.acquire(pluginPublicId, opNameUninstall); err != nil {
+		return err
+	}
+	defer s.opLocks.release(pluginPublicId, opNameUninstall)
+
 	// 获取插件
 	plugin, err := s.repo.GetByPublicId(ctx, pluginPublicId)
 	if err != nil {
@@ -940,12 +1006,21 @@ func (s *Service) Uninstall(ctx context.Context, pluginPublicId string) error {
 	return s.uninstall(ctx, pluginPublicId)
 }
 
-// SetTrusted 设置插件信任状态（手动信任/取消信任入口）。
+// SetTrusted 设置插件信任状态（公开入口，操作名按方向取「设置信任」/「取消信任」；手动信任/取消信任入口）。
 // trusted=true 落标记后立即激活；trusted=false 即时停用运行时（停进程+清痕迹，不删文件不卸载标记），
 // 停用成功才落标记——参与者否决（如运行中任务拦截）时插件保持运行、标记不变；
 // force=true 跳过否决检查（前端确认对话框明示代价后传入）。
 // degraded 非空表示信任标记已落库但激活失败（降级文案，标记不回滚）
 func (s *Service) SetTrusted(ctx context.Context, pluginPublicId string, trusted bool, force bool) (*entity2.Plugin, string, error) {
+	opName := opNameSetTrusted
+	if !trusted {
+		opName = opNameUntrust
+	}
+	if err := s.opLocks.acquire(pluginPublicId, opName); err != nil {
+		return nil, "", err
+	}
+	defer s.opLocks.release(pluginPublicId, opName)
+
 	plugin, err := s.repo.GetByPublicId(ctx, pluginPublicId)
 	if err != nil {
 		return nil, "", err
@@ -966,7 +1041,7 @@ func (s *Service) SetTrusted(ctx context.Context, pluginPublicId string, trusted
 	}
 
 	if trusted {
-		if err := s.ActivatePlugin(ctx, plugin); err != nil {
+		if err := s.activatePlugin(ctx, plugin); err != nil {
 			logger.Log.Warnf("信任后激活插件失败: %s, %v", pluginPublicId, err)
 			return plugin, fmt.Sprintf("已安装（已信任）但激活失败: %v", err), nil
 		}

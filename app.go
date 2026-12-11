@@ -1456,6 +1456,12 @@ func (app *App) initAdvancedServices() error {
 		taskStagingCleaner{workDirGetter: app.SettingsService.GetWorkDir}, // StagingCleaner（work 删除链清下载暂存）
 	)
 
+	// 关窗等待插件生命周期操作完成：登记为退出阻断项，排在任务优雅关闭之后（任务模块在
+	// NewManager 内自注册为首个阻断项）。按项预算 20 秒（停进程最长 5 秒 + 解压安装与激活；
+	// 激活无超时、只能给上限）——任务暂停用满自己的预算时不挤占这份等待；本项等待在
+	// shutdownPlugins 停全部插件进程之前完成，进行中的操作不被截断
+	app.TaskManagerService.ShutdownGate().RegisterWithBudget("plugin.lifecycleOps", 20*time.Second, app.PluginService.WaitOperationsIdle)
+
 	// 进程参与者注册在静态资源/前端扩展之后（停用逆序即先停进程再清痕迹）、任务否决参与者之前；
 	// 其激活相位依赖的 TaskService 等服务此时已就绪，mainHWND 窗口就绪后才写入、经 *App 惰性读取
 	app.PluginService.RegisterLifecycleParticipant(&pluginProcessParticipant{app: app})
@@ -2173,9 +2179,10 @@ func (p *pluginProcessParticipant) OnStopped(ctx context.Context, pluginPublicId
 	}
 }
 
-// taskManagerParticipant 任务生命周期参与者：停用/换版前拦截该插件运行中任务的操作。
-// 卸载/更新/重装统一拦「运行中」（Paused 不拦，存续由用户处置）；取消信任不否决——
-// 安全意图执行，任务代价由前端确认对话框明示
+// taskManagerParticipant 任务生命周期参与者：插件停用/换版的任务封堵与强制停用的任务终止。
+// 非强制停用统一拦「运行中加排队中」（Waiting 计入——未取得并发名额，名额一空即被自动
+// 唤醒；Paused 不拦，存续由用户处置；计数读库失败按错误拒绝停用，不按零放行）；取消信任
+// 不否决——安全意图执行，任务经强制停用钩子一并立即失败，代价由前端确认对话框明示
 type taskManagerParticipant struct {
 	mgr *taskManager.Manager
 }
@@ -2188,10 +2195,29 @@ func (p *taskManagerParticipant) PrepareStop(ctx context.Context, pluginPublicId
 	if op == plugin.PluginStopOpUntrust {
 		return nil
 	}
-	if n := p.mgr.CountActiveByPlugin(pluginPublicId); n > 0 {
-		return fmt.Errorf("该插件有 %d 个运行中任务，请先暂停或等待其完成后再操作", n)
+	running, queued, err := p.mgr.CountByPlugin(pluginPublicId)
+	if err != nil {
+		// 拿不到如实数字时拒绝停用（任务状态未知哨兵错误经状态机包装直达调用方）
+		return err
+	}
+	if n := running + queued; n > 0 {
+		return fmt.Errorf("该插件有 %d 个任务正在运行或排队，请先暂停或等待其完成后再操作", n)
 	}
 	return nil
+}
+
+// OnForcedStop 强制停用钩子：按操作类型给定失败原因，立即终止该插件运行中与排队中的任务
+// （取消信任→「所属插件已取消信任」，其余强制停用→「所属插件已停用」）。状态机锁内被调，
+// StopTasksByPlugin 同步摘等待队列/确认条目并投停止命令、不等应答；圈定失败降级为任务在
+// 插件不在时的自有失败路径，仅记警告
+func (p *taskManagerParticipant) OnForcedStop(ctx context.Context, pluginPublicId string, op plugin.PluginStopOp) {
+	failReason := "所属插件已停用"
+	if op == plugin.PluginStopOpUntrust {
+		failReason = "所属插件已取消信任"
+	}
+	if err := p.mgr.StopTasksByPlugin(ctx, pluginPublicId, failReason); err != nil {
+		logger.Log.Warnf("强制停用终止插件任务失败（任务将按插件不在路径自失败）: %s, %v", pluginPublicId, err)
+	}
 }
 
 func (p *taskManagerParticipant) OnStopped(ctx context.Context, pluginPublicId string) {

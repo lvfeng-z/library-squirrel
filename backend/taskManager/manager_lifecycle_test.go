@@ -14,12 +14,16 @@ import (
 	domain "github.com/library-squirrel/backend/base/model/entity"
 )
 
-// fakeWorkTaskProjector 作品任务领域行投影桩：按预置行表返回
+// fakeWorkTaskProjector 作品任务领域行投影桩：按预置行表返回；err 非 nil 时模拟读库失败
 type fakeWorkTaskProjector struct {
 	rows map[int64]*domain.WorkTask
+	err  error
 }
 
 func (p *fakeWorkTaskProjector) ListByIds(ctx context.Context, ids []int64) (map[int64]*domain.WorkTask, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
 	out := make(map[int64]*domain.WorkTask, len(ids))
 	for _, id := range ids {
 		if wt, ok := p.rows[id]; ok {
@@ -29,10 +33,10 @@ func (p *fakeWorkTaskProjector) ListByIds(ctx context.Context, ids []int64) (map
 	return out, nil
 }
 
-// TestCountActiveByPlugin 验证插件停用拦截判据：仅统计该插件名下运行中任务
-// （Processing/Pausing/Stopping/WaitingForInput），Created/Paused/终态与其他插件不计，
+// TestCountByPlugin 验证插件停用拦截口径：运行中（Processing/Pausing/Stopping/
+// WaitingForInput）与排队中（Waiting）两数分别计数，Created/Paused/终态与其他插件、
 // 无领域行投影（其他任务类型）不计
-func TestCountActiveByPlugin(t *testing.T) {
+func TestCountByPlugin(t *testing.T) {
 	const target = "com.example.plugin"
 	mkWorkTask := func(id int64, plugin string) *domain.WorkTask {
 		wt := domain.NewWorkTask(id)
@@ -47,8 +51,9 @@ func TestCountActiveByPlugin(t *testing.T) {
 		5: mkWorkTask(5, target),
 		6: mkWorkTask(6, target),
 		7: mkWorkTask(7, target),
-		8: mkWorkTask(8, "com.other.plugin"),
-		// 任务 9：无领域行投影（其他任务类型），不计入任何插件
+		8: mkWorkTask(8, target),
+		9: mkWorkTask(9, "com.other.plugin"),
+		// 任务 10：无领域行投影（其他任务类型），不计入任何插件
 	}
 	mgr := NewManager(2, nil, nil, nil, nil, &fakeWorkTaskProjector{rows: rows}, nil)
 	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
@@ -66,21 +71,48 @@ func TestCountActiveByPlugin(t *testing.T) {
 	mgr.taskMap[2] = mk(2, TaskStatePausing)
 	mgr.taskMap[3] = mk(3, TaskStateStopping)
 	mgr.taskMap[4] = mk(4, TaskStateWaitingForInput)
-	mgr.taskMap[5] = mk(5, TaskStatePaused)
-	mgr.taskMap[6] = mk(6, TaskStateCreated)
-	mgr.taskMap[7] = mk(7, TaskStateFinished)
-	mgr.taskMap[8] = mk(8, TaskStateProcessing)
+	mgr.taskMap[5] = mk(5, TaskStateWaiting)
+	mgr.taskMap[6] = mk(6, TaskStatePaused)
+	mgr.taskMap[7] = mk(7, TaskStateCreated)
+	mgr.taskMap[8] = mk(8, TaskStateFinished)
 	mgr.taskMap[9] = mk(9, TaskStateProcessing)
+	mgr.taskMap[10] = mk(10, TaskStateProcessing)
 	mgr.mu.Unlock()
 
-	if n := mgr.CountActiveByPlugin(target); n != 4 {
-		t.Fatalf("运行中任务计数不符: 期望 4, 实际 %d", n)
+	if running, queued, err := mgr.CountByPlugin(target); err != nil || running != 4 || queued != 1 {
+		t.Fatalf("目标插件计数不符: 期望 (4,1,nil), 实际 (%d,%d,%v)", running, queued, err)
 	}
-	if n := mgr.CountActiveByPlugin("com.other.plugin"); n != 1 {
-		t.Fatalf("其他插件计数不符: 期望 1, 实际 %d", n)
+	if running, queued, err := mgr.CountByPlugin("com.other.plugin"); err != nil || running != 1 || queued != 0 {
+		t.Fatalf("其他插件计数不符: 期望 (1,0,nil), 实际 (%d,%d,%v)", running, queued, err)
 	}
-	if n := mgr.CountActiveByPlugin("com.absent.plugin"); n != 0 {
-		t.Fatalf("无任务插件计数应为 0, 实际 %d", n)
+	if running, queued, err := mgr.CountByPlugin("com.absent.plugin"); err != nil || running != 0 || queued != 0 {
+		t.Fatalf("无任务插件计数应为零: 期望 (0,0,nil), 实际 (%d,%d,%v)", running, queued, err)
+	}
+}
+
+// TestCountByPluginProjectorReadError 窄投影读库失败：计数返回错误而不是 0（停用前检查
+// 拿不到如实数字时拒绝操作），哨兵与读库原因均可经 errors.Is 判定
+func TestCountByPluginProjectorReadError(t *testing.T) {
+	cause := errors.New("数据库不可用")
+	mgr := NewManager(2, nil, nil, nil, nil, &fakeWorkTaskProjector{err: cause}, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	mgr.mu.Lock()
+	mt := newTestManagedTask()
+	mt.taskId = 1
+	mt.setState(TaskStateProcessing)
+	mgr.taskMap[1] = mt
+	mgr.mu.Unlock()
+
+	_, _, err := mgr.CountByPlugin("com.example.plugin")
+	if err == nil {
+		t.Fatal("读库失败时计数应返回错误而不是 0")
+	}
+	if !errors.Is(err, ErrPluginTaskStateUnknown) {
+		t.Fatalf("应为任务状态未知哨兵错误, 实际 %v", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("应保留读库原因供日志排查, 实际 %v", err)
 	}
 }
 

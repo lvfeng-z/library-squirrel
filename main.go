@@ -286,10 +286,12 @@ func main() {
 
 	// 程序关闭阻断点：窗口已销毁、进程退出前，有界等待全部任务真正暂停完成并落盘。
 	// 窗口关闭事件不做此等待（wails 窗口事件监听器并发分发且窗口无条件销毁，事件处理器
-	// 内的等待拦不住进程退出）；阻断点由任务模块统一封装，其他模块的退出前收尾将来经
-	// 同一 ShutdownGate 注册。等待上界 40s=单任务暂停应答上界 35s+排空超时 2s+收口余量，
+	// 内的等待拦不住进程退出）；阻断点由任务模块统一封装，其他模块的退出前收尾经
+	// 同一 ShutdownGate 注册。总上界 60s=各项预算之和（任务优雅关闭 40s〔现值不变：单任务
+	// 暂停应答上界 35s+排空超时 2s+收口余量〕+ 插件生命周期操作 20s〔app.go 按项登记〕）；
+	// 带预算项各按自己的上限等待、互不挤占（任务暂停用满自己的预算时不挤占插件等待），
 	// 超时记录后继续退出兜底
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 40*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 60*time.Second)
 	if gateErr := app.TaskManagerService.ShutdownGate().WaitAll(shutdownCtx); gateErr != nil {
 		logger.Log.Warnf("程序关闭阻断等待未正常完成，强制退出: %v", gateErr)
 	}

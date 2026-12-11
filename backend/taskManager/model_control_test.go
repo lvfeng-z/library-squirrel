@@ -132,10 +132,11 @@ func TestCmdWatcher_PauseStageAware(t *testing.T) {
 	m := newTestManagedTask()
 	m.drainPhase.Store(true) // 模拟执行面已上报进入下载循环
 	stop := make(chan struct{})
-	go m.cmdWatcher(stop)
+	watcherDone := make(chan struct{})
+	go func() { defer close(watcherDone); m.cmdWatcher(stop) }()
 
 	m.cmdCh <- taskCmd{kind: cmdPause}
-	time.Sleep(50 * time.Millisecond) // 等 watcher 处理命令
+	<-watcherDone // 等 watcher 处理完命令退出（同步沿：后续 drainTimer 读取与 watcher 写入定序）
 
 	if !m.softPauseBroadcast() {
 		t.Fatal("可排空阶段 cmdPause 应广播软暂停")

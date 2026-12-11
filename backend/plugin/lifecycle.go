@@ -39,6 +39,16 @@ type LifecycleParticipant interface {
 	OnStopped(ctx context.Context, pluginPublicId string)
 }
 
+// ForcedStopHook 强制停用钩子（LifecycleParticipant 的可选扩展，状态机按类型断言判定
+// 实现与否）：用户在确认对话框承担代价后强制停用时，本域在跳过否决检查的同一停用相位内
+// 立即处置该插件的关联负担。仅任务域参与者实现——运行中与排队中的任务一并立即失败
+// （失败原因按发起操作给定）；其余参与者不实现即不参与。钩子在状态机锁内被调，实现只投
+// 命令不等应答；处置失败仅记日志——任务随后按插件不在时的自有路径失败，不回传本钩子
+type ForcedStopHook interface {
+	// OnForcedStop 强制停用通知（op=发起操作，实现按操作类型分级处置）
+	OnForcedStop(ctx context.Context, pluginPublicId string, op PluginStopOp)
+}
+
 // RegisterLifecycleParticipant 注册生命周期参与者（注册顺序即激活相位顺序，停用按逆序清理）
 func (s *Service) RegisterLifecycleParticipant(p LifecycleParticipant) {
 	s.lifecycle.registerParticipant(p)

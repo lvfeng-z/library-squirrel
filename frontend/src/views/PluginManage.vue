@@ -47,7 +47,8 @@ const pluginSearchTable = ref()
 const pluginPage: Ref<Page<PluginDTO>> = ref(new Page<PluginDTO>())
 // 列表当前行（queryPage 每次查询刷新；SearchTable 行数据留在组件内部，v-model:page 仅回写分页元数据）
 const tableRows: Ref<PluginDTO[]> = ref([])
-// 插件操作栏按钮（首个 rule 命中的为主按钮，其余进下拉；升级/跳过仅对有可升级待办的行显示）
+// 插件操作栏按钮（首个 rule 命中的为主按钮，其余进下拉；升级/跳过仅对有可升级待办的行显示）。
+// 经 search-table 的自定义操作栏插槽渲染（见模板 #customOperations），文案、代号、显隐规则仍取本配置
 const pluginOperationButton: OperationItem<PluginDTO>[] = [
   { label: '升级', icon: 'Upload', code: 'upgrade', buttonType: 'primary', rule: (row) => notNullish(findAvailableByPublicId(String(row.publicId))) },
   { label: '设置', icon: 'Setting', code: 'settings' },
@@ -58,6 +59,45 @@ const pluginOperationButton: OperationItem<PluginDTO>[] = [
   { label: '跳过此构建', icon: 'Close', code: 'decline', rule: (row) => notNullish(findAvailableByPublicId(String(row.publicId))) },
   { label: '卸载', icon: 'delete', code: 'uninstall' }
 ]
+// 改动类按钮代号（操作进行中的置灰范围：升级、信任、修复、跳过此构建、卸载；设置/查看/状态照常可点）
+const changeOperationButtonCodes = ['upgrade', 'trust', 'reinstall', 'decline', 'uninstall']
+// 进行中的操作名 → 操作列按钮代号（该按钮显示加载中）；「重新提示」「运行」「安装」不在操作列
+const inFlightOperationButtonCode: Record<string, string> = {
+  '升级': 'upgrade',
+  '设置信任': 'trust',
+  '取消信任': 'trust',
+  '修复': 'reinstall',
+  '跳过此构建': 'decline',
+  '卸载': 'uninstall'
+}
+// 操作栏弹层 popper 策略（与公共操作栏一致：fixed 防表格滚动容器内抖动）
+const operationPopperOptions = { strategy: 'fixed' as const }
+// 行命中的操作按钮（rule 缺省恒真；首项为主按钮、其余进展开菜单——与 DataTable 公共操作栏同规则）
+function rowOperationButtons(row: PluginDTO): OperationItem<PluginDTO>[] {
+  return pluginOperationButton.filter((item) => (item.rule === undefined ? true : item.rule(row)))
+}
+// 行主按钮（命中显隐规则的第一项；本页恒有命中——设置等无 rule 项兜底，退化分支仅为类型完备）
+function rowMainOperationButton(row: PluginDTO): OperationItem<PluginDTO> {
+  return rowOperationButtons(row)[0] ?? { label: '', icon: '', code: '' }
+}
+// 行展开菜单项（主按钮之外的命中项）
+function rowDropDownOperationButtons(row: PluginDTO): OperationItem<PluginDTO>[] {
+  return rowOperationButtons(row).slice(1)
+}
+// 行按钮加载中：该插件进行中的操作对应此按钮（进行中的那项显示加载中）
+function isRowButtonLoading(row: PluginDTO, buttonCode: string): boolean {
+  const publicId = String(row.publicId)
+  const opName = inFlightOps.value[publicId] ?? ''
+  return isNotBlank(opName) && inFlightOperationButtonCode[opName] === buttonCode
+}
+// 行按钮置灰：该插件有操作进行中、此按钮属改动类且不是进行中的那一项
+function isRowButtonBusyDisabled(row: PluginDTO, buttonCode: string): boolean {
+  return (
+    isPluginOpInFlight(String(row.publicId)) &&
+    changeOperationButtonCodes.includes(buttonCode) &&
+    !isRowButtonLoading(row, buttonCode)
+  )
+}
 // 插件的表头
 const pluginThead: Ref<Thead<PluginDTO>[]> = ref([
   new Thead({
@@ -153,8 +193,48 @@ const customSettingExtensionId: Ref<string> = ref('')
 
 // 检查更新待办（红点数据源同 store；本页承担答复：升级/跳过/重新提示）
 const pluginUpdateStore = usePluginUpdateStore()
-// 升级执行中的待办 publicId（按钮 loading 与重复点击拦截；后端执行中守卫为最权威兜底）
-const applyingIds: Ref<string[]> = ref([])
+// 插件操作进行中表：插件公开 ID → 进行中的操作名（界面原话，与后端操作占位名同词）。每个改动
+// 操作发请求前登记、请求结束（成败皆然，含异常）清除，驱动本页置灰与悬停说明；后端操作占位表
+// 为最权威兜底（置灰覆盖不到的入口由后端拒绝并带原因）
+const inFlightOps: Ref<Record<string, string>> = ref({})
+
+// 该插件是否有改动操作进行中（操作列与「重新提示」的置灰判定）
+function isPluginOpInFlight(publicId: string): boolean {
+  return isNotBlank(inFlightOps.value[publicId] ?? undefined)
+}
+
+// 撞车提示文案：与后端拒绝文案同句式（「该插件正在X，请等X完成后再试」）
+function buildOpBusyMessage(publicId: string): string {
+  const opName = inFlightOps.value[publicId] ?? ''
+  return `该插件正在${opName}，请等${opName}完成后再试`
+}
+
+// 登记进行中的操作（首个登记生效——后到请求已被置灰拦住或将被后端拒绝，不覆盖先到的登记）
+function registerInFlightOp(publicId: string, opName: string): void {
+  if (!isPluginOpInFlight(publicId)) {
+    inFlightOps.value = { ...inFlightOps.value, [publicId]: opName }
+  }
+}
+
+// 清除进行中的操作（与登记同操作名才清除，防串名误清并行请求先到的登记）
+function clearInFlightOp(publicId: string, opName: string): void {
+  if (inFlightOps.value[publicId] !== opName) {
+    return
+  }
+  const next = { ...inFlightOps.value }
+  delete next[publicId]
+  inFlightOps.value = next
+}
+
+// 包裹改动操作请求：发请求前登记、请求结束（成败皆然，含异常）清除——异常也清除，防按钮永久置灰
+async function withInFlightOp<T>(publicId: string, opName: string, request: () => Promise<T>): Promise<T> {
+  registerInFlightOp(publicId, opName)
+  try {
+    return await request()
+  } finally {
+    clearInFlightOp(publicId, opName)
+  }
+}
 
 // 已跳过更新的 bundled 插件（来自本页插件列表数据，PluginDTO 透传拒绝标记）
 const declinedPlugins = computed<PluginDTO[]>(() => {
@@ -215,12 +295,19 @@ function toastSuccessOrDegraded(res: { msg: string }, successToast: () => void):
   }
 }
 
-// 点击升级：先按运行中任务数分流——N>0 引导先去暂停（服务端必否决，不提供「仍要尝试」），N=0 直接确认执行
+// 点击升级：先按运行中或排队中任务数分流——N>0 引导先去暂停（服务端必否决，不提供「仍要尝试」），
+// N=0 直接确认执行；数字查询失败时如实提示并中止本次点击（不弹确认框——拿不到数字不引导也不放行）
 async function handleUpgradeClicked(item: PendingUpgradeDTO) {
-  const activeCount = (await taskApi.taskGetActiveCountByPlugin(item.publicId)).data ?? 0
+  let activeCount: number
+  try {
+    activeCount = (await taskApi.taskGetActiveCountByPlugin(item.publicId)).data
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+    return
+  }
   if (activeCount > 0) {
     ElMessageBox.confirm(
-      `该插件有 ${activeCount} 个运行中任务，升级前需先暂停（已暂停任务不受影响）。`,
+      `该插件有 ${activeCount} 个任务正在运行或排队，升级前需先暂停（已暂停任务不受影响）。`,
       '插件升级',
       { confirmButtonText: '去任务页', cancelButtonText: '取消', type: 'warning' }
     )
@@ -237,29 +324,28 @@ async function handleUpgradeClicked(item: PendingUpgradeDTO) {
     .catch(() => {})
 }
 
-// 执行换版核心（无提示；运行期热重载，被运行中任务否决时返回 null）。单条与批量共用；
-// 成功时返回响应（msg 非 "success" 即激活失败降级文案）
-async function doApplyUpgrade(item: PendingUpgradeDTO): Promise<ApiResult<PluginDTO> | null> {
-  if (applyingIds.value.includes(item.publicId)) {
-    return null
+// 执行换版核心（无提示）。单条与批量共用；成功时 result 为响应（msg 非 "success" 即激活失败降级
+// 文案），失败（请求异常或被后端否决）时 result 为 null、failure 携带后端返回的失败原因原文
+async function doApplyUpgrade(item: PendingUpgradeDTO): Promise<{ result: ApiResult<PluginDTO> | null; failure: string }> {
+  const publicId = item.publicId
+  if (isPluginOpInFlight(publicId)) {
+    return { result: null, failure: buildOpBusyMessage(publicId) }
   }
-  applyingIds.value.push(item.publicId)
   try {
-    return await pluginApi.pluginApplyPendingUpgrade(item.publicId)
-  } catch {
-    return null
-  } finally {
-    applyingIds.value = applyingIds.value.filter((id) => id !== item.publicId)
+    const result = await withInFlightOp(publicId, '升级', () => pluginApi.pluginApplyPendingUpgrade(publicId))
+    return { result, failure: '' }
+  } catch (e) {
+    return { result: null, failure: (e as Error).message }
   }
 }
 
-// 单条升级（行内按钮路径）：成败即时提示并刷新
+// 单条升级（行内按钮路径）：成败即时提示并刷新；失败提示带后端返回的原因原文
 async function applyPendingUpgrade(item: PendingUpgradeDTO) {
-  const result = await doApplyUpgrade(item)
+  const { result, failure } = await doApplyUpgrade(item)
   if (notNullish(result)) {
     toastSuccessOrDegraded(result, () => ElMessage.success(`【${item.pluginName}】已升级到 v${item.targetVersion}`))
   } else {
-    ElMessage.error(`升级失败：${item.pluginName}（存在运行中任务或执行中，请暂停任务后重试）`)
+    ElMessage.error(`升级失败：【${item.pluginName}】（${failure}）`)
   }
   await pluginUpdateStore.refresh()
   pluginSearchTable.value.doSearch()
@@ -271,7 +357,7 @@ function handleBatchUpgradeClicked() {
   const skipped = selectedPlugins.value.length - targets.length
   const skipText = skipped > 0 ? `，${skipped} 个选中项无可用更新将跳过` : ''
   ElMessageBox.confirm(
-    `将升级 ${targets.length} 个插件${skipText}。存在运行中任务的插件的升级将被阻止。`,
+    `将升级 ${targets.length} 个插件${skipText}。存在运行中或排队中任务的插件的升级将被阻止。`,
     '批量升级',
     { confirmButtonText: '升级', cancelButtonText: '取消', type: 'warning' }
   )
@@ -280,14 +366,14 @@ function handleBatchUpgradeClicked() {
       const failures: string[] = []
       const degraded: string[] = []
       for (const item of targets) {
-        const result = await doApplyUpgrade(item)
+        const { result, failure } = await doApplyUpgrade(item)
         if (notNullish(result)) {
           successCount++
           if (isDegradedMsg(result)) {
             degraded.push(`【${item.pluginName}】${result.msg}`)
           }
         } else {
-          failures.push(item.pluginName)
+          failures.push(`${item.pluginName}：${failure}`)
         }
       }
       if (arrayIsEmpty(failures)) {
@@ -304,11 +390,11 @@ function handleBatchUpgradeClicked() {
     .catch(() => {})
 }
 
-// 批量卸载：顺序卸载选中插件（逐项走服务端否决——运行中任务阻止卸载），汇总结果
+// 批量卸载：顺序卸载选中插件（逐项走服务端否决——运行中或排队中任务阻止卸载），失败汇总带原因
 function handleBatchUninstallClicked() {
   const targets = selectedPlugins.value
   ElMessageBox.confirm(
-    `确认卸载选中的 ${targets.length} 个插件？卸载后其扩展功能将不可用；存在运行中任务的插件的卸载将被阻止。`,
+    `确认卸载选中的 ${targets.length} 个插件？卸载后其扩展功能将不可用；存在运行中或排队中任务的插件的卸载将被阻止。`,
     '批量卸载',
     { confirmButtonText: '卸载', cancelButtonText: '取消', type: 'warning' }
   )
@@ -317,10 +403,12 @@ function handleBatchUninstallClicked() {
       const failures: string[] = []
       for (const plugin of targets) {
         try {
-          await pluginApi.pluginUnInstall(String(plugin.publicId))
+          await withInFlightOp(String(plugin.publicId), '卸载', () =>
+            pluginApi.pluginUnInstall(String(plugin.publicId))
+          )
           successCount++
-        } catch {
-          failures.push(String(plugin.name))
+        } catch (e) {
+          failures.push(`${String(plugin.name)}：${(e as Error).message}`)
         }
       }
       if (arrayIsEmpty(failures)) {
@@ -343,7 +431,7 @@ function handleDeclineClicked(item: PendingUpgradeDTO) {
   )
     .then(async () => {
       try {
-        await pluginApi.pluginDeclinePendingUpgrade(item.publicId)
+        await withInFlightOp(item.publicId, '跳过此构建', () => pluginApi.pluginDeclinePendingUpgrade(item.publicId))
         ElMessage.success('已跳过此构建')
       } catch (e) {
         ElMessage.error((e as Error).message)
@@ -358,7 +446,9 @@ function handleDeclineClicked(item: PendingUpgradeDTO) {
 // 重新提示（反悔入口）：清除拒绝标记并立即重跑检测重建待办
 async function handleRestoreClicked(plugin: PluginDTO) {
   try {
-    await pluginApi.pluginRestorePendingUpgrade(String(plugin.publicId))
+    await withInFlightOp(String(plugin.publicId), '重新提示', () =>
+      pluginApi.pluginRestorePendingUpgrade(String(plugin.publicId))
+    )
     ElMessage.success('已恢复更新提示')
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -366,6 +456,14 @@ async function handleRestoreClicked(plugin: PluginDTO) {
     await pluginUpdateStore.refresh()
     pluginSearchTable.value.doSearch()
   }
+}
+
+// 「重新提示」按钮状态：该插件有其它操作进行中时置灰并悬停说明；自身进行中显示加载中
+function isRestoreOpInFlight(plugin: PluginDTO): boolean {
+  return inFlightOps.value[String(plugin.publicId)] === '重新提示'
+}
+function isRestoreBusyDisabled(plugin: PluginDTO): boolean {
+  return isPluginOpInFlight(String(plugin.publicId)) && !isRestoreOpInFlight(plugin)
 }
 
 // 方法
@@ -376,6 +474,15 @@ async function queryPage(page: Page<PluginDTO>): Promise<Page<PluginDTO>> {
   const response = await pluginApi.pluginQueryPage(page, pluginSearchParams.value)
   tableRows.value = (response.data?.data ?? []).filter(notNullish)
   return response.data
+}
+// 自定义操作栏按钮点击：构造与公共操作栏同形的响应（id 取行键）走同一分发
+function handleCustomRowButtonClicked(row: PluginDTO, item: OperationItem<PluginDTO>) {
+  const operationResponse: DataTableOperationResponse<PluginDTO> = {
+    id: String(row.id),
+    code: item.code,
+    data: row
+  }
+  handleRowButtonClicked(operationResponse)
 }
 // 处理插件数据行按钮点击事件
 function handleRowButtonClicked(op: DataTableOperationResponse<PluginDTO>) {
@@ -444,10 +551,10 @@ async function beforeReInstall(pluginPublicId: string) {
       }
     })
 }
-// 重新安装
+// 重新安装（自动修复）：信任沿用原记录——后端重装不重写信任声明（修复前后信任状态保持）
 async function reInstall(pluginPublicId: string) {
   try {
-    const result = await pluginApi.pluginReinstall(pluginPublicId, true)
+    const result = await withInFlightOp(pluginPublicId, '修复', () => pluginApi.pluginReinstall(pluginPublicId))
     pluginSearchTable.value.doSearch()
     toastSuccessOrDegraded(result, () => ElMessage({ type: 'success', message: '修复完成' }))
   } catch (e) {
@@ -462,7 +569,7 @@ async function unInstall(pluginPublicId: string) {
   })
     .then(async () => {
       try {
-        await pluginApi.pluginUnInstall(pluginPublicId)
+        await withInFlightOp(pluginPublicId, '卸载', () => pluginApi.pluginUnInstall(pluginPublicId))
         pluginSearchTable.value.doSearch()
         ElMessage({ type: 'success', message: '已卸载' })
       } catch (e) {
@@ -509,6 +616,11 @@ async function handleSettingsClicked(plugin: PluginDTO) {
     }
     return
   }
+  // 操作进行中：不打开「是否现在运行」确认框——提示与操作栏置灰悬停同句（「运行」在后端取操作占位兜底）
+  if (isPluginOpInFlight(publicId)) {
+    ElMessage.info(buildOpBusyMessage(publicId))
+    return
+  }
   ElMessageBox.confirm('该插件的设置页面需要运行插件，是否现在运行？', '运行插件', {
     confirmButtonText: '运行', cancelButtonText: '取消'
   })
@@ -538,7 +650,7 @@ function goToPluginSettingsPage(publicId: string, extensionId: string) {
 // 拒绝文案叠加信任指引（信任保持管理页专职入口，此处不做引导信任流）
 async function activateThenGoToSettingsPage(publicId: string, extensionId: string) {
   try {
-    await pluginApi.pluginActivate(publicId)
+    await withInFlightOp(publicId, '运行', () => pluginApi.pluginActivate(publicId))
   } catch (e) {
     const reason = (e as Error).message
     const trustHint = reason.includes('未信任') ? '，请先在插件管理中信任该插件' : ''
@@ -577,7 +689,7 @@ function openPluginSettingsDialog(publicId: string, extensionId: string) {
 // 未信任门控的拒绝文案叠加信任指引（信任保持管理页专职入口，此处不做引导信任流）
 async function activateThenOpenSettingsDialog(publicId: string, extensionId: string) {
   try {
-    await pluginApi.pluginActivate(publicId)
+    await withInFlightOp(publicId, '运行', () => pluginApi.pluginActivate(publicId))
   } catch (e) {
     const reason = (e as Error).message
     const trustHint = reason.includes('未信任') ? '，请先在插件管理中信任该插件' : ''
@@ -599,20 +711,27 @@ async function activateThenOpenSettingsDialog(publicId: string, extensionId: str
   }
 }
 
-// 设置插件信任状态（手动信任/取消信任）：取消信任即时停用运行时——确认框按运行中任务数明示代价（决策6）
+// 设置插件信任状态（手动信任/取消信任）：取消信任即时停用运行时——确认框按运行中或排队中任务数
+// 明示代价（数字含等待中）；数字查询失败时如实提示并中止本次点击（不弹确认框——拿不到数字不明示代价）
 async function handleTrust(plugin: PluginDTO) {
   const publicId = String(plugin.publicId)
   if (plugin.trusted === true) {
-    const activeCount = (await taskApi.taskGetActiveCountByPlugin(publicId)).data ?? 0
+    let activeCount: number
+    try {
+      activeCount = (await taskApi.taskGetActiveCountByPlugin(publicId)).data
+    } catch (e) {
+      ElMessage.error((e as Error).message)
+      return
+    }
     const message = activeCount > 0
-      ? `取消信任将立即停用该插件，其 ${activeCount} 个运行中任务将失败终止。确认取消信任？`
+      ? `取消信任将立即停用该插件，其 ${activeCount} 个任务将失败终止。确认取消信任？`
       : '取消信任将立即停用该插件。确认取消信任？'
     ElMessageBox.confirm(message, '取消信任', {
       confirmButtonText: '取消信任', cancelButtonText: '保留', type: 'warning'
     })
       .then(async () => {
         try {
-          await pluginApi.pluginSetTrusted(publicId, false, true)
+          await withInFlightOp(publicId, '取消信任', () => pluginApi.pluginSetTrusted(publicId, false, true))
           pluginSearchTable.value.doSearch()
           ElMessage.success('已取消信任并停用')
         } catch (e) {
@@ -622,7 +741,7 @@ async function handleTrust(plugin: PluginDTO) {
       .catch(() => {})
   } else {
     try {
-      const result = await pluginApi.pluginSetTrusted(publicId, true)
+      const result = await withInFlightOp(publicId, '设置信任', () => pluginApi.pluginSetTrusted(publicId, true))
       pluginSearchTable.value.doSearch()
       toastSuccessOrDegraded(result, () => ElMessage.success('已信任并激活'))
     } catch (e) {
@@ -667,10 +786,12 @@ async function installFromPath(packagePath: string, trusted: boolean = false) {
     ElMessage.error((e as Error).message)
   }
 }
-// 通过安装包路径重新安装插件
+// 通过安装包路径重新安装插件（选择安装包修复）：信任沿用原记录
 async function reInstallFromPath(publicPublicId: string, packagePath: string) {
   try {
-    const result = await pluginApi.pluginReinstallFromPath(publicPublicId, packagePath, true)
+    const result = await withInFlightOp(publicPublicId, '修复', () =>
+      pluginApi.pluginReinstallFromPath(publicPublicId, packagePath)
+    )
     toastSuccessOrDegraded(result, () => ApiUtil.msg(result))
     pluginSearchTable.value.doSearch()
   } catch (e) {
@@ -699,12 +820,23 @@ async function reInstallFromPath(publicPublicId: string, packagePath: string) {
             >
               <span class="plugin-pending-name">{{ plugin.name }}</span>
               <span class="plugin-pending-version">已跳过构建 {{ plugin.upgradeDeclinedBuildId }}</span>
-              <el-button
-                size="small"
-                @click="handleRestoreClicked(plugin)"
+              <!-- 该插件有操作进行中时置灰并悬停说明；自身进行中显示加载中 -->
+              <el-tooltip
+                :disabled="!isRestoreBusyDisabled(plugin)"
+                :content="buildOpBusyMessage(String(plugin.publicId))"
+                placement="top"
               >
-                重新提示
-              </el-button>
+                <span class="plugin-op-restore-wrapper">
+                  <el-button
+                    size="small"
+                    :loading="isRestoreOpInFlight(plugin)"
+                    :disabled="isRestoreBusyDisabled(plugin)"
+                    @click="handleRestoreClicked(plugin)"
+                  >
+                    重新提示
+                  </el-button>
+                </span>
+              </el-tooltip>
             </div>
           </div>
           <div
@@ -749,6 +881,7 @@ async function reInstallFromPath(publicPublicId: string, packagePath: string) {
           class="plugin-manage-left-search-table"
           data-key="id"
           :operation-button="pluginOperationButton"
+          :custom-operation-button="true"
           :thead="pluginThead"
           :search="queryPage"
           :multi-select="true"
@@ -826,6 +959,51 @@ async function reInstallFromPath(publicPublicId: string, packagePath: string) {
           </template>
           <template #toolbarDropdown>
             <el-button />
+          </template>
+          <!-- 操作列自定义渲染：与公共操作栏同规则（命中显隐规则的首项为主按钮、其余进展开菜单）；
+               该插件有操作进行中时，进行中的那项显示加载中、其余改动按钮置灰并悬停说明原因，
+               设置/查看/状态照常可点（悬停说明先例 BackupManage 操作栏） -->
+          <template #customOperations="{ row }">
+            <el-tooltip
+              :disabled="!isRowButtonBusyDisabled(row, rowMainOperationButton(row).code)"
+              :content="buildOpBusyMessage(String(row.publicId))"
+              placement="top"
+            >
+              <el-dropdown
+                placement="left"
+                :popper-options="operationPopperOptions"
+              >
+                <el-button
+                  :type="rowMainOperationButton(row).buttonType"
+                  :icon="rowMainOperationButton(row).icon"
+                  :loading="isRowButtonLoading(row, rowMainOperationButton(row).code)"
+                  :disabled="isRowButtonBusyDisabled(row, rowMainOperationButton(row).code)"
+                  @click="handleCustomRowButtonClicked(row, rowMainOperationButton(row))"
+                >
+                  {{ rowMainOperationButton(row).label }}
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item
+                      v-for="item in rowDropDownOperationButtons(row)"
+                      :key="item.code"
+                      :icon="item.icon"
+                      :disabled="isRowButtonBusyDisabled(row, item.code)"
+                      @click="handleCustomRowButtonClicked(row, item)"
+                    >
+                      <!-- 置灰项的悬停说明：说明面铺满菜单项内容行（菜单项 li 的禁用态不接监听，禁用按钮式鼠标事件落在承载 span 上） -->
+                      <el-tooltip
+                        :disabled="!isRowButtonBusyDisabled(row, item.code)"
+                        :content="buildOpBusyMessage(String(row.publicId))"
+                        placement="top"
+                      >
+                        <span class="plugin-op-item-tip">{{ item.label }}</span>
+                      </el-tooltip>
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </el-tooltip>
           </template>
         </search-table>
       </div>
@@ -944,5 +1122,14 @@ async function reInstallFromPath(publicPublicId: string, packagePath: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 「重新提示」按钮悬停说明的承载面（禁用按钮不发鼠标事件，悬停监听落在外层 span——先例 BackupManage 操作栏） */
+.plugin-op-restore-wrapper {
+  display: inline-flex;
+}
+/* 置灰菜单项悬停说明的承载面：铺满菜单项内容行（菜单项 li 禁用态不接监听，承载 span 代为触发） */
+.plugin-op-item-tip {
+  display: block;
+  flex: 1;
 }
 </style>

@@ -215,6 +215,13 @@ const (
 type taskCmd struct {
 	kind cmdKind
 	ack  chan error // 可选应答(Pause/Stop 等待 actor 处理;nil=fire-and-forget;队列满丢弃时回写错误)
+	// failReason 仅 cmdStop 携带：置 Failed 终态时记录的失败原因。空=用户主动停止（默认
+	// 文案）；插件取消信任/停用等按插件终止场景传入领域原因（如「所属插件已取消信任」），
+	// 随命令透传至停止收口（执行中断时经 watcher 暂存的命令同样保有两项载荷）
+	failReason string
+	// noInterruptNotify 仅 cmdStop 携带：跳过执行面中断通知（不向插件转发停止 RPC）。
+	// 插件即将停止的按插件终止场景置位——对它发停止通知无意义且可能拖慢失败
+	noInterruptNotify bool
 }
 
 // postCmd 非阻塞投递命令到 actor。绝不阻塞投递方(投递路径不持 Manager.mu,防死锁)。
@@ -564,9 +571,11 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 }
 
 // handleStopCmd 处理 stop 命令:置 Failed 终态并清理内存（taskMap 摘除,父任务全部子任务
-// 终态时连带清理 parentMap）。停止轨的内存收口在此单点完成——actor 中断收尾（runResultPaused）
-// 不清理,叶子/独立任务也无 StopTaskTrees 侧的 cleanupStoppedTree 兜底,不清理则对象滞留
-// taskMap（IsIdle 恒假）且重试经 claimTask 复用滞留对象后被 dispatch 幂等丢弃
+// 终态时连带清理 parentMap）。命令可携带失败原因（空=用户主动停止的默认文案）与跳过插件
+// 停止通知标记（插件即将停止的按插件终止场景,通知无意义且可能拖慢失败）。停止轨的内存
+// 收口在此单点完成——actor 中断收尾（runResultPaused）不清理,叶子/独立任务也无
+// StopTaskTrees 侧的 cleanupStoppedTree 兜底,不清理则对象滞留 taskMap（IsIdle 恒假）
+// 且重试经 claimTask 复用滞留对象后被 dispatch 幂等丢弃
 func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	if isTerminalState(m.GetState()) {
 		if cmd.ack != nil {
@@ -578,8 +587,14 @@ func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	if m.runCancel != nil {
 		m.runCancel()
 	}
-	m.notifyInterrupt(true)
-	m.setFailed("任务被用户停止")
+	if !cmd.noInterruptNotify {
+		m.notifyInterrupt(true)
+	}
+	reason := cmd.failReason
+	if reason == "" {
+		reason = "任务被用户停止"
+	}
+	m.setFailed(reason)
 	m.manager.cleanupFinishedTask(m)
 	if cmd.ack != nil {
 		cmd.ack <- nil
@@ -809,6 +824,9 @@ var (
 	// ErrStopWaitTimeout 停止任务后等待终态超时（删除链「先停后删」编排：拒绝本次删除，
 	// 提示稍后重试——任务主体未在等待上限内退出或行无法停止）
 	ErrStopWaitTimeout = errors.New("任务停止超时，请稍后重试删除")
+	// ErrPluginTaskStateUnknown 按插件统计或圈定任务时读作品任务领域行失败：停用前检查
+	// 与确认框拿不到如实数字，调用方按错误拒绝操作或返回失败，不按零放行
+	ErrPluginTaskStateUnknown = errors.New("无法确认该插件的任务状态，请稍后重试")
 )
 
 // TaskManagerError 任务管理器错误

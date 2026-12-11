@@ -179,9 +179,10 @@ func (m *lifecycleManager) activate(ctx context.Context, plugin *entity2.Plugin)
 	return nil
 }
 
-// deactivate 停用插件：全体参与者 PrepareStop 否决检查（force=true 跳过）→ 按注册逆序
-// OnStopped 清理（后注册的进程域先停，先清痕迹）。未激活时无痕迹可清、幂等返回；
-// 否决时状态回运行中（插件保持运行）
+// deactivate 停用插件：全体参与者 PrepareStop 否决检查（force=true 跳过，改调实现
+// ForcedStopHook 的参与者立即处置关联负担）→ 按注册逆序 OnStopped 清理（后注册的
+// 进程域先停，先清痕迹）。未激活时无痕迹可清、幂等返回；否决时状态回运行中
+// （插件保持运行）
 func (m *lifecycleManager) deactivate(ctx context.Context, publicId string, op PluginStopOp, force bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -202,6 +203,14 @@ func (m *lifecycleManager) deactivate(ctx context.Context, publicId string, op P
 			if err := p.PrepareStop(ctx, publicId, op, force); err != nil {
 				m.states[publicId] = lifecycleActive
 				return fmt.Errorf("停用被参与者否决: %w", err)
+			}
+		}
+	} else {
+		// 强制停用：跳过否决检查，改为通知实现 ForcedStopHook 的参与者立即处置关联
+		// 负担（任务域终止该插件运行中与排队中的任务）；钩子在锁内被调，只投命令不等应答
+		for _, p := range m.participants {
+			if hook, ok := p.(ForcedStopHook); ok {
+				hook.OnForcedStop(ctx, publicId, op)
 			}
 		}
 	}

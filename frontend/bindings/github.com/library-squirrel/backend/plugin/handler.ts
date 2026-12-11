@@ -123,19 +123,21 @@ export function Page(page: model$0.Page<dto$0.PluginDTO> | null, query: $models.
 }
 
 /**
- * Reinstall 重新安装插件。trusted 透传用户知情同意结果
+ * Reinstall 重新安装插件。信任沿用原记录：bundled 强制已信任，第三方保持修复前的信任状态
+ * （重装不重写用户对插件的信任声明）
  */
-export function Reinstall(pluginPublicId: string, trusted: boolean): $CancellablePromise<model$0.ApiResponse<dto$0.PluginDTO | null> | null> {
-    return $Call.ByID(2982558974, pluginPublicId, trusted).then(($result: any) => {
+export function Reinstall(pluginPublicId: string): $CancellablePromise<model$0.ApiResponse<dto$0.PluginDTO | null> | null> {
+    return $Call.ByID(2982558974, pluginPublicId).then(($result: any) => {
         return $$createType5($result);
     });
 }
 
 /**
- * ReinstallFromPath 从指定路径重新安装插件。trusted 透传用户知情同意结果
+ * ReinstallFromPath 从指定路径重新安装插件（选择安装包修复）。信任沿用原记录：
+ * bundled 强制已信任，第三方保持修复前的信任状态（换上新包同样保持）
  */
-export function ReinstallFromPath(pluginPublicId: string, packagePath: string, trusted: boolean): $CancellablePromise<model$0.ApiResponse<dto$0.PluginDTO | null> | null> {
-    return $Call.ByID(1285597481, pluginPublicId, packagePath, trusted).then(($result: any) => {
+export function ReinstallFromPath(pluginPublicId: string, packagePath: string): $CancellablePromise<model$0.ApiResponse<dto$0.PluginDTO | null> | null> {
+    return $Call.ByID(1285597481, pluginPublicId, packagePath).then(($result: any) => {
         return $$createType5($result);
     });
 }

@@ -176,6 +176,12 @@ func (f *stubBackupFileRestorer) GetById(ctx context.Context, id int64) (*entity
 
 func (f *stubBackupFileRestorer) GetBackupPath(backup *entity.Backup) string { return "" }
 
+// RestoreBackupById 按 ID 还原备份（resource.ReplaceBackupRestorer 接口方法，记录清单行 ID）
+func (f *stubBackupFileRestorer) RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error {
+	f.restoredBackupIds = append(f.restoredBackupIds, backupId)
+	return nil
+}
+
 func (f *stubBackupFileRestorer) RestoreFile(ctx context.Context, backupPath string, targetPath string) error {
 	return nil
 }

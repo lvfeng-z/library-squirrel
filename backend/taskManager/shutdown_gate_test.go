@@ -1,6 +1,7 @@
 package taskManager
 
 // 程序退出阻断点（ShutdownGate）测试：注册项按序等待、单项失败不中断、ctx 超时传导；
+// 按项预算（前一项耗尽自己的预算不挤占后一项）与未带上限登记的原行为保持；
 // 任务模块自注册的优雅关闭阻断项——WaitAll 等待全部 Processing 任务暂停完成且 Paused
 // 终刷落盘后返回。
 
@@ -56,6 +57,77 @@ func TestShutdownGateWaitAllTimeoutPropagates(t *testing.T) {
 	defer cancel()
 	if err := g.WaitAll(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("应聚合上报 ctx 超时, 实际 %v", err)
+	}
+}
+
+// TestShutdownGatePerItemBudgetIsolated 闸门按项预算：前一带预算项耗尽自己的预算（按自己的
+// ctx 到期返回超时），后一带预算项仍按自己的预算起算等待——不被前项挤占（等待时长落在本项
+// 预算窗口内，既非被挤到接近零、也非沿用调用方整体时限）
+func TestShutdownGatePerItemBudgetIsolated(t *testing.T) {
+	g := NewShutdownGate()
+	// first：80ms 预算，阻塞到自己的 ctx 结束（模拟任务暂停用满自己的预算）
+	firstDone := make(chan time.Duration, 1)
+	g.RegisterWithBudget("first", 80*time.Millisecond, func(ctx context.Context) error {
+		start := time.Now()
+		<-ctx.Done()
+		firstDone <- time.Since(start)
+		return ctx.Err()
+	})
+	// second：150ms 预算，同样阻塞到自己的 ctx 结束（若被 first 挤占只能等到调用方余量，
+	// 若预算不生效则等到调用方整体时限）
+	secondDone := make(chan time.Duration, 1)
+	g.RegisterWithBudget("second", 150*time.Millisecond, func(ctx context.Context) error {
+		start := time.Now()
+		<-ctx.Done()
+		secondDone <- time.Since(start)
+		return ctx.Err()
+	})
+
+	// 调用方时限宽裕（大于两项预算之和）：各项只受自己的预算约束
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := g.WaitAll(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("两项均按自己的预算超时, 应聚合上报 DeadlineExceeded, 实际 %v", err)
+	}
+
+	firstDur := <-firstDone
+	if firstDur < 50*time.Millisecond || firstDur > 130*time.Millisecond {
+		t.Fatalf("前一项应按自己的 80ms 预算到期, 实际 %v", firstDur)
+	}
+	secondDur := <-secondDone
+	if secondDur < 100*time.Millisecond || secondDur > 250*time.Millisecond {
+		t.Fatalf("前一项耗尽自己的预算后, 后一项应仍按自己的 150ms 预算等待, 实际 %v", secondDur)
+	}
+}
+
+// TestShutdownGateUnbudgetedKeepsCallerContext 未带上限的登记保持原行为：等待拿到的是
+// 调用方的原始上下文（deadline 即调用方 ctx 的 deadline），不因其它项带预算而改变
+func TestShutdownGateUnbudgetedKeepsCallerContext(t *testing.T) {
+	g := NewShutdownGate()
+	gotCtx := make(chan context.Context, 1)
+	g.Register("unbudgeted", func(ctx context.Context) error {
+		gotCtx <- ctx
+		return nil
+	})
+	// 混入一个带预算项：无预算项仍拿调用方原始 ctx（不受按项派生影响）
+	g.RegisterWithBudget("budgeted", 10*time.Millisecond, func(ctx context.Context) error {
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := g.WaitAll(ctx); err != nil {
+		t.Fatalf("两项均应成功完成: %v", err)
+	}
+	select {
+	case received := <-gotCtx:
+		want, wantOK := ctx.Deadline()
+		got, gotOK := received.Deadline()
+		if !wantOK || !gotOK || !got.Equal(want) {
+			t.Fatalf("无预算项应沿用调用方原始上下文, 调用方 deadline=%v 实收 deadline=%v", want, got)
+		}
+	default:
+		t.Fatal("无预算项应被等待执行")
 	}
 }
 

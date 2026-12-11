@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -60,6 +62,11 @@ func (f *fakeUpgradeRepo) GetByPublicId(ctx context.Context, publicId string) (*
 }
 
 func (f *fakeUpgradeRepo) Save(ctx context.Context, plugin *entity.Plugin) error {
+	f.byPublicId[plugin.PublicID.String] = plugin
+	return nil
+}
+
+func (f *fakeUpgradeRepo) Updates(ctx context.Context, plugin *entity.Plugin) error {
 	f.byPublicId[plugin.PublicID.String] = plugin
 	return nil
 }
@@ -147,27 +154,48 @@ func TestUpgradeDirection(t *testing.T) {
 	}
 }
 
-// TestPendingListLifecycle 待办列表执行中守卫：claim 置位期间重复 claim 被拦，失败复位可重试，成功移除
+// TestPendingListLifecycle 待办消费的操作占位互斥：升级占位持有期间「跳过此构建」与重复「升级」
+// 立即被拒（文案带进行中的操作名）且待办保留；释放占位后跳过可消费待办（拒绝标记落库、待办移除）
 func TestPendingListLifecycle(t *testing.T) {
-	svc := NewService(nil, nil)
 	const pid = "com.test.plugin"
-	svc.recordPending(&pendingUpgradeEntry{PublicID: pid, Kind: PendingKindAvailable})
+	repo := &fakeUpgradeRepo{byPublicId: map[string]*entity.Plugin{
+		pid: bundledExisting(pid, "old-build", "1.0.0"),
+	}}
+	svc := NewService(repo, nil)
+	ctx := context.Background()
+	svc.recordPending(&pendingUpgradeEntry{PublicID: pid, Kind: PendingKindAvailable, TargetBuildID: "new-build"})
 
-	if _, err := svc.claimPending(pid); err != nil {
-		t.Fatalf("首次 claim 失败: %v", err)
+	// 模拟升级进行中：直接持有该插件的操作占位
+	if err := svc.opLocks.acquire(pid, opNameUpgrade); err != nil {
+		t.Fatalf("首次取占位失败: %v", err)
 	}
-	if _, err := svc.claimPending(pid); err != ErrPendingUpgradeExecuting {
-		t.Errorf("执行中重复 claim 应返回 ErrPendingUpgradeExecuting, got %v", err)
+	// 跳过此构建被拒：立即拒绝、可用 errors.Is 判定、文案带进行中的操作名
+	_, err := svc.DeclinePendingUpgrade(ctx, pid)
+	if !errors.Is(err, ErrPluginOperationInProgress) ||
+		!strings.Contains(err.Error(), "该插件正在"+opNameUpgrade+"，请等"+opNameUpgrade+"完成后再试") {
+		t.Fatalf("占位持有期间跳过应被拒且文案带操作名, got %v", err)
 	}
-	// 失败复位：守卫解除，可再次 claim
-	svc.finishPending(pid, false)
-	if _, err := svc.claimPending(pid); err != nil {
-		t.Fatalf("失败复位后 claim 应成功, got %v", err)
+	// 重复升级被拒（待办未被消费）
+	if _, _, err := svc.ApplyPendingUpgrade(ctx, pid); !errors.Is(err, ErrPluginOperationInProgress) {
+		t.Fatalf("占位持有期间重复升级应被拒, got %v", err)
 	}
-	// 成功移除：claim 报不存在
-	svc.finishPending(pid, true)
-	if _, err := svc.claimPending(pid); err != ErrPendingUpgradeNotFound {
-		t.Errorf("成功移除后 claim 应返回 ErrPendingUpgradeNotFound, got %v", err)
+	// 被拒后待办保留
+	pending := svc.GetPendingUpgrades(ctx)
+	if len(pending) != 1 || pending[0].PublicID != pid {
+		t.Fatalf("被拒后待办应保留, got %+v", pending)
+	}
+
+	// 释放占位后跳过成功：拒绝标记落库、待办移除
+	svc.opLocks.release(pid, opNameUpgrade)
+	plugin, err := svc.DeclinePendingUpgrade(ctx, pid)
+	if err != nil {
+		t.Fatalf("释放占位后跳过应成功: %v", err)
+	}
+	if !plugin.UpgradeDeclinedBuildID.Valid || plugin.UpgradeDeclinedBuildID.String != "new-build" {
+		t.Fatalf("跳过后拒绝标记应落库, got %+v", plugin.UpgradeDeclinedBuildID)
+	}
+	if pending := svc.GetPendingUpgrades(ctx); len(pending) != 0 {
+		t.Fatalf("跳过成功后待办应移除, got %+v", pending)
 	}
 }
 
