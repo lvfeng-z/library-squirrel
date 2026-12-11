@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	pluginsdkliveness "github.com/lvfeng-z/library-squirrel-sdk/liveness"
+
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/resource"
@@ -431,12 +433,9 @@ func (m *ManagedTask) runStrategy() runResult {
 // 单个数据块往返(主程序发起读取 → 插件返回数据 → 主程序落盘)通常 <1s,2s 足够覆盖常态往返,且暂停延迟用户无感。
 const drainTimeout = 2 * time.Second
 
-// interruptNotifyTimeout 暂停/停止的执行面中断通知（插件 Pause/Stop RPC 转发）调用上界，
-// 与插件代理层 unary 超时同量级——插件侧无响应时控制命令不被无限拖住
-const interruptNotifyTimeout = 30 * time.Second
-
 // ackWaitTimeoutDefault 命令应答等待上界的生产默认值:暂停/停止命令的处理时长主体是
-// 执行面中断通知(上界 30s),此值覆盖其上加余量——插件侧无响应时控制命令按此上界返回
+// 执行面中断通知(上界 30s,即 liveness.BusinessWaitTimeout),此值覆盖其上加余量
+// ——插件侧无响应时控制命令按此上界返回
 const ackWaitTimeoutDefault = 35 * time.Second
 
 // cmdWatcher 长任务执行期间监听 cmdCh:可排空阶段（下载循环内）的暂停走优雅暂停（广播软暂停 +
@@ -609,7 +608,9 @@ func (m *ManagedTask) notifyInterrupt(stop bool) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(m.ctx, interruptNotifyTimeout)
+	// 中断通知调用上界：收拢至 SDK liveness.BusinessWaitTimeout（30s，有业务等待类，
+	// 原插件代理层 unary 超时同量级）——插件侧无响应时控制命令不被无限拖住
+	ctx, cancel := context.WithTimeout(m.ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	notifier.NotifyInterrupt(ctx, m.taskId, stop)
 }
