@@ -1287,12 +1287,12 @@ func (f *fakeWorkFetchGetter) GetWorkFetcher(pluginPublicId, extensionId string)
 type fakePluginWorkFetcher struct {
 	sdkdto.WorkFetcher
 	createCalls int
-	create      func(url string) (*sdkdto.TaskCreateResult, error)
+	create      func(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error)
 }
 
-func (f *fakePluginWorkFetcher) Create(url string) (*sdkdto.TaskCreateResult, error) {
+func (f *fakePluginWorkFetcher) Create(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error) {
 	f.createCalls++
-	return f.create(url)
+	return f.create(ctx, url)
 }
 
 // namedListener 构造带插件名与 PublicID 的监听器条目（提示文案按插件名点名插件）。
@@ -1336,7 +1336,7 @@ func batchResultWithReason(responses []*sdkdto.TaskCreateResponse, reason string
 
 // viableHandler 可正常创建 1 个独立任务的处理器替身，用于「失败后不轮询后续监听器」的对照侧。
 func viableHandler() *fakePluginWorkFetcher {
-	return &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	return &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return batchResultWithReason([]*sdkdto.TaskCreateResponse{
 			{TaskName: "t", SiteWorkId: "w", Url: "http://x", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage},
 		}, ""), nil
@@ -1345,7 +1345,7 @@ func viableHandler() *fakePluginWorkFetcher {
 
 // TestCreateTaskByURL_PluginReasonPassedThrough 零任务 + reason → 提示点名插件并透传插件业务原因。
 func TestCreateTaskByURL_PluginReasonPassedThrough(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return batchResultWithReason(nil, "获取令牌失败（限制级作品需要登录）"), nil
 	}}
 	svc, _ := newCreateByURLService(t,
@@ -1366,7 +1366,7 @@ func TestCreateTaskByURL_PluginReasonPassedThrough(t *testing.T) {
 
 // TestCreateTaskByURL_FallbackWhenNoTasksNoReason 零任务且无原因 → 兜底文案点名插件。
 func TestCreateTaskByURL_FallbackWhenNoTasksNoReason(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return sdkdto.BatchResult(nil), nil
 	}}
 	svc, _ := newCreateByURLService(t,
@@ -1385,7 +1385,7 @@ func TestCreateTaskByURL_FallbackWhenNoTasksNoReason(t *testing.T) {
 // TestCreateTaskByURL_IntentToParseSucceeds 意图信号（转入解析）收尾 → 成功零任务，
 // Msg=插件文案，零落库。
 func TestCreateTaskByURL_IntentToParseSucceeds(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		result := sdkdto.BatchResult(nil)
 		result.SetIntent(sdkdto.CreateIntentToParse, "已转入解析工作台")
 		return result, nil
@@ -1415,7 +1415,7 @@ func TestCreateTaskByURL_IntentToParseSucceeds(t *testing.T) {
 // TestCreateTaskByURL_IntentCancelledSucceeds 意图信号（已取消）收尾 → 成功零任务，
 // Msg=插件文案，零落库。
 func TestCreateTaskByURL_IntentCancelledSucceeds(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		result := sdkdto.BatchResult(nil)
 		result.SetIntent(sdkdto.CreateIntentCancelled, "已取消本次导入")
 		return result, nil
@@ -1467,7 +1467,7 @@ func TestCreateTaskByURL_HandlerUnavailableStopsPolling(t *testing.T) {
 // TestCreateTaskByURL_CreateErrStopsPolling Create 返回 gRPC 层错误（基础设施故障）→
 // 中性措辞提示点名插件，不轮询后续监听器。
 func TestCreateTaskByURL_CreateErrStopsPolling(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return nil, errors.New("connection refused")
 	}}
 	viable := viableHandler()
@@ -1496,7 +1496,7 @@ func TestCreateTaskByURL_CreateErrStopsPolling(t *testing.T) {
 // TestCreateTaskByURL_FirstFailureStopsPolling 首个监听器零任务且给出原因 → 以其原因返回，
 // 不再尝试后续监听器（首个明确结果即终止）。
 func TestCreateTaskByURL_FirstFailureStopsPolling(t *testing.T) {
-	reasoned := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	reasoned := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return batchResultWithReason(nil, "未发现可导入的文件（目录为空）"), nil
 	}}
 	viable := viableHandler()
@@ -1524,7 +1524,7 @@ func TestCreateTaskByURL_FirstFailureStopsPolling(t *testing.T) {
 
 // TestCreateTaskByURL_SuccessMsgFromBackend 全部落库成功 → 成功文案由后端 Msg 产出。
 func TestCreateTaskByURL_SuccessMsgFromBackend(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return batchResultWithReason([]*sdkdto.TaskCreateResponse{
 			{TaskName: "t-1", SiteWorkId: "w-1", Url: "http://x/1", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage},
 			{TaskName: "t-2", SiteWorkId: "w-2", Url: "http://x/2", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage},
@@ -1552,7 +1552,7 @@ func TestCreateTaskByURL_SuccessMsgFromBackend(t *testing.T) {
 // TestCreateTaskByURL_ArrayPartialFailureCounted 批量路径部分失败：成功项与失败项（填充失败的响应）
 // 分开计数，插件报告的原因（业务维度）追加在失败数（落库维度）之后。
 func TestCreateTaskByURL_ArrayPartialFailureCounted(t *testing.T) {
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return batchResultWithReason([]*sdkdto.TaskCreateResponse{
 			{TaskName: "ok-1", SiteWorkId: "w-1", Url: "http://x/1", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage},
 			{TaskName: "bad", Url: "http://x/2", SiteKey: "", ResourceType: entity.ResourceTypeImage}, // SiteKey 缺失 → 字段填充失败
@@ -1586,7 +1586,7 @@ func TestCreateTaskByURL_StreamPartialFailureCounted(t *testing.T) {
 	in <- &sdkdto.TaskCreateResponse{TaskName: "ok-2", SiteWorkId: "w-2", Url: "http://x/3", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage}
 	close(in)
 
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		result := sdkdto.StreamResult(in)
 		result.SetReason("部分任务创建失败")
 		return result, nil
@@ -1701,7 +1701,7 @@ func TestCreateTaskByURL_ConflictReturnsWithoutCallingPlugins(t *testing.T) {
 // TestCreateTaskByURL_ChosenCandidateRoutesToItOnly 显选非默认候选：该候选置于路由首位，
 // 非被选候选不被调用（非被选者若被调用必失败，可反证尝试序）。
 func TestCreateTaskByURL_ChosenCandidateRoutesToItOnly(t *testing.T) {
-	handlerA := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handlerA := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return nil, errors.New("非被选候选被调用")
 	}}
 	handlerB := viableHandler()
@@ -1734,7 +1734,7 @@ func TestCreateTaskByURL_ChosenCandidateRoutesToItOnly(t *testing.T) {
 // 基座的候选前缀，也不回退其余候选（任务创建面无协议级不适配信号）。
 func TestCreateTaskByURL_ChosenFailureTerminates(t *testing.T) {
 	handlerA := viableHandler()
-	handlerA.create = func(string) (*sdkdto.TaskCreateResult, error) {
+	handlerA.create = func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return nil, errors.New("connection refused")
 	}
 	handlerB := viableHandler()

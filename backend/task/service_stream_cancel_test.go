@@ -39,7 +39,7 @@ func TestCreateTaskByURL_StreamConsumerReturnsOnCtxCancel(t *testing.T) {
 		}
 	}()
 
-	handler := &fakePluginWorkFetcher{create: func(string) (*sdkdto.TaskCreateResult, error) {
+	handler := &fakePluginWorkFetcher{create: func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return sdkdto.StreamResult(taskChan), nil
 	}}
 	svc, _ := newCreateByURLService(t,
@@ -69,19 +69,16 @@ func TestCreateTaskByURL_StreamConsumerReturnsOnCtxCancel(t *testing.T) {
 	}
 }
 
-// ctxAwareStreamHandler 同时实现 Create 与 CreateWithContext 的处理器替身：CreateWithContext
-// 返回随 ctx 取消关闭的流，Create 记录降级路径被使用（生产接线应经 ctx 感知通道）。
+// ctxAwareStreamHandler 处理器替身：Create 以收到的调用 ctx 驱动流生产——ctx 取消即
+// 停发并收流（与代理接收泵的收尾契约一致）。receivedCtx 记录调用传入的上下文，供断言
+// 调用方 ctx 经接口方法直达处理器。
 type ctxAwareStreamHandler struct {
 	sdkdto.WorkFetcher
-	usedFallback bool
+	receivedCtx context.Context
 }
 
-func (f *ctxAwareStreamHandler) Create(string) (*sdkdto.TaskCreateResult, error) {
-	f.usedFallback = true
-	return sdkdto.BatchResult(nil), nil
-}
-
-func (f *ctxAwareStreamHandler) CreateWithContext(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error) {
+func (f *ctxAwareStreamHandler) Create(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error) {
+	f.receivedCtx = ctx
 	ch := make(chan *sdkdto.TaskCreateResponse)
 	go func() {
 		defer close(ch)
@@ -102,10 +99,10 @@ func (f *ctxAwareStreamHandler) CreateWithContext(ctx context.Context, url strin
 	return sdkdto.StreamResult(ch), nil
 }
 
-// TestCreateTaskByURL_RoutesThroughCtxAwareChannel 生产通道接线锚定：CreateTaskByURL 经
-// ctx 感知通道（CreateWithContext）继承调用方 ctx——取消后消费终止、调用返回，
-// 且不走无 ctx 的 Create 降级路径。
-func TestCreateTaskByURL_RoutesThroughCtxAwareChannel(t *testing.T) {
+// TestCreateTaskByURL_PassesCallerCtxToCreate 生产通道接线锚定：CreateTaskByURL 经接口
+// 方法 Create(ctx, url)（契约 24 起带 ctx 首参）把调用方 ctx 直达插件处理器——取消后
+// 生产随 ctx 终止、消费终止、调用返回，且处理器收到的就是被取消的调用方 ctx。
+func TestCreateTaskByURL_PassesCallerCtxToCreate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -127,9 +124,12 @@ func TestCreateTaskByURL_RoutesThroughCtxAwareChannel(t *testing.T) {
 	select {
 	case <-returned:
 	case <-time.After(3 * time.Second):
-		t.Fatal("调用方取消后 CreateTaskByURL 未返回（ctx 感知通道未接线或取消未传播）")
+		t.Fatal("调用方取消后 CreateTaskByURL 未返回（ctx 未随接口方法接线或取消未传播）")
 	}
-	if handler.usedFallback {
-		t.Fatal("应经 ctx 感知通道创建，实际走了无 ctx 的 Create 降级路径")
+	if handler.receivedCtx == nil {
+		t.Fatal("处理器未收到 Create 调用（上下文未被记录）")
+	}
+	if err := handler.receivedCtx.Err(); err != context.Canceled {
+		t.Fatalf("处理器收到的上下文应随调用方取消而取消，得到 %v", err)
 	}
 }

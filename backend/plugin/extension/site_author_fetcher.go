@@ -7,11 +7,13 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/library-squirrel/backend/base/model/dto"
 	"github.com/library-squirrel/backend/route"
 	pluginsdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
 	"github.com/lvfeng-z/library-squirrel-sdk/gen"
+	pluginsdkliveness "github.com/lvfeng-z/library-squirrel-sdk/liveness"
 )
 
 // siteAuthorFetcher 站点作者信息拉取能力实现：能力广播路由——候选为声明 siteAuthorFetch 能力包、
@@ -54,7 +56,7 @@ func authorFetchOrderKey(c authorFetchCandidate) string {
 // 终止并点名候选。显选两键（chosenPluginPublicId + chosenExtensionId）联合命中候选集时该候选置于
 // 候选序首位（交互面显选），两键均空时候选全按全键字典序（自动面与单候选场景即此态）。
 // 首块 meta 交 onMeta（返回是否继续接收头像字节——false 时取消流并按成功收尾），后续字节块交
-// onData；任一回调返回错误即中止流并作为整体失败上抛。ctx 打断承接（CreateWorkInfoWithContext 同模式）
+// onData；任一回调返回错误即中止流并作为整体失败上抛。ctx 打断承接（CreateWorkInfo 同模式）
 func (f *siteAuthorFetcher) FetchSiteAuthorInfo(ctx context.Context, siteKey, siteAuthorId, chosenPluginPublicId, chosenExtensionId string,
 	onMeta func(meta *pluginsdkdto.AuthorInfoMeta) (wantAvatar bool, err error),
 	onData func(data []byte) error) error {
@@ -192,7 +194,7 @@ func (a *siteAuthorFetchAdapter) Invoke(ctx context.Context, c authorFetchCandid
 		// 候选由 Candidates 按客户端可用性筛出，此处缺失说明装配态在路由期间变化
 		return struct{}{}, route.Failed, errors.New("插件服务客户端不可用")
 	}
-	if err := consumeAuthorInfoStream(ctx, services.SiteAuthorFetch, a.siteKey, a.siteAuthorId, c.extensionId, a.onMeta, a.onData); err != nil {
+	if err := consumeAuthorInfoStream(ctx, services.SiteAuthorFetch, a.siteKey, a.siteAuthorId, c.extensionId, a.onMeta, a.onData, pluginsdkliveness.ReaderIdleTimeout); err != nil {
 		return struct{}{}, route.Failed, err
 	}
 	return struct{}{}, route.Succeeded, nil
@@ -200,10 +202,14 @@ func (a *siteAuthorFetchAdapter) Invoke(ctx context.Context, c authorFetchCandid
 
 // consumeAuthorInfoStream 单候选流消费：开流（请求携带条目 id）→ 首块必为 meta → 按 onMeta
 // 决定继续/收尾 → 后续资源块交 onData。meta 块重复、资源块先于 meta、流终结无 meta 均为插件侧
-// 协议违规
+// 协议违规。逐块接收走 recvWithIdleTimeout 空闲窗（与任务创建流/开始/续传同机制）：插件建流后
+// 不产出或中途数据停发（hang）按窗报错并取消流——判活归流自身，不依赖调用方记得套总时限
+//（调用方的 60 秒总时限约束的是「多个候选逐个尝试」的整次拉取，与单条流的判活不是一回事）。
+// idleWindow 为窗长入参，生产取 liveness.ReaderIdleTimeout（类别五·长数据流 60 秒）
 func consumeAuthorInfoStream(ctx context.Context, client gen.SiteAuthorFetchServiceClient, siteKey, siteAuthorId, extensionId string,
 	onMeta func(meta *pluginsdkdto.AuthorInfoMeta) (wantAvatar bool, err error),
-	onData func(data []byte) error) error {
+	onData func(data []byte) error,
+	idleWindow time.Duration) error {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := client.FetchSiteAuthorInfo(streamCtx, &gen.FetchSiteAuthorInfoRequest{
@@ -216,7 +222,7 @@ func consumeAuthorInfoStream(ctx context.Context, client gen.SiteAuthorFetchServ
 	}
 	metaSeen := false
 	for {
-		chunk, err := stream.Recv()
+		chunk, err := recvWithIdleTimeout(stream.Recv, cancel, idleWindow)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break

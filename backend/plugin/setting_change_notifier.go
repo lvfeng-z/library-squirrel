@@ -7,11 +7,14 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/plugin/extension"
 	pluginsdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
+	pluginsdkliveness "github.com/lvfeng-z/library-squirrel-sdk/liveness"
 )
 
-// settingChangeNotifyTimeout 单次设置变更通知的超时预算：插件处置慢或无响应时放弃
-// 本次通知（RPC 随 ctx 取消，插件侧处置函数若仍在执行由其自理）
-const settingChangeNotifyTimeout = 5 * time.Second
+// settingChangeNotifyTimeout 单次设置变更通知的超时预算（liveness 类别四·尽力而为，
+// 引用 SDK 集中定义 BestEffortTimeout——原自写 5 秒常量收拢为集中表引用，数值不变）：
+// 插件处置慢或无响应时放弃本次通知（RPC 随 ctx 取消，插件侧处置函数若仍在执行由其自理）。
+// 测试缩时注入经 newSettingChangeNotifier 的 timeout 形参（不走本变量）
+var settingChangeNotifyTimeout = pluginsdkliveness.BestEffortTimeout
 
 // SettingChangeNotifier 设置变更通知器：向已激活的插件进程推送设置变更通知
 // （source=save/reset + 变更键集）。调用立即返回、发送在独立 goroutine 进行；

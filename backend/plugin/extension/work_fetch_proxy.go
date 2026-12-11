@@ -53,19 +53,14 @@ func (p *WorkFetchProxy) getWorkFetchClient() (gen.WorkFetchServiceClient, error
 	return services.WorkFetch, nil
 }
 
-// Create 创建任务。SDK WorkFetcher 接口未携带 ctx（跨仓契约），以 Background 为基；
-// 主程序内部调用方经 CreateWithContext 承接调用方取消语义
-func (p *WorkFetchProxy) Create(url string) (*pluginsdkdto.TaskCreateResult, error) {
-	return p.CreateWithContext(context.Background(), url)
-}
-
-// CreateWithContext 以调用方 ctx 为基创建任务流：ctx 取消即终结流与接收泵。
+// Create 创建任务流（SDK WorkFetcher 接口方法，契约 24 起带 ctx 首参）：以调用方 ctx
+// 为基，ctx 取消即终结流与接收泵。
 // 全程接收受空闲超时约束——首块与首块之后的泵循环单次等待共用同一空闲窗，插件建流后不产出
 // 或发射中途数据停发（hang）表现为超时错误而非无限阻塞；心跳块豁免（到达即重置空闲窗口，
 // 周期心跳可维持等待越过单个窗口，见 recvWithIdleTimeout）。
 // 流式模式的流收尾责任归接收泵（EOF/错误/ctx 取消任一退出，退出时取消流 ctx 并关闭结果 channel）；
 // 批量模式与错误路径在本函数内就地收尾
-func (p *WorkFetchProxy) CreateWithContext(ctx context.Context, url string) (*pluginsdkdto.TaskCreateResult, error) {
+func (p *WorkFetchProxy) Create(ctx context.Context, url string) (*pluginsdkdto.TaskCreateResult, error) {
 	client, err := p.getWorkFetchClient()
 	if err != nil {
 		return nil, err
@@ -253,18 +248,15 @@ func (p *WorkFetchProxy) CreateWithContext(ctx context.Context, url string) (*pl
 	return result, nil
 }
 
-func (p *WorkFetchProxy) CreateWorkInfo(task *pluginsdkdto.TaskDTO) (*pluginsdkdto.WorkResponse, error) {
-	return p.CreateWorkInfoWithContext(context.Background(), task)
-}
-
-// CreateWorkInfoWithContext 以调用方 ctx 为基生成作品信息：调用方取消立即打断 gRPC 等待，
-// UnaryRPCTimeout 仍作为插件 handler 卡死的超时上限
-func (p *WorkFetchProxy) CreateWorkInfoWithContext(ctx context.Context, task *pluginsdkdto.TaskDTO) (*pluginsdkdto.WorkResponse, error) {
+// CreateWorkInfo 生成作品信息（SDK WorkFetcher 接口方法，契约 24 起带 ctx 首参）：以
+// 调用方 ctx 为基，调用方取消立即打断 gRPC 等待，BusinessWaitTimeout（liveness 类别三·
+// 有业务等待）仍作为插件 handler 卡死的超时上限
+func (p *WorkFetchProxy) CreateWorkInfo(ctx context.Context, task *pluginsdkdto.TaskDTO) (*pluginsdkdto.WorkResponse, error) {
 	client, err := p.getWorkFetchClient()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	resp, err := client.CreateWorkInfo(ctx, &gen.CreateWorkInfoRequest{
 		Task:        taskToProto(task),
@@ -309,12 +301,15 @@ func (p *WorkFetchProxy) Start(ctx context.Context, task *pluginsdkdto.TaskDTO, 
 	)
 }
 
-func (p *WorkFetchProxy) Retry(task *pluginsdkdto.TaskDTO) (*pluginsdkdto.WorkResponse, error) {
+// Retry 重试任务（SDK WorkFetcher 接口方法，契约 24 起带 ctx 首参）：以调用方 ctx 为基，
+// 调用方取消立即打断 gRPC 等待，BusinessWaitTimeout（liveness 类别三·有业务等待）仍
+// 作为插件 handler 卡死的超时上限
+func (p *WorkFetchProxy) Retry(ctx context.Context, task *pluginsdkdto.TaskDTO) (*pluginsdkdto.WorkResponse, error) {
 	client, err := p.getWorkFetchClient()
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	resp, err := client.Retry(ctx, &gen.RetryRequest{
 		Task:        taskToProto(task),
@@ -332,7 +327,7 @@ func (p *WorkFetchProxy) QueryWorkSetOrder(ctx context.Context, siteId int64, si
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	resp, err := client.QueryWorkSetOrder(ctx, &gen.QueryWorkSetOrderRequest{
 		SiteId:        siteId,
@@ -362,7 +357,7 @@ func (p *WorkFetchProxy) QueryWorkSetRelations(ctx context.Context, siteId int64
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	resp, err := client.QueryWorkSetRelations(ctx, &gen.QueryWorkSetRelationsRequest{
 		SiteId:        siteId,
@@ -387,18 +382,15 @@ func workSetRelationEntriesFromProto(entries []*gen.WorkSetRelationEntry) []*plu
 	return result
 }
 
-func (p *WorkFetchProxy) Pause(param *pluginsdkdto.TaskResParam) error {
-	return p.PauseWithContext(context.Background(), param)
-}
-
-// PauseWithContext 以调用方 ctx 为基暂停任务：调用方取消立即打断 gRPC 等待，
-// UnaryRPCTimeout 仍作为插件 handler 卡死的超时上限
-func (p *WorkFetchProxy) PauseWithContext(ctx context.Context, param *pluginsdkdto.TaskResParam) error {
+// Pause 暂停任务（SDK WorkFetcher 接口方法，契约 24 起带 ctx 首参）：以调用方 ctx 为基，
+// 调用方取消立即打断 gRPC 等待，BusinessWaitTimeout（liveness 类别三·有业务等待）仍
+// 作为插件 handler 卡死的超时上限
+func (p *WorkFetchProxy) Pause(ctx context.Context, param *pluginsdkdto.TaskResParam) error {
 	client, err := p.getWorkFetchClient()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	_, err = client.Pause(ctx, &gen.TaskResParamMessage{
 		Param:       taskResParamToProto(param),
@@ -407,18 +399,15 @@ func (p *WorkFetchProxy) PauseWithContext(ctx context.Context, param *pluginsdkd
 	return err
 }
 
-func (p *WorkFetchProxy) Stop(param *pluginsdkdto.TaskResParam) error {
-	return p.StopWithContext(context.Background(), param)
-}
-
-// StopWithContext 以调用方 ctx 为基停止任务：调用方取消立即打断 gRPC 等待，
-// UnaryRPCTimeout 仍作为插件 handler 卡死的超时上限
-func (p *WorkFetchProxy) StopWithContext(ctx context.Context, param *pluginsdkdto.TaskResParam) error {
+// Stop 停止任务（SDK WorkFetcher 接口方法，契约 24 起带 ctx 首参）：以调用方 ctx 为基，
+// 调用方取消立即打断 gRPC 等待，BusinessWaitTimeout（liveness 类别三·有业务等待）仍
+// 作为插件 handler 卡死的超时上限
+func (p *WorkFetchProxy) Stop(ctx context.Context, param *pluginsdkdto.TaskResParam) error {
 	client, err := p.getWorkFetchClient()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.UnaryRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
 	_, err = client.Stop(ctx, &gen.TaskResParamMessage{
 		Param:       taskResParamToProto(param),
@@ -466,23 +455,31 @@ type SiteBrowserProxy struct {
 
 var _ pluginsdkdto.SiteBrowser = (*SiteBrowserProxy)(nil)
 
+// Open 打开站点浏览器。套 liveness 类别三（有业务等待）BusinessWaitTimeout 期限：插件
+// handler 挂死时按时超时报错（此前无时限，「站点浏览」页点卡片会一直等）；期限逐次读取
+// SDK 包级变量，测试可整体缩时注入
 func (p *SiteBrowserProxy) Open() error {
 	services, ok := p.serviceAccessor.GetServices(p.pluginPublicId)
 	if !ok {
 		return fmt.Errorf("plugin %s not found", p.pluginPublicId)
 	}
-	_, err := services.Browser.Open(context.Background(), &gen.BrowserRequest{
+	ctx, cancel := context.WithTimeout(context.Background(), pluginsdkliveness.BusinessWaitTimeout)
+	defer cancel()
+	_, err := services.Browser.Open(ctx, &gen.BrowserRequest{
 		ExtensionId: p.extensionId,
 	})
 	return err
 }
 
+// Close 关闭站点浏览器。时限语义同 Open（liveness 类别三 BusinessWaitTimeout）
 func (p *SiteBrowserProxy) Close() error {
 	services, ok := p.serviceAccessor.GetServices(p.pluginPublicId)
 	if !ok {
 		return fmt.Errorf("plugin %s not found", p.pluginPublicId)
 	}
-	_, err := services.Browser.Close(context.Background(), &gen.BrowserRequest{
+	ctx, cancel := context.WithTimeout(context.Background(), pluginsdkliveness.BusinessWaitTimeout)
+	defer cancel()
+	_, err := services.Browser.Close(ctx, &gen.BrowserRequest{
 		ExtensionId: p.extensionId,
 	})
 	return err

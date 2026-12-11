@@ -180,21 +180,6 @@ type WorkFetchProvider interface {
 	GetWorkFetcher(pluginPublicId, extensionId string) (sdkdto.WorkFetcher, error)
 }
 
-// ctxAwareTaskCreator 支持以调用方 ctx 为基创建任务的处理器扩展（WorkFetchProxy 实现）。
-// SDK WorkFetcher 接口的 Create 无 ctx 参数，调用方取消语义经此主程序内部接口传递
-type ctxAwareTaskCreator interface {
-	CreateWithContext(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error)
-}
-
-// createTaskWithContext 优先经 ctx 感知通道以调用方 ctx 为基创建任务（取消即终结插件流与
-// 接收泵），处理器不支持时回落 SDK 接口的无 ctx Create
-func createTaskWithContext(ctx context.Context, handler sdkdto.WorkFetcher, url string) (*sdkdto.TaskCreateResult, error) {
-	if creator, ok := handler.(ctxAwareTaskCreator); ok {
-		return creator.CreateWithContext(ctx, url)
-	}
-	return handler.Create(url)
-}
-
 // Transactor 事务执行器接口
 type Transactor interface {
 	ExecInTransaction(ctx context.Context, fn func(ctx context.Context) error) error
@@ -1158,8 +1143,8 @@ func (a *taskRouteAdapter) Invoke(ctx context.Context, c *pluginTaskUrlListener.
 
 	// 调用插件的 create 方法。gRPC 层错误代表基础设施故障（进程崩溃/连接中断/传输异常）；
 	// 插件业务失败原因经结果对象的 reason 承载，不表现为 err。
-	// 经 ctx 感知通道继承调用方 ctx：取消可终结建流与接收泵
-	result, err := createTaskWithContext(ctx, workFetcher, a.url)
+	// 调用方 ctx 随接口方法（契约 24 起 Create 带 ctx 首参）直达建流与接收泵：取消即终结
+	result, err := workFetcher.Create(ctx, a.url)
 	if err != nil {
 		logger.Log.Errorf("插件创建任务失败 (plugin=%s): %v", pluginPublicId, err)
 		return nil, route.Failed, failedCandidate(fmt.Sprintf("插件 %s 创建任务失败（异常退出或连接中断）：%v", pluginName, err))

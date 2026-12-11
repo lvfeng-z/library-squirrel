@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/library-squirrel/backend/base/model/dto"
 	"github.com/library-squirrel/backend/route"
@@ -557,5 +558,107 @@ func TestListSiteAuthorFetchCandidatesPluginName(t *testing.T) {
 	}
 	if got := byId["p-b"]; got == nil || got.PluginName != "p-b · B 站源" {
 		t.Fatalf("插件未设置展示名时第一段应回落公开标识, 实际 %+v", got)
+	}
+}
+
+// —— 作者拉取流空闲窗（阶段3 三漏网点之一：逐块接收原不带空闲窗，判活靠调用方的
+// 60 秒总时限；现改走 recvWithIdleTimeout，窗长入参、生产取 60 秒）——
+
+// blockingAuthorInfoStream 建流后 Recv 永久阻塞直至流 ctx 取消的流替身（模拟插件建流后
+// 静默 hang：连接活但不产出数据）
+type blockingAuthorInfoStream struct {
+	grpc.ClientStream
+	streamCtx context.Context
+}
+
+func (s *blockingAuthorInfoStream) Recv() (*gen.AuthorInfoChunk, error) {
+	<-s.streamCtx.Done()
+	return nil, s.streamCtx.Err()
+}
+
+// blockingAuthorInfoClient 开流即成功、之后 Recv 永久阻塞的客户端替身
+type blockingAuthorInfoClient struct {
+	gen.SiteAuthorFetchServiceClient
+}
+
+func (c *blockingAuthorInfoClient) FetchSiteAuthorInfo(ctx context.Context, _ *gen.FetchSiteAuthorInfoRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[gen.AuthorInfoChunk], error) {
+	return &blockingAuthorInfoStream{streamCtx: ctx}, nil
+}
+
+// TestConsumeAuthorInfoStream_SilentHangTimesOut 流静默后超时（验收5）：插件建流后不发块
+// （连接活但不产出），空闲窗内报错——判活归流自身，不依赖调用方记得套总时限
+func TestConsumeAuthorInfoStream_SilentHangTimesOut(t *testing.T) {
+	start := time.Now()
+	err := consumeAuthorInfoStream(context.Background(), &blockingAuthorInfoClient{}, "pixiv", "42", "main",
+		func(meta *gen.AuthorInfoMeta) (bool, error) { return false, nil },
+		func(data []byte) error { return nil },
+		40*time.Millisecond,
+	)
+	if err == nil || !strings.Contains(err.Error(), "空闲超时") {
+		t.Fatalf("流静默应在空闲窗内报错，得到 %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("超时应在缩时窗口内触发，实际耗时 %v", elapsed)
+	}
+}
+
+// pacedAuthorInfoStream 按固定间隔产出块、块耗尽后 io.EOF 收尾的流替身（间隔短于空闲窗，
+// 模拟插件持续产出）
+type pacedAuthorInfoStream struct {
+	grpc.ClientStream
+	chunks []*gen.AuthorInfoChunk
+	gap    time.Duration
+	next   int
+}
+
+func (s *pacedAuthorInfoStream) Recv() (*gen.AuthorInfoChunk, error) {
+	if s.next >= len(s.chunks) {
+		return nil, io.EOF
+	}
+	time.Sleep(s.gap)
+	c := s.chunks[s.next]
+	s.next++
+	return c, nil
+}
+
+// pacedAuthorInfoClient 返回 pacedAuthorInfoStream 的客户端替身
+type pacedAuthorInfoClient struct {
+	gen.SiteAuthorFetchServiceClient
+	stream *pacedAuthorInfoStream
+}
+
+func (c *pacedAuthorInfoClient) FetchSiteAuthorInfo(context.Context, *gen.FetchSiteAuthorInfoRequest, ...grpc.CallOption) (grpc.ServerStreamingClient[gen.AuthorInfoChunk], error) {
+	return c.stream, nil
+}
+
+// TestConsumeAuthorInfoStream_ContinuousChunksNotKilled 持续到块不误杀（验收6）：块间隔
+// （30ms）短于空闲窗（100ms）的持续产出直到正常收尾不报错——窗口语义是「两次到块的最大
+// 间隔」而非总时长（4 块累计 120ms 越过单个窗口）
+func TestConsumeAuthorInfoStream_ContinuousChunksNotKilled(t *testing.T) {
+	stream := &pacedAuthorInfoStream{
+		chunks: []*gen.AuthorInfoChunk{
+			metaChunk("持续产出作者"),
+			resourceChunk("a"),
+			resourceChunk("b"),
+			resourceChunk("c"),
+		},
+		gap: 30 * time.Millisecond,
+	}
+	var dataCount int
+	start := time.Now()
+	err := consumeAuthorInfoStream(context.Background(), &pacedAuthorInfoClient{stream: stream}, "pixiv", "42", "main",
+		func(meta *gen.AuthorInfoMeta) (bool, error) { return true, nil },
+		func(data []byte) error { dataCount++; return nil },
+		100*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("块间隔短于空闲窗的持续产出不应报错: %v", err)
+	}
+	if dataCount != 3 {
+		t.Fatalf("应交付 3 个资源块，实际 %d", dataCount)
+	}
+	// 4 块 × 30ms 间隔 ≥ 90ms：证明多个块间隔被逐次放行（若按总时长判活或误杀，早于此收尾）
+	if elapsed := time.Since(start); elapsed < 90*time.Millisecond {
+		t.Fatalf("流应持续多个块间隔（≥90ms）后正常收尾，实际 %v", elapsed)
 	}
 }

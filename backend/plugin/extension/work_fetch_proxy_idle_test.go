@@ -90,7 +90,7 @@ func TestProxyCreate_FirstChunkIdleTimeout(t *testing.T) {
 	proxy.readerIdleTimeout = 40 * time.Millisecond
 
 	start := time.Now()
-	_, err := proxy.Create("http://x")
+	_, err := proxy.Create(context.Background(), "http://x")
 	if err == nil {
 		t.Fatal("插件 hang 时 Create 应返回超时错误")
 	}
@@ -110,7 +110,7 @@ func TestProxyCreateStream_PumpExitsOnCallerCancel(t *testing.T) {
 
 	proxy := NewWorkFetchProxy(&fakeServiceAccessor{client: &transport.GRPCPluginClient{WorkFetch: &endlessTaskClient{}}}, "", "")
 
-	result, err := proxy.CreateWithContext(ctx, "http://x")
+	result, err := proxy.Create(ctx, "http://x")
 	if err != nil {
 		t.Fatalf("createStream 返回错误: %v", err)
 	}
@@ -140,9 +140,9 @@ func TestProxyCreateStream_PumpExitsOnCallerCancel(t *testing.T) {
 	}
 }
 
-// TestProxyPauseWithContext_CallerCancelBreaksWait unary 调用以调用方 ctx 为基：
-// 插件 handler 阻塞时调用方取消应立即打断等待（Background 基则须等满 UnaryRPCTimeout）。
-func TestProxyPauseWithContext_CallerCancelBreaksWait(t *testing.T) {
+// TestProxyPause_CallerCancelBreaksWait unary 调用以调用方 ctx 为基：插件 handler
+// 阻塞时调用方取消应立即打断等待（Background 基则须等满 BusinessWaitTimeout）。
+func TestProxyPause_CallerCancelBreaksWait(t *testing.T) {
 	proxy := NewWorkFetchProxy(&fakeServiceAccessor{client: &transport.GRPCPluginClient{WorkFetch: &blockingPauseClient{}}}, "", "")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -153,7 +153,7 @@ func TestProxyPauseWithContext_CallerCancelBreaksWait(t *testing.T) {
 	}()
 
 	start := time.Now()
-	err := proxy.PauseWithContext(ctx, &pluginsdkdto.TaskResParam{})
+	err := proxy.Pause(ctx, &pluginsdkdto.TaskResParam{})
 	if err == nil {
 		t.Fatal("插件 handler 阻塞时 Pause 应返回错误")
 	}
@@ -286,7 +286,7 @@ func TestProxyCreate_HeartbeatExtendsWindowThenTimeout(t *testing.T) {
 	proxy.readerIdleTimeout = 60 * time.Millisecond
 
 	start := time.Now()
-	_, err := proxy.Create("http://x")
+	_, err := proxy.Create(context.Background(), "http://x")
 	if err == nil || !strings.Contains(err.Error(), "空闲超时") {
 		t.Fatalf("心跳停止后应按空闲窗超时，得到 %v", err)
 	}
@@ -338,7 +338,7 @@ func TestProxyCreateStream_PumpIdleTimeoutClosesStream(t *testing.T) {
 	proxy := NewWorkFetchProxy(&fakeServiceAccessor{client: &transport.GRPCPluginClient{WorkFetch: &dataThenHangClient{}}}, "", "")
 	proxy.readerIdleTimeout = 40 * time.Millisecond
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestProxyCreateStream_PumpHeartbeatKeepsWindowAlive(t *testing.T) {
 	proxy := NewWorkFetchProxy(&fakeServiceAccessor{client: &transport.GRPCPluginClient{WorkFetch: &pumpHeartbeatClient{}}}, "", "")
 	proxy.readerIdleTimeout = 60 * time.Millisecond
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestProxyCreateStream_PreFirstItemWindowExtendedThenFallsBack(t *testing.T)
 	}}}, "", "")
 	proxy.readerIdleTimeout = 40 * time.Millisecond
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -525,7 +525,7 @@ func TestProxyCreateStream_PreFirstItemWindowStillBounded(t *testing.T) {
 	}}}, "", "")
 	proxy.readerIdleTimeout = 40 * time.Millisecond
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}

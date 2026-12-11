@@ -35,6 +35,9 @@ var (
 	ErrPluginContractTooNew = errors.New("插件契约版本过新，请升级主程序")
 	ErrPluginContractTooOld = fmt.Errorf("插件契约版本过旧或未声明（支持的契约版本区间 %d–%d），请升级插件或在 plugin.json 声明 contractVersion",
 		minSupportedContractVersion, currentContractVersion)
+	// ErrPluginActivateTimeout 激活超时原因（用户可读中文文案，经既有加载失败分支透出：
+	// 「插件」页降级提示与启动期状态面板可见）
+	ErrPluginActivateTimeout = errors.New("插件激活超时（30 秒内未完成初始化），插件进程已终止")
 )
 
 // currentContractVersion 主程序当前实现的插件契约版本（引用 SDK transport.ContractVersion，
@@ -42,11 +45,12 @@ var (
 const currentContractVersion = pluginsdktransport.ContractVersion
 
 // minSupportedContractVersion 主程序仍兼容的最低插件契约版本；低于此版本的插件拒绝加载。
-// 版本 20 分界：库内作品集名全集分页查询（集名互证索引，LibraryQuery 线级新增
-// `QueryLocalWorkSets` RPC）经裁定为破坏性分界升版——兼容矩阵按硬边界收紧、不留
-// 19-20 混装载状态（变更叙述见 SDK 契约版本史 transport.ContractHistory 第 20 条），
-// v19 及以下插件包在新宿主加载期拒载并提示升级。
-const minSupportedContractVersion = 20
+// 版本 24 分界：SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参（取消信号送进
+// 插件处理器），接口签名更换属源码级破坏——经裁定立硬边界、不留 20-23 混装载状态，与第
+// 9、10、12 代（源码级破坏即升版并同步上移）和第 19、20 代（立硬边界）同派（变更叙述见
+// SDK 契约版本史 transport.ContractHistory 第 24 条），v23 及以下插件包在新宿主加载期拒载
+// 并提示升级，捆绑包随之重建。
+const minSupportedContractVersion = 24
 
 // ValidateContractVersion 校验插件契约版本是否与主程序兼容。
 // pluginContract 为插件声明的契约版本；未声明（=0）视作低于 minSupported，拒绝加载并
@@ -576,17 +580,24 @@ func (l *Loader) LoadPluginProcess(exePath string, pluginPublicId string, deps P
 	if err := ValidateContractVersion(deps.PluginInfo.ContractVersion); err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrPluginLoadFailed, pluginPublicId, err)
 	}
+	// 适配器直接持有主程序内部的插件上下文具体类型（与下方 LogFunc 的取用同源）：
+	// HostService/LibraryQuery 的调用上下文得以透传进服务调用——插件侧放弃等待
+	//（超时或取消）时，主程序里为本次调用干活的数据库读写随之取消
+	pluginCtx, ok := deps.PluginCtx.(*pluginContext)
+	if !ok {
+		return fmt.Errorf("%w: plugin %s: 非法的插件上下文类型 %T", ErrPluginLoadFailed, pluginPublicId, deps.PluginCtx)
+	}
 	// 构建 HostDeps，用于在 GRPCClient 中注册 HostService
 	hostDeps := &pluginsdktransport.HostDeps{
-		StorageProvider:       &hostStorageProvider{ctx: deps.PluginCtx},
-		PluginRootProvider:    &hostPluginRootProvider{ctx: deps.PluginCtx},
-		TaskCreateProvider:    &hostTaskCreateProvider{ctx: deps.PluginCtx},
-		FrontendEventProvider: &hostFrontendEventProvider{ctx: deps.PluginCtx},
-		LibraryQueryProvider:  &hostLibraryQueryProvider{ctx: deps.PluginCtx},
-		PreferenceProvider:    &hostPreferenceProvider{ctx: deps.PluginCtx},
-		ProxyResolveProvider:  &hostProxyResolveProvider{ctx: deps.PluginCtx},
+		StorageProvider:       &hostStorageProvider{pluginCtx: pluginCtx},
+		PluginRootProvider:    &hostPluginRootProvider{pluginCtx: pluginCtx},
+		TaskCreateProvider:    &hostTaskCreateProvider{pluginCtx: pluginCtx},
+		FrontendEventProvider: &hostFrontendEventProvider{pluginCtx: pluginCtx},
+		LibraryQueryProvider:  &hostLibraryQueryProvider{pluginCtx: pluginCtx},
+		PreferenceProvider:    &hostPreferenceProvider{pluginCtx: pluginCtx},
+		ProxyResolveProvider:  &hostProxyResolveProvider{pluginCtx: pluginCtx},
 		LogFunc: func(level int32, template string, args []string, loggerName string) {
-			sugar := deps.PluginCtx.(*pluginContext).ResolveLogger(loggerName)
+			sugar := pluginCtx.ResolveLogger(loggerName)
 			anyArgs := make([]any, len(args))
 			for i, a := range args {
 				anyArgs[i] = a
@@ -660,15 +671,16 @@ func (l *Loader) LoadPluginProcess(exePath string, pluginPublicId string, deps P
 
 	// 发送 Activate 请求（插件自存信息已由统一 KV 取代，不再传递插件级 plugin_data）；
 	// 宿主契约版本随请求下发——插件据此在运行时门控按契约版本开放的能力
-	// （版本不足的能力自行降级，如流等待期心跳上报回落 no-op）
-	_, err = services.Lifecycle.Activate(context.Background(), &gen.ActivateRequest{
+	// （版本不足的能力自行降级，如流等待期心跳上报回落 no-op）。
+	// 激活挂死由 activatePlugin 的时限兜住（此前无时限，「插件」页信任/安装/修复与启动
+	// 装载序列都会被卡死的初始化拖住），超时走下方既有失败分支终止插件进程
+	if err := activatePlugin(services.Lifecycle, &gen.ActivateRequest{
 		PluginPublicId:      deps.PluginInfo.PublicID,
 		RootPath:            deps.PluginInfo.RootPath,
 		HostServiceId:       services.HostServiceId,
 		MainWindowHandle:    uint64(deps.MainHWND),
 		HostContractVersion: uint32(currentContractVersion),
-	})
-	if err != nil {
+	}); err != nil {
 		client.Kill()
 		return fmt.Errorf("%w: activate plugin %s: %v", ErrPluginLoadFailed, pluginPublicId, err)
 	}
@@ -757,20 +769,40 @@ func (l *Loader) UnloadAll() []string {
 	return ids
 }
 
-const shutdownTimeout = 5 * time.Second
-
 // gracefulShutdown 通知插件进程执行清理逻辑，超时后放弃等待（由后续 client.Kill() 强制终止）
 func (l *Loader) gracefulShutdown(entry *pluginEntry) {
 	if entry.client.Exited() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-
-	_, err := entry.services.Lifecycle.Shutdown(ctx, &gen.Empty{})
-	if err != nil {
+	if err := shutdownPlugin(entry.services.Lifecycle); err != nil {
 		logger.Log.Warnf("插件优雅关闭失败（将强制终止）: %v", err)
 	}
+}
+
+// activatePlugin 激活调用收拢（以生命周期客户端为入参，便于用例替换假客户端）：套 liveness
+// 类别三（有业务等待）BusinessWaitTimeout 期限——插件初始化挂死时主程序按时超时放弃等待，
+// 超时错误带用户可读中文原因（ErrPluginActivateTimeout），由调用方终止插件进程并返回加载
+// 失败。期限逐次读取 SDK 包级变量，测试可整体缩时注入
+func activatePlugin(lifecycle gen.PluginLifecycleClient, req *gen.ActivateRequest) error {
+	ctx, cancel := context.WithTimeout(context.Background(), pluginsdkliveness.BusinessWaitTimeout)
+	defer cancel()
+	_, err := lifecycle.Activate(ctx, req)
+	if err != nil && ctx.Err() != nil {
+		// 期限届满而插件未回话：报可读原因并保留底层原因链（DeadlineExceeded 等）
+		return fmt.Errorf("%w：%w", ErrPluginActivateTimeout, err)
+	}
+	return err
+}
+
+// shutdownPlugin 关停调用收拢（以生命周期客户端为入参，便于用例替换假客户端）：期限取
+// liveness 类别四（尽力而为）BestEffortTimeout——原自写 shutdownTimeout 常量（5 秒）收拢为
+// SDK 集中表引用，数值不变；超时放弃等待，由后续 client.Kill() 强制终止。期限逐次读取
+// SDK 包级变量，测试可整体缩时注入
+func shutdownPlugin(lifecycle gen.PluginLifecycleClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), pluginsdkliveness.BestEffortTimeout)
+	defer cancel()
+	_, err := lifecycle.Shutdown(ctx, &gen.Empty{})
+	return err
 }
 
 // GetServices 获取插件的 gRPC 服务客户端（供 proxy 使用）
@@ -854,89 +886,92 @@ type PluginInfo struct {
 }
 
 // ========== HostDeps 适配器 ==========
-// 将主程序侧的 PluginContext 适配为 SDK HostDeps 接口
-// 这些适配器将 PluginContext 的方法转换为 SDK HostDeps 的 context.Context 版本
+// 将主程序内部的插件上下文（*pluginContext）适配为 SDK HostDeps 的 Provider 接口。
+// 服务接口收上下文的调用面（存储、偏好、建任务、库查询）经插件上下文的带上下文核心
+// 透传调用上下文：插件侧放弃等待——超时或取消——时取消信号随本次调用到达主程序的
+// 服务层，数据库读写随之取消，不留孤儿协程；无上下文调用面的能力（路径派生、代理解析、
+// 前端事件桥）照旧走插件上下文的既有方法
 
 type hostStorageProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
-func (p *hostStorageProvider) GetValue(_ context.Context, key string) (*sdkdto.StorageValue, error) {
-	return p.ctx.GetValue(key)
+func (p *hostStorageProvider) GetValue(ctx context.Context, key string) (*sdkdto.StorageValue, error) {
+	return p.pluginCtx.getValue(ctx, key)
 }
 
-func (p *hostStorageProvider) SetValue(_ context.Context, key, value string) error {
-	return p.ctx.SetValue(key, value)
+func (p *hostStorageProvider) SetValue(ctx context.Context, key, value string) error {
+	return p.pluginCtx.setValue(ctx, key, value)
 }
 
-func (p *hostStorageProvider) SetValueEncrypted(_ context.Context, key, value string) error {
-	return p.ctx.SetValueEncrypted(key, value)
+func (p *hostStorageProvider) SetValueEncrypted(ctx context.Context, key, value string) error {
+	return p.pluginCtx.setValueEncrypted(ctx, key, value)
 }
 
-func (p *hostStorageProvider) DeleteValue(_ context.Context, key string) error {
-	return p.ctx.DeleteValue(key)
+func (p *hostStorageProvider) DeleteValue(ctx context.Context, key string) error {
+	return p.pluginCtx.deleteValue(ctx, key)
 }
 
-func (p *hostStorageProvider) GetAllValues(_ context.Context) (map[string]*sdkdto.StorageValue, error) {
-	return p.ctx.GetAllValues()
+func (p *hostStorageProvider) GetAllValues(ctx context.Context) (map[string]*sdkdto.StorageValue, error) {
+	return p.pluginCtx.getAllValues(ctx)
 }
 
-// hostPreferenceProvider 将 PluginContext 的偏好域方法组适配为 HostDeps 的
-// dto.PreferenceProvider（context.Context 形态），供 HostService 偏好三 RPC 委托；
-// 未注入偏好服务时 pluginContext 内部产生 Unimplemented 语义码并经本适配器原样透传
+// hostPreferenceProvider 将插件上下文的偏好域方法组适配为 HostDeps 的
+// dto.PreferenceProvider，供 HostService 偏好三 RPC 委托；未注入偏好服务时插件上下文
+// 内部产生 Unimplemented 语义码并经本适配器原样透传
 type hostPreferenceProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
-func (p *hostPreferenceProvider) GetPreference(_ context.Context, key string) (*sdkdto.PreferenceValue, bool, error) {
-	return p.ctx.GetPreference(key)
+func (p *hostPreferenceProvider) GetPreference(ctx context.Context, key string) (*sdkdto.PreferenceValue, bool, error) {
+	return p.pluginCtx.getPreference(ctx, key)
 }
 
-func (p *hostPreferenceProvider) SetPreference(_ context.Context, key string, value *sdkdto.PreferenceValue) error {
-	return p.ctx.SetPreference(key, value)
+func (p *hostPreferenceProvider) SetPreference(ctx context.Context, key string, value *sdkdto.PreferenceValue) error {
+	return p.pluginCtx.setPreference(ctx, key, value)
 }
 
-func (p *hostPreferenceProvider) ListMyPreferences(_ context.Context) ([]string, error) {
-	return p.ctx.ListMyPreferences()
+func (p *hostPreferenceProvider) ListMyPreferences(ctx context.Context) ([]string, error) {
+	return p.pluginCtx.listMyPreferences(ctx)
 }
 
-// hostProxyResolveProvider 将 PluginContext 的代理解析方法适配为 HostDeps 的
-// dto.ProxyResolveProvider（context.Context 形态），供 HostService ResolveProxy RPC
-// 委托；三级检测（显式 > 系统代理 > 环境变量）由 sysproxy 能力包承载
+// hostProxyResolveProvider 将插件上下文的代理解析方法适配为 HostDeps 的
+// dto.ProxyResolveProvider，供 HostService ResolveProxy RPC 委托；三级检测（显式 >
+// 系统代理 > 环境变量）由 sysproxy 能力包承载，无 I/O 可取消点、不收调用上下文
 type hostProxyResolveProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
 func (p *hostProxyResolveProvider) ResolveProxy(_ context.Context, explicitURL, requestURL string) (string, string, error) {
-	return p.ctx.ResolveProxy(explicitURL, requestURL)
+	return p.pluginCtx.ResolveProxy(explicitURL, requestURL)
 }
 
 type hostPluginRootProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
 func (p *hostPluginRootProvider) GetPluginRoot(_ context.Context, isRelative bool) string {
-	return p.ctx.GetPluginRoot(isRelative)
+	return p.pluginCtx.GetPluginRoot(isRelative)
 }
 
 type hostTaskCreateProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
-func (p *hostTaskCreateProvider) CreateTask(_ context.Context, url string) (*sdkdto.CreateTaskResult, error) {
-	return p.ctx.CreateTask(url)
+func (p *hostTaskCreateProvider) CreateTask(ctx context.Context, url string) (*sdkdto.CreateTaskResult, error) {
+	return p.pluginCtx.createTask(ctx, url)
 }
 
 type hostFrontendEventProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
 func (p *hostFrontendEventProvider) PublishToFrontend(topic string, data []byte) error {
-	return p.ctx.PublishToFrontend(topic, data)
+	return p.pluginCtx.PublishToFrontend(topic, data)
 }
 
 func (p *hostFrontendEventProvider) SubscribeFrontend(topic string, pushCh func([]byte)) (func(), error) {
-	ch, err := p.ctx.SubscribeFrontend(topic)
+	ch, err := p.pluginCtx.SubscribeFrontend(topic)
 	if err != nil {
 		return nil, err
 	}
@@ -951,116 +986,117 @@ func (p *hostFrontendEventProvider) SubscribeFrontend(topic string, pushCh func(
 }
 
 func (p *hostFrontendEventProvider) UnsubscribeFrontend(topic string) error {
-	return p.ctx.UnsubscribeFrontend(topic)
+	return p.pluginCtx.UnsubscribeFrontend(topic)
 }
 
-// hostLibraryQueryProvider 将 PluginContext 的库查询方法组适配为 HostDeps 的
-// dto.LibraryQueryProvider（context.Context + 契约请求消息形态），供 LibraryQuery
-// gRPC 服务端委托；未命中/未配置等语义码错误由 pluginContext 内部产生并原样透传
+// hostLibraryQueryProvider 将插件上下文的库查询方法组适配为 HostDeps 的
+// dto.LibraryQueryProvider（契约请求消息形态），供 LibraryQuery gRPC 服务端委托；
+// 查询经插件上下文的带上下文核心透传调用上下文，未命中/未配置等语义码错误由插件
+// 上下文内部产生并原样透传
 type hostLibraryQueryProvider struct {
-	ctx sdkdto.PluginContext
+	pluginCtx *pluginContext
 }
 
 // ===== 作品 =====
 
 func (p *hostLibraryQueryProvider) GetWorkById(ctx context.Context, req *gen.GetWorkByIdRequest) (*gen.WorkWithSite, error) {
-	return p.ctx.GetWorkById(req.WorkId)
+	return p.pluginCtx.getWorkById(ctx, req.WorkId)
 }
 
 func (p *hostLibraryQueryProvider) GetWorkBySiteKey(ctx context.Context, req *gen.GetWorkBySiteKeyRequest) (*gen.WorkWithSite, error) {
-	return p.ctx.GetWorkBySiteKey(req.SiteKey, req.SiteWorkId)
+	return p.pluginCtx.getWorkBySiteKey(ctx, req.SiteKey, req.SiteWorkId)
 }
 
 func (p *hostLibraryQueryProvider) QueryWorks(ctx context.Context, req *gen.QueryWorksRequest) (*gen.QueryWorksResponse, error) {
-	return p.ctx.QueryWorks(req)
+	return p.pluginCtx.queryWorks(ctx, req)
 }
 
 // ===== 资源与 store =====
 
 func (p *hostLibraryQueryProvider) ListResourcesByWorkId(ctx context.Context, req *gen.ListResourcesByWorkIdRequest) (*gen.ListResourcesByWorkIdResponse, error) {
-	return p.ctx.ListResourcesByWorkId(req.WorkId)
+	return p.pluginCtx.listResourcesByWorkId(ctx, req.WorkId)
 }
 
 // ===== 作者 =====
 
 func (p *hostLibraryQueryProvider) GetLocalAuthorById(ctx context.Context, req *gen.GetLocalAuthorByIdRequest) (*gen.LocalAuthorDTO, error) {
-	return p.ctx.GetLocalAuthorById(req.LocalAuthorId)
+	return p.pluginCtx.getLocalAuthorById(ctx, req.LocalAuthorId)
 }
 
 func (p *hostLibraryQueryProvider) QueryLocalAuthors(ctx context.Context, req *gen.QueryLocalAuthorsRequest) (*gen.QueryLocalAuthorsResponse, error) {
-	return p.ctx.QueryLocalAuthors(req)
+	return p.pluginCtx.queryLocalAuthors(ctx, req)
 }
 
 func (p *hostLibraryQueryProvider) GetSiteAuthorBySiteKey(ctx context.Context, req *gen.GetSiteAuthorBySiteKeyRequest) (*gen.SiteAuthorInfo, error) {
-	return p.ctx.GetSiteAuthorBySiteKey(req.SiteKey, req.SiteAuthorId)
+	return p.pluginCtx.getSiteAuthorBySiteKey(ctx, req.SiteKey, req.SiteAuthorId)
 }
 
 func (p *hostLibraryQueryProvider) QuerySiteAuthors(ctx context.Context, req *gen.QuerySiteAuthorsRequest) (*gen.QuerySiteAuthorsResponse, error) {
-	return p.ctx.QuerySiteAuthors(req)
+	return p.pluginCtx.querySiteAuthors(ctx, req)
 }
 
 func (p *hostLibraryQueryProvider) ListAuthorsByWorkId(ctx context.Context, req *gen.ListAuthorsByWorkIdRequest) (*gen.ListAuthorsByWorkIdResponse, error) {
-	return p.ctx.ListAuthorsByWorkId(req.WorkId)
+	return p.pluginCtx.listAuthorsByWorkId(ctx, req.WorkId)
 }
 
 // ===== 标签 =====
 
 func (p *hostLibraryQueryProvider) GetLocalTagById(ctx context.Context, req *gen.GetLocalTagByIdRequest) (*gen.LocalTagDTO, error) {
-	return p.ctx.GetLocalTagById(req.LocalTagId)
+	return p.pluginCtx.getLocalTagById(ctx, req.LocalTagId)
 }
 
 func (p *hostLibraryQueryProvider) QueryLocalTags(ctx context.Context, req *gen.QueryLocalTagsRequest) (*gen.QueryLocalTagsResponse, error) {
-	return p.ctx.QueryLocalTags(req)
+	return p.pluginCtx.queryLocalTags(ctx, req)
 }
 
 func (p *hostLibraryQueryProvider) GetSiteTagBySiteKey(ctx context.Context, req *gen.GetSiteTagBySiteKeyRequest) (*gen.SiteTagInfo, error) {
-	return p.ctx.GetSiteTagBySiteKey(req.SiteKey, req.SiteTagId)
+	return p.pluginCtx.getSiteTagBySiteKey(ctx, req.SiteKey, req.SiteTagId)
 }
 
 func (p *hostLibraryQueryProvider) QuerySiteTags(ctx context.Context, req *gen.QuerySiteTagsRequest) (*gen.QuerySiteTagsResponse, error) {
-	return p.ctx.QuerySiteTags(req)
+	return p.pluginCtx.querySiteTags(ctx, req)
 }
 
 func (p *hostLibraryQueryProvider) ListTagsByWorkId(ctx context.Context, req *gen.ListTagsByWorkIdRequest) (*gen.ListTagsByWorkIdResponse, error) {
-	return p.ctx.ListTagsByWorkId(req.WorkId)
+	return p.pluginCtx.listTagsByWorkId(ctx, req.WorkId)
 }
 
 // ===== 作品集 =====
 
 func (p *hostLibraryQueryProvider) GetWorkSetById(ctx context.Context, req *gen.GetWorkSetByIdRequest) (*gen.WorkSet, error) {
-	return p.ctx.GetWorkSetById(req.WorkSetId)
+	return p.pluginCtx.getWorkSetById(ctx, req.WorkSetId)
 }
 
 func (p *hostLibraryQueryProvider) GetWorkSetBySiteKey(ctx context.Context, req *gen.GetWorkSetBySiteKeyRequest) (*gen.WorkSet, error) {
-	return p.ctx.GetWorkSetBySiteKey(req.SiteKey, req.SiteWorkSetId)
+	return p.pluginCtx.getWorkSetBySiteKey(ctx, req.SiteKey, req.SiteWorkSetId)
 }
 
 func (p *hostLibraryQueryProvider) ListWorkSetsByWorkId(ctx context.Context, req *gen.ListWorkSetsByWorkIdRequest) (*gen.ListWorkSetsByWorkIdResponse, error) {
-	return p.ctx.ListWorkSetsByWorkId(req.WorkId)
+	return p.pluginCtx.listWorkSetsByWorkId(ctx, req.WorkId)
 }
 
 func (p *hostLibraryQueryProvider) ListParentWorkSets(ctx context.Context, req *gen.ListParentWorkSetsRequest) (*gen.ListParentWorkSetsResponse, error) {
-	return p.ctx.ListParentWorkSets(req.WorkSetId)
+	return p.pluginCtx.listParentWorkSets(ctx, req.WorkSetId)
 }
 
 func (p *hostLibraryQueryProvider) ListChildWorkSets(ctx context.Context, req *gen.ListChildWorkSetsRequest) (*gen.ListChildWorkSetsResponse, error) {
-	return p.ctx.ListChildWorkSets(req.WorkSetId)
+	return p.pluginCtx.listChildWorkSets(ctx, req.WorkSetId)
 }
 
 func (p *hostLibraryQueryProvider) QueryLocalWorkSets(ctx context.Context, req *gen.QueryLocalWorkSetsRequest) (*gen.QueryLocalWorkSetsResponse, error) {
-	return p.ctx.QueryLocalWorkSets(req)
+	return p.pluginCtx.queryLocalWorkSets(ctx, req)
 }
 
 // ===== 站点 / 资源类型 / 工作目录 =====
 
 func (p *hostLibraryQueryProvider) ListSites(ctx context.Context, req *gen.Empty) (*gen.ListSitesResponse, error) {
-	return p.ctx.ListSites()
+	return p.pluginCtx.listSites(ctx)
 }
 
 func (p *hostLibraryQueryProvider) ListResourceTypes(ctx context.Context, req *gen.Empty) (*gen.ListResourceTypesResponse, error) {
-	return p.ctx.ListResourceTypes()
+	return p.pluginCtx.ListResourceTypes()
 }
 
 func (p *hostLibraryQueryProvider) GetWorkDir(ctx context.Context, req *gen.Empty) (*gen.GetWorkDirResponse, error) {
-	return p.ctx.GetWorkDir()
+	return p.pluginCtx.GetWorkDir()
 }

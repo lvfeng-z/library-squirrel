@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"context"
 	"testing"
 
 	"github.com/lvfeng-z/library-squirrel-sdk/gen"
@@ -31,7 +32,7 @@ func TestProxyCreateStream_ForwardsChildrenBatch(t *testing.T) {
 		childrenBatchChunk("work-X", true, "c-3"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -86,7 +87,7 @@ func TestProxyCreate_BatchModeChildrenBatchViolates(t *testing.T) {
 		childrenBatchChunk("work-X", true, "c-1"),
 	)
 
-	if result, err := proxy.Create("http://x"); err == nil {
+	if result, err := proxy.Create(context.Background(), "http://x"); err == nil {
 		t.Fatalf("批量 mode 出现 children_batch 应按流错误收流，得到结果 %+v", result)
 	}
 }

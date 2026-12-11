@@ -82,7 +82,7 @@ func heartbeatChunk() *gen.CreateChunk {
 func TestProxyCreate_FirstChunkError(t *testing.T) {
 	proxy := newCreateProxy(&gen.CreateChunk{Payload: &gen.CreateChunk_Error{Error: "获取令牌失败"}})
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestProxyCreate_BatchTrailingError(t *testing.T) {
 		&gen.CreateChunk{Payload: &gen.CreateChunk_Error{Error: "部分任务创建失败"}},
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestProxyCreate_StreamTrailingError(t *testing.T) {
 		&gen.CreateChunk{Payload: &gen.CreateChunk_Error{Error: "部分任务创建失败"}},
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestProxyCreate_BatchCleanEnd(t *testing.T) {
 		taskChunk("w-1"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestProxyCreate_RecvErrorReturned(t *testing.T) {
 	}}
 	proxy := NewWorkFetchProxy(&fakeServiceAccessor{client: &transport.GRPCPluginClient{WorkFetch: client}}, "", "")
 
-	if _, err := proxy.Create("http://x"); err == nil {
+	if _, err := proxy.Create(context.Background(), "http://x"); err == nil {
 		t.Fatal("gRPC 层收流错误应原样返回，得到 nil")
 	}
 }
@@ -198,7 +198,7 @@ func TestProxyCreate_HeartbeatBeforeMode(t *testing.T) {
 		taskChunk("w-1"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestProxyCreate_HeartbeatThenError(t *testing.T) {
 		&gen.CreateChunk{Payload: &gen.CreateChunk_Error{Error: "等待期失败"}},
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestProxyCreate_BatchToleratesInterleavedHeartbeat(t *testing.T) {
 		taskChunk("w-2"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -265,7 +265,7 @@ func TestProxyCreate_StreamToleratesInterleavedHeartbeat(t *testing.T) {
 		taskChunk("w-2"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestProxyCreate_BatchTrailingIntent(t *testing.T) {
 		intentChunk(gen.CreateIntentKind_CREATE_INTENT_KIND_TO_PARSE, "已转入解析工作台"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestProxyCreate_StreamTrailingIntent(t *testing.T) {
 		intentChunk(gen.CreateIntentKind_CREATE_INTENT_KIND_CANCELLED, "已取消本次导入"),
 	)
 
-	result, err := proxy.Create("http://x")
+	result, err := proxy.Create(context.Background(), "http://x")
 	if err != nil {
 		t.Fatalf("Create 返回错误: %v", err)
 	}
@@ -353,7 +353,7 @@ func TestProxyCreate_IntentKindInvalid(t *testing.T) {
 		intentChunk(gen.CreateIntentKind_CREATE_INTENT_KIND_UNSPECIFIED, "文案"),
 	)
 
-	if _, err := proxy.Create("http://x"); err == nil {
+	if _, err := proxy.Create(context.Background(), "http://x"); err == nil {
 		t.Fatal("非法意图 kind 应按协议错误返回，得到 nil")
 	}
 }

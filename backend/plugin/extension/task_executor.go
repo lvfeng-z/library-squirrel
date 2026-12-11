@@ -30,12 +30,8 @@ func (e *TaskExecutorImpl) CreateWorkInfo(ctx context.Context, task *domain.Task
 		return nil, err
 	}
 	sdkTask := EntityTaskToSDK(task, workTask)
-	// SDK WorkFetcher 接口的 unary 方法无 ctx 参数；具体代理类型承接调用方 ctx（取消即打断
-	// gRPC 等待），非代理替身（测试）回落接口方法
-	if proxy, ok := handler.(*WorkFetchProxy); ok {
-		return proxy.CreateWorkInfoWithContext(ctx, sdkTask)
-	}
-	return handler.CreateWorkInfo(sdkTask)
+	// ctx 随接口方法直达插件（契约 24）：调用方取消立即打断 gRPC 等待
+	return handler.CreateWorkInfo(ctx, sdkTask)
 }
 
 // Start 开始任务,按 storeRoles 选择性返回 StoreSpec 流集合(含下载型 downloaded 与派生型 derived)与作品信息
@@ -62,10 +58,8 @@ func (e *TaskExecutorImpl) Pause(ctx context.Context, param *sdkdto.TaskResParam
 			"extensionId", extensionId, "error", err)
 		return err
 	}
-	if proxy, ok := handler.(*WorkFetchProxy); ok {
-		return proxy.PauseWithContext(ctx, param)
-	}
-	return handler.Pause(param)
+	// ctx 随接口方法直达插件（契约 24）：调用方取消立即打断 gRPC 等待
+	return handler.Pause(ctx, param)
 }
 
 // Stop 停止任务
@@ -80,10 +74,8 @@ func (e *TaskExecutorImpl) Stop(ctx context.Context, param *sdkdto.TaskResParam)
 			"extensionId", extensionId, "error", err)
 		return err
 	}
-	if proxy, ok := handler.(*WorkFetchProxy); ok {
-		return proxy.StopWithContext(ctx, param)
-	}
-	return handler.Stop(param)
+	// ctx 随接口方法直达插件（契约 24）：调用方取消立即打断 gRPC 等待
+	return handler.Stop(ctx, param)
 }
 
 // Resume 恢复任务:按 TaskResumeParam.StreamOffsets 续传,返回新的 StoreSpec 流集合

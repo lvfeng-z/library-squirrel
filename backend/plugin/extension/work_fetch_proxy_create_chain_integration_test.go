@@ -31,7 +31,7 @@ import (
 // 外部测试包（extension_test）：本包经 task→stickymemory→extension 存在传递依赖，内部测试包
 // 直接 import task 会成环；导出构造器 extension.NewWorkFetchProxy 供此处组装真接收泵。
 // in-process gRPC（bufconn）承载假插件 WorkFetch 流（真 proto 分帧、真 Recv 泵路径），
-// 宿主侧经生产链全程——WorkFetchProxy.CreateWithContext 接收泵 → task.Service.CreateTaskByURL
+// 宿主侧经生产链全程——WorkFetchProxy.Create 接收泵 → task.Service.CreateTaskByURL
 //（路由 + taskRouteAdapter.Invoke + handleCreateTaskStreamWithOutcome）→ 真库断言零残留。
 // 既有桩流单测（task 包 handleCreateTaskStream 直调）未覆盖「泵+真流」接线，本文件补齐；
 // 四形态：

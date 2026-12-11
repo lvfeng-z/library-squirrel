@@ -132,7 +132,7 @@ func TestCreateTaskByURL_MemoryHitRoutesRememberedCandidate(t *testing.T) {
 	mem.hits[entity.DomainTaskURLDisambiguation+"\x1f"+stickymemory.BuildContextKey("pixiv", []string{testFullKeyA, testFullKeyB})] = testFullKeyB
 	// 字典序默认候选是 pub-a：令其一旦被调用即失败，反证路由从记住的 pub-b 起
 	svc, handlerA, handlerB, repo := twoCandidateFixture(t, mem, "pixiv")
-	handlerA.create = func(string) (*sdkdto.TaskCreateResult, error) {
+	handlerA.create = func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return nil, errors.New("非记住候选被调用")
 	}
 
@@ -236,7 +236,7 @@ func TestCreateTaskByURL_RememberFalseWritesNothing(t *testing.T) {
 func TestCreateTaskByURL_ChosenFailureWritesNoMemory(t *testing.T) {
 	mem := newRecordedDisambigMemory()
 	svc, handlerA, _, _ := twoCandidateFixture(t, mem, "pixiv")
-	handlerA.create = func(string) (*sdkdto.TaskCreateResult, error) {
+	handlerA.create = func(_ context.Context, _ string) (*sdkdto.TaskCreateResult, error) {
 		return nil, errors.New("connection refused")
 	}
 

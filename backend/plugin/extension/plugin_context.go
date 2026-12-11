@@ -106,25 +106,48 @@ func NewPluginContext(deps PluginContextDeps) pluginsdkdto.PluginContext {
 }
 
 // --- 插件自存信息（统一 KV）---
+// 带调用上下文的核心方法（小写名）供 HostDeps 适配器透传调用上下文：插件侧放弃等待
+//（超时或取消）时取消信号随本次调用到达存储读写，主程序侧不留孤儿协程；无上下文
+// 方法面（主程序自用，如激活后的配置 schema 漂移扫描）以 Background 为基转发到同一核心
+
+func (pc *pluginContext) getValue(ctx context.Context, key string) (*pluginsdkdto.StorageValue, error) {
+	return pc.storage.GetValue(ctx, pc.pluginInfo.ID, key)
+}
+
+func (pc *pluginContext) setValue(ctx context.Context, key, value string) error {
+	return pc.storage.SetValue(ctx, pc.pluginInfo.ID, key, value, pc.pluginInfo.ConfigSchemaVersion)
+}
+
+func (pc *pluginContext) setValueEncrypted(ctx context.Context, key, value string) error {
+	return pc.storage.SetValueEncrypted(ctx, pc.pluginInfo.ID, key, value, pc.pluginInfo.ConfigSchemaVersion)
+}
+
+func (pc *pluginContext) deleteValue(ctx context.Context, key string) error {
+	return pc.storage.DeleteValue(ctx, pc.pluginInfo.ID, key)
+}
+
+func (pc *pluginContext) getAllValues(ctx context.Context) (map[string]*pluginsdkdto.StorageValue, error) {
+	return pc.storage.GetAllValues(ctx, pc.pluginInfo.ID)
+}
 
 func (pc *pluginContext) GetValue(key string) (*pluginsdkdto.StorageValue, error) {
-	return pc.storage.GetValue(context.Background(), pc.pluginInfo.ID, key)
+	return pc.getValue(context.Background(), key)
 }
 
 func (pc *pluginContext) SetValue(key string, value string) error {
-	return pc.storage.SetValue(context.Background(), pc.pluginInfo.ID, key, value, pc.pluginInfo.ConfigSchemaVersion)
+	return pc.setValue(context.Background(), key, value)
 }
 
 func (pc *pluginContext) SetValueEncrypted(key string, value string) error {
-	return pc.storage.SetValueEncrypted(context.Background(), pc.pluginInfo.ID, key, value, pc.pluginInfo.ConfigSchemaVersion)
+	return pc.setValueEncrypted(context.Background(), key, value)
 }
 
 func (pc *pluginContext) DeleteValue(key string) error {
-	return pc.storage.DeleteValue(context.Background(), pc.pluginInfo.ID, key)
+	return pc.deleteValue(context.Background(), key)
 }
 
 func (pc *pluginContext) GetAllValues() (map[string]*pluginsdkdto.StorageValue, error) {
-	return pc.storage.GetAllValues(context.Background(), pc.pluginInfo.ID)
+	return pc.getAllValues(context.Background())
 }
 
 // --- 用户决策偏好（偏好域）---
@@ -139,15 +162,15 @@ func (pc *pluginContext) preferenceCore() (PluginPreferenceService, error) {
 	return pc.preference, nil
 }
 
-// GetPreference 读偏好：无记录返回 (nil,false,nil) 不报错——无记录是合法状态（用户
-// 已删除或从未写入），调用方据此重新发起问答。出线方向：主仓信封负载（any）序列化
-// 为线级 JSON 文本
-func (pc *pluginContext) GetPreference(key string) (*pluginsdkdto.PreferenceValue, bool, error) {
+// getPreference 带调用上下文的读偏好核心（HostDeps 适配器透传路径）：无记录返回
+// (nil,false,nil) 不报错——无记录是合法状态（用户已删除或从未写入），调用方据此重新
+// 发起问答。出线方向：主仓信封负载（any）序列化为线级 JSON 文本
+func (pc *pluginContext) getPreference(ctx context.Context, key string) (*pluginsdkdto.PreferenceValue, bool, error) {
 	svc, err := pc.preferenceCore()
 	if err != nil {
 		return nil, false, err
 	}
-	v, err := svc.Get(context.Background(), pc.pluginInfo.ID, key)
+	v, err := svc.Get(ctx, pc.pluginInfo.ID, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -170,9 +193,15 @@ func (pc *pluginContext) GetPreference(key string) (*pluginsdkdto.PreferenceValu
 	}, true, nil
 }
 
-// SetPreference 整值覆写。入线方向：线级 JSON 文本经 json.RawMessage 原样字节嵌入
-// 主仓信封（不做解码再编码的往返），非法 JSON 在落库序列化时报错回传插件
-func (pc *pluginContext) SetPreference(key string, value *pluginsdkdto.PreferenceValue) error {
+// GetPreference 读偏好（无上下文方法面，以 Background 为基）
+func (pc *pluginContext) GetPreference(key string) (*pluginsdkdto.PreferenceValue, bool, error) {
+	return pc.getPreference(context.Background(), key)
+}
+
+// setPreference 带调用上下文的整值覆写核心（HostDeps 适配器透传路径）。
+// 入线方向：线级 JSON 文本经 json.RawMessage 原样字节嵌入主仓信封（不做解码再编码
+// 的往返），非法 JSON 在落库序列化时报错回传插件
+func (pc *pluginContext) setPreference(ctx context.Context, key string, value *pluginsdkdto.PreferenceValue) error {
 	svc, err := pc.preferenceCore()
 	if err != nil {
 		return err
@@ -184,7 +213,7 @@ func (pc *pluginContext) SetPreference(key string, value *pluginsdkdto.Preferenc
 	if value.Data != "" {
 		data = json.RawMessage(value.Data)
 	}
-	return svc.Set(context.Background(), pc.pluginInfo.ID, key, &pluginpreference.PreferenceValue{
+	return svc.Set(ctx, pc.pluginInfo.ID, key, &pluginpreference.PreferenceValue{
 		SchemaVersion: int(value.SchemaVersion),
 		Title:         value.Title,
 		Description:   value.Description,
@@ -192,13 +221,24 @@ func (pc *pluginContext) SetPreference(key string, value *pluginsdkdto.Preferenc
 	})
 }
 
-// ListMyPreferences 列本插件全部偏好键（插件自身域）
-func (pc *pluginContext) ListMyPreferences() ([]string, error) {
+// SetPreference 整值覆写（无上下文方法面，以 Background 为基）
+func (pc *pluginContext) SetPreference(key string, value *pluginsdkdto.PreferenceValue) error {
+	return pc.setPreference(context.Background(), key, value)
+}
+
+// listMyPreferences 带调用上下文的列键核心（HostDeps 适配器透传路径）：列本插件全部
+// 偏好键（插件自身域）
+func (pc *pluginContext) listMyPreferences(ctx context.Context) ([]string, error) {
 	svc, err := pc.preferenceCore()
 	if err != nil {
 		return nil, err
 	}
-	return svc.ListKeys(context.Background(), pc.pluginInfo.ID)
+	return svc.ListKeys(ctx, pc.pluginInfo.ID)
+}
+
+// ListMyPreferences 列本插件全部偏好键（无上下文方法面，以 Background 为基）
+func (pc *pluginContext) ListMyPreferences() ([]string, error) {
+	return pc.listMyPreferences(context.Background())
 }
 
 // --- 代理解析 ---
@@ -215,8 +255,15 @@ func (pc *pluginContext) ResolveProxy(explicitURL, requestURL string) (string, s
 
 // --- 任务 ---
 
+// createTask 带调用上下文的建任务核心（HostDeps 适配器透传路径）：任务创建流的
+// 落库链随调用上下文取消而中止（未收批任务由既有回滚收口）
+func (pc *pluginContext) createTask(ctx context.Context, url string) (*pluginsdkdto.CreateTaskResult, error) {
+	return pc.taskCreate.CreateTaskByURL(ctx, url)
+}
+
+// CreateTask 向主程序提交 URL 创建任务（无上下文方法面，以 Background 为基）
 func (pc *pluginContext) CreateTask(url string) (*pluginsdkdto.CreateTaskResult, error) {
-	return pc.taskCreate.CreateTaskByURL(context.Background(), url)
+	return pc.createTask(context.Background(), url)
 }
 
 func (pc *pluginContext) PublishToFrontend(topic string, data []byte) error {
@@ -251,7 +298,9 @@ func (pc *pluginContext) UnsubscribeFrontend(topic string) error {
 
 // --- 库查询（Tier 1 只读）---
 // 逐方法记录调用方插件与端点（诊断级使用线索，随日志轮转留存），委托共享查询核心。
-// 未注入查询核心时以 Unimplemented 语义码拒绝（对应宿主不注册 LibraryQuery 服务的形态）
+// 未注入查询核心时以 Unimplemented 语义码拒绝（对应宿主不注册 LibraryQuery 服务的形态）。
+// 带调用上下文的核心方法（小写名）供 HostDeps 适配器透传调用上下文：插件侧放弃等待
+//（超时或取消）时库内只读查询随之取消；无上下文方法面以 Background 为基转发到同一核心
 
 // queryCore 取库查询核心，未注入时返回 Unimplemented
 func (pc *pluginContext) queryCore() (*libraryQueryProvider, error) {
@@ -261,193 +310,277 @@ func (pc *pluginContext) queryCore() (*libraryQueryProvider, error) {
 	return pc.query, nil
 }
 
-func (pc *pluginContext) GetWorkById(workId int64) (*pluginsdkdto.WorkWithSite, error) {
+func (pc *pluginContext) getWorkById(ctx context.Context, workId int64) (*pluginsdkdto.WorkWithSite, error) {
 	pc.scopedLogger.Infof("库查询 GetWorkById(workId=%d)", workId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getWorkById(context.Background(), workId)
+	return core.getWorkById(ctx, workId)
 }
 
-func (pc *pluginContext) GetWorkBySiteKey(siteKey string, siteWorkId string) (*pluginsdkdto.WorkWithSite, error) {
+func (pc *pluginContext) GetWorkById(workId int64) (*pluginsdkdto.WorkWithSite, error) {
+	return pc.getWorkById(context.Background(), workId)
+}
+
+func (pc *pluginContext) getWorkBySiteKey(ctx context.Context, siteKey string, siteWorkId string) (*pluginsdkdto.WorkWithSite, error) {
 	pc.scopedLogger.Infof("库查询 GetWorkBySiteKey(siteKey=%s, siteWorkId=%s)", siteKey, siteWorkId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getWorkBySiteKey(context.Background(), siteKey, siteWorkId)
+	return core.getWorkBySiteKey(ctx, siteKey, siteWorkId)
 }
 
-func (pc *pluginContext) QueryWorks(req *pluginsdkdto.QueryWorksRequest) (*pluginsdkdto.QueryWorksResponse, error) {
+func (pc *pluginContext) GetWorkBySiteKey(siteKey string, siteWorkId string) (*pluginsdkdto.WorkWithSite, error) {
+	return pc.getWorkBySiteKey(context.Background(), siteKey, siteWorkId)
+}
+
+func (pc *pluginContext) queryWorks(ctx context.Context, req *pluginsdkdto.QueryWorksRequest) (*pluginsdkdto.QueryWorksResponse, error) {
 	pc.scopedLogger.Infof("库查询 QueryWorks(siteKey=%s, page=%d, pageSize=%d)", req.SiteKey, req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.queryWorks(context.Background(), req)
+	return core.queryWorks(ctx, req)
 }
 
-func (pc *pluginContext) ListResourcesByWorkId(workId int64) (*pluginsdkdto.ListResourcesByWorkIdResponse, error) {
+func (pc *pluginContext) QueryWorks(req *pluginsdkdto.QueryWorksRequest) (*pluginsdkdto.QueryWorksResponse, error) {
+	return pc.queryWorks(context.Background(), req)
+}
+
+func (pc *pluginContext) listResourcesByWorkId(ctx context.Context, workId int64) (*pluginsdkdto.ListResourcesByWorkIdResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListResourcesByWorkId(workId=%d)", workId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listResourcesByWorkId(context.Background(), workId)
+	return core.listResourcesByWorkId(ctx, workId)
 }
 
-func (pc *pluginContext) GetLocalAuthorById(localAuthorId int64) (*pluginsdkdto.LocalAuthorDTO, error) {
+func (pc *pluginContext) ListResourcesByWorkId(workId int64) (*pluginsdkdto.ListResourcesByWorkIdResponse, error) {
+	return pc.listResourcesByWorkId(context.Background(), workId)
+}
+
+func (pc *pluginContext) getLocalAuthorById(ctx context.Context, localAuthorId int64) (*pluginsdkdto.LocalAuthorDTO, error) {
 	pc.scopedLogger.Infof("库查询 GetLocalAuthorById(localAuthorId=%d)", localAuthorId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getLocalAuthorById(context.Background(), localAuthorId)
+	return core.getLocalAuthorById(ctx, localAuthorId)
 }
 
-func (pc *pluginContext) QueryLocalAuthors(req *pluginsdkdto.QueryLocalAuthorsRequest) (*pluginsdkdto.QueryLocalAuthorsResponse, error) {
+func (pc *pluginContext) GetLocalAuthorById(localAuthorId int64) (*pluginsdkdto.LocalAuthorDTO, error) {
+	return pc.getLocalAuthorById(context.Background(), localAuthorId)
+}
+
+func (pc *pluginContext) queryLocalAuthors(ctx context.Context, req *pluginsdkdto.QueryLocalAuthorsRequest) (*pluginsdkdto.QueryLocalAuthorsResponse, error) {
 	pc.scopedLogger.Infof("库查询 QueryLocalAuthors(page=%d, pageSize=%d)", req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.queryLocalAuthors(context.Background(), req)
+	return core.queryLocalAuthors(ctx, req)
 }
 
-func (pc *pluginContext) GetSiteAuthorBySiteKey(siteKey string, siteAuthorId string) (*pluginsdkdto.SiteAuthorInfo, error) {
+func (pc *pluginContext) QueryLocalAuthors(req *pluginsdkdto.QueryLocalAuthorsRequest) (*pluginsdkdto.QueryLocalAuthorsResponse, error) {
+	return pc.queryLocalAuthors(context.Background(), req)
+}
+
+func (pc *pluginContext) getSiteAuthorBySiteKey(ctx context.Context, siteKey string, siteAuthorId string) (*pluginsdkdto.SiteAuthorInfo, error) {
 	pc.scopedLogger.Infof("库查询 GetSiteAuthorBySiteKey(siteKey=%s, siteAuthorId=%s)", siteKey, siteAuthorId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getSiteAuthorBySiteKey(context.Background(), siteKey, siteAuthorId)
+	return core.getSiteAuthorBySiteKey(ctx, siteKey, siteAuthorId)
 }
 
-func (pc *pluginContext) QuerySiteAuthors(req *pluginsdkdto.QuerySiteAuthorsRequest) (*pluginsdkdto.QuerySiteAuthorsResponse, error) {
+func (pc *pluginContext) GetSiteAuthorBySiteKey(siteKey string, siteAuthorId string) (*pluginsdkdto.SiteAuthorInfo, error) {
+	return pc.getSiteAuthorBySiteKey(context.Background(), siteKey, siteAuthorId)
+}
+
+func (pc *pluginContext) querySiteAuthors(ctx context.Context, req *pluginsdkdto.QuerySiteAuthorsRequest) (*pluginsdkdto.QuerySiteAuthorsResponse, error) {
 	pc.scopedLogger.Infof("库查询 QuerySiteAuthors(siteKey=%s, page=%d, pageSize=%d)", req.SiteKey, req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.querySiteAuthors(context.Background(), req)
+	return core.querySiteAuthors(ctx, req)
 }
 
-func (pc *pluginContext) ListAuthorsByWorkId(workId int64) (*pluginsdkdto.ListAuthorsByWorkIdResponse, error) {
+func (pc *pluginContext) QuerySiteAuthors(req *pluginsdkdto.QuerySiteAuthorsRequest) (*pluginsdkdto.QuerySiteAuthorsResponse, error) {
+	return pc.querySiteAuthors(context.Background(), req)
+}
+
+func (pc *pluginContext) listAuthorsByWorkId(ctx context.Context, workId int64) (*pluginsdkdto.ListAuthorsByWorkIdResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListAuthorsByWorkId(workId=%d)", workId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listAuthorsByWorkId(context.Background(), workId)
+	return core.listAuthorsByWorkId(ctx, workId)
 }
 
-func (pc *pluginContext) GetLocalTagById(localTagId int64) (*pluginsdkdto.LocalTagDTO, error) {
+func (pc *pluginContext) ListAuthorsByWorkId(workId int64) (*pluginsdkdto.ListAuthorsByWorkIdResponse, error) {
+	return pc.listAuthorsByWorkId(context.Background(), workId)
+}
+
+func (pc *pluginContext) getLocalTagById(ctx context.Context, localTagId int64) (*pluginsdkdto.LocalTagDTO, error) {
 	pc.scopedLogger.Infof("库查询 GetLocalTagById(localTagId=%d)", localTagId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getLocalTagById(context.Background(), localTagId)
+	return core.getLocalTagById(ctx, localTagId)
 }
 
-func (pc *pluginContext) QueryLocalTags(req *pluginsdkdto.QueryLocalTagsRequest) (*pluginsdkdto.QueryLocalTagsResponse, error) {
+func (pc *pluginContext) GetLocalTagById(localTagId int64) (*pluginsdkdto.LocalTagDTO, error) {
+	return pc.getLocalTagById(context.Background(), localTagId)
+}
+
+func (pc *pluginContext) queryLocalTags(ctx context.Context, req *pluginsdkdto.QueryLocalTagsRequest) (*pluginsdkdto.QueryLocalTagsResponse, error) {
 	pc.scopedLogger.Infof("库查询 QueryLocalTags(page=%d, pageSize=%d)", req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.queryLocalTags(context.Background(), req)
+	return core.queryLocalTags(ctx, req)
 }
 
-func (pc *pluginContext) GetSiteTagBySiteKey(siteKey string, siteTagId string) (*pluginsdkdto.SiteTagInfo, error) {
+func (pc *pluginContext) QueryLocalTags(req *pluginsdkdto.QueryLocalTagsRequest) (*pluginsdkdto.QueryLocalTagsResponse, error) {
+	return pc.queryLocalTags(context.Background(), req)
+}
+
+func (pc *pluginContext) getSiteTagBySiteKey(ctx context.Context, siteKey string, siteTagId string) (*pluginsdkdto.SiteTagInfo, error) {
 	pc.scopedLogger.Infof("库查询 GetSiteTagBySiteKey(siteKey=%s, siteTagId=%s)", siteKey, siteTagId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getSiteTagBySiteKey(context.Background(), siteKey, siteTagId)
+	return core.getSiteTagBySiteKey(ctx, siteKey, siteTagId)
 }
 
-func (pc *pluginContext) QuerySiteTags(req *pluginsdkdto.QuerySiteTagsRequest) (*pluginsdkdto.QuerySiteTagsResponse, error) {
+func (pc *pluginContext) GetSiteTagBySiteKey(siteKey string, siteTagId string) (*pluginsdkdto.SiteTagInfo, error) {
+	return pc.getSiteTagBySiteKey(context.Background(), siteKey, siteTagId)
+}
+
+func (pc *pluginContext) querySiteTags(ctx context.Context, req *pluginsdkdto.QuerySiteTagsRequest) (*pluginsdkdto.QuerySiteTagsResponse, error) {
 	pc.scopedLogger.Infof("库查询 QuerySiteTags(siteKey=%s, page=%d, pageSize=%d)", req.SiteKey, req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.querySiteTags(context.Background(), req)
+	return core.querySiteTags(ctx, req)
 }
 
-func (pc *pluginContext) ListTagsByWorkId(workId int64) (*pluginsdkdto.ListTagsByWorkIdResponse, error) {
+func (pc *pluginContext) QuerySiteTags(req *pluginsdkdto.QuerySiteTagsRequest) (*pluginsdkdto.QuerySiteTagsResponse, error) {
+	return pc.querySiteTags(context.Background(), req)
+}
+
+func (pc *pluginContext) listTagsByWorkId(ctx context.Context, workId int64) (*pluginsdkdto.ListTagsByWorkIdResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListTagsByWorkId(workId=%d)", workId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listTagsByWorkId(context.Background(), workId)
+	return core.listTagsByWorkId(ctx, workId)
 }
 
-func (pc *pluginContext) GetWorkSetById(workSetId int64) (*pluginsdkdto.WorkSetDTO, error) {
+func (pc *pluginContext) ListTagsByWorkId(workId int64) (*pluginsdkdto.ListTagsByWorkIdResponse, error) {
+	return pc.listTagsByWorkId(context.Background(), workId)
+}
+
+func (pc *pluginContext) getWorkSetById(ctx context.Context, workSetId int64) (*pluginsdkdto.WorkSetDTO, error) {
 	pc.scopedLogger.Infof("库查询 GetWorkSetById(workSetId=%d)", workSetId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getWorkSetById(context.Background(), workSetId)
+	return core.getWorkSetById(ctx, workSetId)
 }
 
-func (pc *pluginContext) GetWorkSetBySiteKey(siteKey string, siteWorkSetId string) (*pluginsdkdto.WorkSetDTO, error) {
+func (pc *pluginContext) GetWorkSetById(workSetId int64) (*pluginsdkdto.WorkSetDTO, error) {
+	return pc.getWorkSetById(context.Background(), workSetId)
+}
+
+func (pc *pluginContext) getWorkSetBySiteKey(ctx context.Context, siteKey string, siteWorkSetId string) (*pluginsdkdto.WorkSetDTO, error) {
 	pc.scopedLogger.Infof("库查询 GetWorkSetBySiteKey(siteKey=%s, siteWorkSetId=%s)", siteKey, siteWorkSetId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.getWorkSetBySiteKey(context.Background(), siteKey, siteWorkSetId)
+	return core.getWorkSetBySiteKey(ctx, siteKey, siteWorkSetId)
 }
 
-func (pc *pluginContext) ListWorkSetsByWorkId(workId int64) (*pluginsdkdto.ListWorkSetsByWorkIdResponse, error) {
+func (pc *pluginContext) GetWorkSetBySiteKey(siteKey string, siteWorkSetId string) (*pluginsdkdto.WorkSetDTO, error) {
+	return pc.getWorkSetBySiteKey(context.Background(), siteKey, siteWorkSetId)
+}
+
+func (pc *pluginContext) listWorkSetsByWorkId(ctx context.Context, workId int64) (*pluginsdkdto.ListWorkSetsByWorkIdResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListWorkSetsByWorkId(workId=%d)", workId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listWorkSetsByWorkId(context.Background(), workId)
+	return core.listWorkSetsByWorkId(ctx, workId)
 }
 
-func (pc *pluginContext) ListParentWorkSets(workSetId int64) (*pluginsdkdto.ListParentWorkSetsResponse, error) {
+func (pc *pluginContext) ListWorkSetsByWorkId(workId int64) (*pluginsdkdto.ListWorkSetsByWorkIdResponse, error) {
+	return pc.listWorkSetsByWorkId(context.Background(), workId)
+}
+
+func (pc *pluginContext) listParentWorkSets(ctx context.Context, workSetId int64) (*pluginsdkdto.ListParentWorkSetsResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListParentWorkSets(workSetId=%d)", workSetId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listParentWorkSets(context.Background(), workSetId)
+	return core.listParentWorkSets(ctx, workSetId)
 }
 
-func (pc *pluginContext) ListChildWorkSets(workSetId int64) (*pluginsdkdto.ListChildWorkSetsResponse, error) {
+func (pc *pluginContext) ListParentWorkSets(workSetId int64) (*pluginsdkdto.ListParentWorkSetsResponse, error) {
+	return pc.listParentWorkSets(context.Background(), workSetId)
+}
+
+func (pc *pluginContext) listChildWorkSets(ctx context.Context, workSetId int64) (*pluginsdkdto.ListChildWorkSetsResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListChildWorkSets(workSetId=%d)", workSetId)
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listChildWorkSets(context.Background(), workSetId)
+	return core.listChildWorkSets(ctx, workSetId)
 }
 
-func (pc *pluginContext) QueryLocalWorkSets(req *pluginsdkdto.QueryLocalWorkSetsRequest) (*pluginsdkdto.QueryLocalWorkSetsResponse, error) {
+func (pc *pluginContext) ListChildWorkSets(workSetId int64) (*pluginsdkdto.ListChildWorkSetsResponse, error) {
+	return pc.listChildWorkSets(context.Background(), workSetId)
+}
+
+func (pc *pluginContext) queryLocalWorkSets(ctx context.Context, req *pluginsdkdto.QueryLocalWorkSetsRequest) (*pluginsdkdto.QueryLocalWorkSetsResponse, error) {
 	pc.scopedLogger.Infof("库查询 QueryLocalWorkSets(page=%d, pageSize=%d)", req.GetPage().GetPage(), req.GetPage().GetPageSize())
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.queryLocalWorkSets(context.Background(), req)
+	return core.queryLocalWorkSets(ctx, req)
 }
 
-func (pc *pluginContext) ListSites() (*pluginsdkdto.ListSitesResponse, error) {
+func (pc *pluginContext) QueryLocalWorkSets(req *pluginsdkdto.QueryLocalWorkSetsRequest) (*pluginsdkdto.QueryLocalWorkSetsResponse, error) {
+	return pc.queryLocalWorkSets(context.Background(), req)
+}
+
+func (pc *pluginContext) listSites(ctx context.Context) (*pluginsdkdto.ListSitesResponse, error) {
 	pc.scopedLogger.Infof("库查询 ListSites()")
 	core, err := pc.queryCore()
 	if err != nil {
 		return nil, err
 	}
-	return core.listSites(context.Background())
+	return core.listSites(ctx)
+}
+
+func (pc *pluginContext) ListSites() (*pluginsdkdto.ListSitesResponse, error) {
+	return pc.listSites(context.Background())
 }
 
 func (pc *pluginContext) ListResourceTypes() (*pluginsdkdto.ListResourceTypesResponse, error) {

@@ -13,10 +13,11 @@ import (
 )
 
 // TestValidateContractVersion 契约版本协商矩阵：currentContractVersion 跟随 SDK
-// transport.ContractVersion，minSupportedContractVersion=20（库内作品集名全集分页查询的
-// 破坏性分界——LibraryQuery 线级新增 `QueryLocalWorkSets` RPC（集名互证索引用），经裁定
-// 兼容矩阵按硬边界收紧、不留 19-20 混装载状态，变更叙述见 SDK 契约版本史
-// transport.ContractHistory 第 20 条），未声明（=0）视作低于 minSupported 拒载。
+// transport.ContractVersion，minSupportedContractVersion=24（取消信号送进插件处理器：
+// SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参，接口签名更换属源码级
+// 破坏——经裁定立硬边界、不留 20-23 混装载状态，与第 9、10、12 代和第 19、20 代同派，
+// 变更叙述见 SDK 契约版本史 transport.ContractHistory 第 24 条），未声明（=0）视作低于
+// minSupported 拒载。
 func TestValidateContractVersion(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -45,16 +46,15 @@ func TestValidateContractVersion(t *testing.T) {
 	}
 }
 
-// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 23（作品集声明面开放
-// 站点侧元数据：TaskWorkSetDTO 五个可选字段 siteAuthorId/siteWorkSetDescription/
-// siteUploadTime/siteUpdateTime/coverSiteWorkId），主程序最低支持版本 20（破坏性分界
-// 保持：v19 及以下插件包拒载），任一侧升版须同步更新本基线
+// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 24（取消信号送进插件
+// 处理器：SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参，源码级破坏），
+// 主程序最低支持版本 24（硬边界保持：v23 及以下插件包拒载），任一侧升版须同步更新本基线
 func TestContractVersionBaseline(t *testing.T) {
-	if pluginsdktransport.ContractVersion != 23 {
-		t.Errorf("SDK 当前契约版本 = %d, 期望 23", pluginsdktransport.ContractVersion)
+	if pluginsdktransport.ContractVersion != 24 {
+		t.Errorf("SDK 当前契约版本 = %d, 期望 24", pluginsdktransport.ContractVersion)
 	}
-	if minSupportedContractVersion != 20 {
-		t.Errorf("最低支持契约版本 = %d, 期望 20", minSupportedContractVersion)
+	if minSupportedContractVersion != 24 {
+		t.Errorf("最低支持契约版本 = %d, 期望 24", minSupportedContractVersion)
 	}
 }
 
