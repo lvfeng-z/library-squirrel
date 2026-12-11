@@ -210,7 +210,7 @@ type MyWorkFetcher struct{}
 
 ### 契约版本协商
 
-`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 23，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:42`）与 `minSupportedContractVersion`（当前 20，`backend/plugin/extension/loader.go:49`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
+`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 24，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:45`）与 `minSupportedContractVersion`（当前 24，`backend/plugin/extension/loader.go:53`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
 
 **校验**（安装期预检 + 加载期终检，硬拒绝 + 清晰提示）：
 - 插件 `contractVersion` > 主程序 `current` → 插件太新，拒（提示升级主程序）。
@@ -447,6 +447,40 @@ func main() {
 - 任务历史不在查询面（任务域刚完成表拆分、查询语义未稳定，留待需求）。
 - 库查询是 Tier 1 只读面：写库数据接口（Tier 2）未开放——仅有准入判据无实现；作品及周边数据的写入走任务管线声明面（`WorkResponse` 周边 DTO，统一矩阵见 6.1「作品及周边数据写面契约」），不经库查询面。host→插件事件推送方向留位未做，不得在插件中假设可用。
 
+### 5.2 调用超时与取消
+
+主程序与插件之间每个 RPC 调用的「等多久没有回应就算失败、放弃等待之后对方怎么办」，集中定义在 SDK `liveness` 包（`liveness/timeout_policy.go`：八类时限 + 两张按 gRPC 方法全名的归类表，覆盖两个方向全部 53 个调用）。**插件作者两侧都不用自己写超时代码**，但要知道两侧的行为边界。
+
+**插件 → 主程序（本节全部 `PluginContext` 方法）**：SDK 在插件回拨主程序的连接上挂了一个一问一答式调用的拦截器（`liveness.HostDialOptions()`，生产接线点＝`transport/plugin_server.go` 激活处理器里对宿主服务的拨号），按归类表自动给每次调用套默认时限——`PluginContext` 的方法签名不变，插件作者无感知。拦截器规则三条：
+
+1. 只管 SDK 自己定义的服务（方法全名以 `/plugins.` 开头）；go-plugin 自身的内部服务在另一包下，不受影响。
+2. 到归类表查时限；表里写「不设」的不动，**表外方法（未归类的新调用）同样不动**——新增 RPC 调用必须先进归类表，否则 SDK 守卫用例失败（这是「时限从哪来看不出来」的补偿闸门，新增调用不归类＝测试期被拦）。
+3. 调用方上下文已带更早的截止时间则尊重调用方（只收紧、不放宽）。
+
+与插件作者相关的类别与时限（生产取值，定义与理由见 `liveness/timeout_policy.go` 注释）：
+
+| 类别 | 时限 | 覆盖 |
+| --- | --- | --- |
+| 快速查询与配置 | 10 秒 | 设置读写、偏好、库查询、取插件根目录、推消息与退订（34 个） |
+| 前置决议 | 1 秒 | 代理解析（失败即降级，见 7.1） |
+| 日志上报 | 1 秒，失败后 5 秒冷却 | 每条日志一次调用 |
+| 建任务 | 不设 | `CreateTask`——同步覆盖本地导入工作台整条创建流（实测 310 秒到 38 分钟），判活由主程序侧任务创建流的空闲窗承担 |
+| 订阅前端事件 | 不设 | `SubscribeFrontend` 长连接，由退订或取消结束 |
+
+- **日志冷却语义**：主程序无响应时第一条日志 1 秒内返回；失败后 5 秒冷却期内的日志调用**立即返回并丢弃**（不再发请求），期满后下一次调用恢复正常发送。日志上报失败不写错误输出——发布版没有控制台，超时即丢（不拖住插件）。
+- **超时错误的形态**：gRPC `DeadlineExceeded`。应作为「宿主未按时应答」处理（降级 / 报错给用户），不要无限重试。
+
+**主程序 → 插件（你实现的处理器）**：主程序侧逐调用点套时限（不挂拦截器），与插件作者相关的取值：
+
+- **激活 30 秒**：`WithActivate` 回调里的初始化挂死时，主程序按时终止插件进程，「插件」页提示「插件激活超时（30 秒内未完成初始化），插件进程已终止」——激活回调里别做分钟级的重活。
+- 生成作品信息、重试、暂停、停止、查原站顺序、查父集关系、站点浏览器打开与关闭：同为 30 秒（有业务等待类）。
+- 关停与设置变更通知：5 秒、尽力而为（超时不算失败、放弃即可）。
+- 任务创建流、开始、续传、作者拉取流：不设总时限，按空闲窗判活（两次收到数据间隔 60 秒超窗即判无响应；等待期心跳保活见 6.1「流等待期心跳」）。
+
+**取消信号（ctx 语义，契约 24 起）**：宿主放弃等待（超时或主动取消）时，取消信号随本次调用到达插件——`WorkFetcher` 的 `Create`/`CreateWorkInfo`/`Retry`/`Pause`/`Stop` 与 `HeartbeatCreateFetcher.CreateWithHeartbeat` 各以 `context.Context` 为首参（`Start`/`Resume` 原本即带），SDK 服务端把调用上下文透传给处理器。**长流程等待点应监听 ctx 并尽快收尾返回**（`select` / `ctx.Done()`；先例＝本地导入任务创建流里的文件核对循环）。反方向同理：插件调 `PluginContext` 超时放弃后，主程序处理器侧为这次调用干的活也随调用上下文取消——两边都不留「对方已放弃、我还在跑」的孤儿工作。
+
+时限数值与类别的唯一源是 `liveness/timeout_policy.go`（全部时长经包级变量持有，测试可整体缩短注入）。
+
 ## 六、扩展点
 
 ### 6.1 WorkFetcher（清单声明 · 激活期派生注册）
@@ -455,15 +489,17 @@ func main() {
 
 ```go
 type WorkFetcher interface {
-    Create(url string) (*TaskCreateResult, error)
-    CreateWorkInfo(task *TaskDTO) (*WorkResponse, error)
+    Create(ctx context.Context, url string) (*TaskCreateResult, error)
+    CreateWorkInfo(ctx context.Context, task *TaskDTO) (*WorkResponse, error)
     Start(ctx context.Context, task *TaskDTO, storeRoles []string) ([]*StoreSpec, *WorkResponse, error)
-    Retry(task *TaskDTO) (*WorkResponse, error)
-    Pause(param *TaskResParam) error
-    Stop(param *TaskResParam) error
+    Retry(ctx context.Context, task *TaskDTO) (*WorkResponse, error)
+    Pause(ctx context.Context, param *TaskResParam) error
+    Stop(ctx context.Context, param *TaskResParam) error
     Resume(ctx context.Context, param *TaskResumeParam) ([]*StoreSpec, *WorkResponse, error)
 }
 ```
+
+> 契约 24 起 `Create`/`CreateWorkInfo`/`Retry`/`Pause`/`Stop` 均以 `context.Context` 为首参（`Start`/`Resume` 原本即带）——ctx 为调用上下文，宿主放弃等待（超时或主动取消）时随之取消，长流程等待点应监听并尽快收尾（两侧时限与取消的完整说明见 5.2「调用超时与取消」）。
 
 - `Create`:解析 URL,返回任务信息。返回值用 `sdkdto.BatchResult(...)` 或 `sdkdto.StreamResult(...)` 构造(批量/流式)。可在响应中声明 `InvolvedRoles`(任务涉及的 store_type 集合,见下「创建期声明涉及板块」)。
 - `CreateWorkInfo`:抓取作品元数据(标题/作者/标签等)。
@@ -571,7 +607,7 @@ type StoreSpec struct {
 
 两条接入通道：
 
-- **`Create`（可选接口）**：`Create` 签名无 ctx，故经可选接口接入——在 `WorkFetcher` 之外实现 `dto.HeartbeatCreateFetcher`（`dto/work_fetch.go`：在 `WorkFetcher` 之上加 `CreateWithHeartbeat(url string, reporter dto.HeartbeatReporter)`），SDK 服务端调用它时把上报器传入。未实现该接口的插件照旧走 `Create`，行为零变化。
+- **`Create`（可选接口）**：`Create` 的长等待点要同时上报心跳时，经可选接口接入——在 `WorkFetcher` 之外实现 `dto.HeartbeatCreateFetcher`（`dto/work_fetch.go`：在 `WorkFetcher` 之上加 `CreateWithHeartbeat(ctx context.Context, url string, reporter dto.HeartbeatReporter)`，ctx 首参语义同 `Create`〔契约 24 随主接口同步加〕），SDK 服务端调用它时把上报器传入。未实现该接口的插件照旧走 `Create`，行为零变化。
 - **`Start`/`Resume`（ctx 取用）**：两者 handler 签名已带 ctx，上报器经 ctx 注入，插件在 handler 内调 `dto.HeartbeatFromContext(ctx)` 取用（`dto/heartbeat.go`；未注入路径返回空实现 `dto.NoopHeartbeat`，无需判空）。接入粒度＝每次 RPC 调用，上报器随调用到达、按流程独立，同插件并发多条流互不干扰。
 
 上报器（`dto.HeartbeatReporter`，方法 `Heartbeat()`）的要点：
@@ -614,12 +650,12 @@ type StoreSpec struct {
 
 #### CreateWorkInfo 与作品元数据落库
 
-`Create` 产出的作品元数据**不直接入库**,而是先序列化进 `TaskCreateResponse.PluginData`(字符串),由主程序存入 task 记录;后续主程序调用 `CreateWorkInfo(task)` 反序列化 `PluginData` 并构建 `WorkResponse` 返回——**这是元数据落库的唯一入口**。数据流:
+`Create` 产出的作品元数据**不直接入库**,而是先序列化进 `TaskCreateResponse.PluginData`(字符串),由主程序存入 task 记录;后续主程序调用 `CreateWorkInfo(ctx, task)` 反序列化 `PluginData` 并构建 `WorkResponse` 返回——**这是元数据落库的唯一入口**。数据流:
 
 ```
 Create → PluginData(含 SiteAuthors/SiteTags/UnifiedWorkInfo)序列化
        → 主程序存 task.PluginData
-CreateWorkInfo(task) → 反序列化 task.PluginData
+CreateWorkInfo(ctx, task) → 反序列化 task.PluginData
                      → 构建 WorkResponse(TaskSiteAuthorDTO/TaskSiteTagDTO)
                      → 主程序写 work/author/tag 表
 ```
@@ -919,7 +955,7 @@ client.ImportCookies(cookies)
 **未登录引导模式**（推荐）：`Create` 检测未登录时，异步弹登录窗 + 返回"请扫码后重试"错误，主程序提示用户；用户登录后重新 Create。避免阻塞主线程等登录。
 
 ```go
-func (h *Handler) Create(url string) (*sdkdto.TaskCreateResult, error) {
+func (h *Handler) Create(ctx context.Context, url string) (*sdkdto.TaskCreateResult, error) {
     if !h.loggedIn() {
         h.autoLoginAsync()   // 异步弹登录窗（CAS 去重，避免重复弹）
         return nil, errors.New("未登录，请完成登录后重试（登录窗口已弹出）")
