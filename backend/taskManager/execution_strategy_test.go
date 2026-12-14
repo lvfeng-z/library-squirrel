@@ -358,6 +358,124 @@ func TestSoftPauseDrainCompletionLandsPaused(t *testing.T) {
 	t.Fatalf("暂停终态应落盘 Paused: %+v ok=%v", u, ok)
 }
 
+// drainHoldStrategy 可排空阶段策略:软暂停广播到达后继续排空(阻塞至测试放行),排空完成或
+// 被强制取消(超时兜底/停止)时返回且不上报终态——模拟在途数据块落盘耗时,供 drain 兜底与
+// 执行轮次交接的时序测试控制
+type drainHoldStrategy struct {
+	mu        sync.Mutex
+	execs     int
+	roundCtxs []context.Context // 各执行轮次的 runCtx(进入 Execute 时在 actor goroutine 内捕获)
+	entered   chan struct{}     // 每次 Execute 进入(缓冲,多次执行累计可收)
+	draining  chan struct{}     // 每次进入排空段(收到软暂停广播)(缓冲)
+	drainDone chan struct{}     // 排空完成放行(缓冲,测试逐轮投递)
+}
+
+func (s *drainHoldStrategy) Execute(h StrategyHandle) {
+	h.MarkDrainPhase(true)
+	ctx := h.RunCtx()
+	s.mu.Lock()
+	s.execs++
+	s.roundCtxs = append(s.roundCtxs, ctx)
+	s.mu.Unlock()
+	s.entered <- struct{}{}
+	select {
+	case <-h.SoftPauseSignal():
+		s.draining <- struct{}{}
+		// 排空在途数据块(时长由测试控制),完成后收尾返回
+		select {
+		case <-s.drainDone:
+		case <-ctx.Done():
+			// 排空中被强制取消(超时兜底/停止):放弃在途,交控制面接管
+		}
+	case <-ctx.Done():
+		// 广播窗口外的取消:不上报终态,交控制面接管
+	}
+}
+
+func (s *drainHoldStrategy) execCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.execs
+}
+
+// lastRoundCtx 最近一次执行轮次的 runCtx(其 Err 并发安全,测试 goroutine 可直接断言)
+func (s *drainHoldStrategy) lastRoundCtx() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.roundCtxs) == 0 {
+		return nil
+	}
+	return s.roundCtxs[len(s.roundCtxs)-1]
+}
+
+// TestForceCancelDrainStuck_LateCallbackSparesResumedRound 旧轮超时回调跨越执行轮次的隔离:
+// 第一轮软暂停的兜底回调被捕获挂起,任务恢复进入第二轮并同样软暂停排空后才释放——回调只取消
+// 创建它时捕获的第一轮取消函数,第二轮执行上下文保持有效(读当前共享状态的回调此刻会误取消
+// 第二轮 runCtx);第二轮排空照常完成后落 Paused
+func TestForceCancelDrainStuck_LateCallbackSparesResumedRound(t *testing.T) {
+	callbacks, restore := overrideDrainTimerStart()
+	defer restore()
+
+	repo := newFakeBuiltinRepo(newBuiltinTask(1, "demo"))
+	strat := &drainHoldStrategy{
+		entered:   make(chan struct{}, 4),
+		draining:  make(chan struct{}, 4),
+		drainDone: make(chan struct{}, 4),
+	}
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"demo": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	if err := mgr.StartTaskTrees(context.Background(), []int64{1}); err != nil {
+		t.Fatalf("启动失败: %v", err)
+	}
+	<-strat.entered
+	waitState(t, mgr, 1, TaskStateProcessing, 3*time.Second)
+
+	// 第一轮暂停:软暂停广播、兜底回调被捕获挂起;排空完成后落 Paused
+	pauseDone := make(chan error, 1)
+	go func() { pauseDone <- mgr.PauseTaskTrees(context.Background(), []int64{1}) }()
+	oldCallback := <-callbacks
+	<-strat.draining
+	strat.drainDone <- struct{}{}
+	if err := <-pauseDone; err != nil {
+		t.Fatalf("第一轮暂停失败: %v", err)
+	}
+	waitState(t, mgr, 1, TaskStatePaused, 3*time.Second)
+
+	// 恢复:第二轮执行(新 runCtx),同样进入软暂停排空
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{1}); err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	<-strat.entered
+	waitState(t, mgr, 1, TaskStateProcessing, 3*time.Second)
+	pause2Done := make(chan error, 1)
+	go func() { pause2Done <- mgr.PauseTaskTrees(context.Background(), []int64{1}) }()
+	<-strat.draining // 第二轮广播已发、策略已进入排空段
+
+	// 此刻释放第一轮的挂起回调(晚于恢复):只取消第一轮 ctx,第二轮执行上下文仍有效
+	oldCallback()
+	if strat.lastRoundCtx().Err() != nil {
+		t.Fatal("旧轮超时回调不得取消恢复后新轮的执行上下文")
+	}
+
+	// 第二轮排空照常完成(未被旧回调截断)后落 Paused
+	strat.drainDone <- struct{}{}
+	if err := <-pause2Done; err != nil {
+		t.Fatalf("第二轮暂停失败: %v", err)
+	}
+	waitState(t, mgr, 1, TaskStatePaused, 3*time.Second)
+	if strat.execCount() != 2 {
+		t.Fatalf("两轮执行应各进入一次策略: %d", strat.execCount())
+	}
+
+	// 收场:停止已暂停任务,防 actor goroutine 泄漏
+	if err := mgr.StopTaskTrees(context.Background(), []int64{1}); err != nil {
+		t.Fatalf("收场停止失败: %v", err)
+	}
+	waitIdle(t, mgr, 3*time.Second)
+}
+
 // TestBuiltinTaskPauseStopResume 暂停/停止走标准控制语义：策略阻塞 → Pause 置 Paused、
 // 恢复重新进入 Execute；Stop 置 Failed
 func TestBuiltinTaskPauseStopResume(t *testing.T) {
@@ -608,6 +726,80 @@ func TestPauseRacingFinishSurfacesError(t *testing.T) {
 		t.Fatal("PauseTaskTrees 未返回")
 	}
 	waitIdle(t, mgr, 3*time.Second)
+}
+
+// stopSingleAck 单任务停止命令的应答路径(与 ManagedTask.Stop 同型,取回应答错误供断言)。
+// 停止撞自然完成的时序差异须看单任务应答,不经上层批量接口(其汇总会掩盖单任务差异)
+func stopSingleAck(mt *ManagedTask) error {
+	ack := make(chan error, 1)
+	mt.postCmd(taskCmd{kind: cmdStop, ack: ack})
+	return mt.waitAck(ack)
+}
+
+// TestStopRacingFinish 停止撞自然完成的两种时序,均经单任务停止命令应答验证:
+// ① 自然完成前命令已被监听取走:命令随监听交接进 pendingCmds,执行主体自然完成转终态后,
+// handleStopCmd 终态分支回成功应答,任务保留 Finished;
+// ② 自然完成后命令仍留在命令通道:actor 已退出,命令通道由善后消费接管(不再产出应答),
+// 等应答方收到 ErrTaskActorExited,任务同样保留 Finished
+func TestStopRacingFinish(t *testing.T) {
+	// ① 停止命令已被监听取走(自然完成前)
+	repo := newFakeBuiltinRepo(newBuiltinTask(1, "finisher"))
+	strat := newScriptedStrategy("finish")
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"finisher": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	if err := mgr.StartTaskTrees(context.Background(), []int64{1}); err != nil {
+		t.Fatalf("启动失败: %v", err)
+	}
+	<-strat.entered
+	waitState(t, mgr, 1, TaskStateProcessing, 3*time.Second)
+	mgr.mu.RLock()
+	mt := mgr.taskMap[1]
+	mgr.mu.RUnlock()
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- stopSingleAck(mt) }()
+	// runCtx 取消 = 停止命令已被监听取走并处理(自然完成前)
+	waitRunCtxCanceled(t, strat.lastHandle())
+	strat.release <- struct{}{} // 自然完成:策略上报 Finish 终态
+	select {
+	case err := <-stopErr:
+		if err != nil {
+			t.Fatalf("已交接的停止命令应答应为成功: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("停止应答未到达")
+	}
+	if mt.GetState() != TaskStateFinished {
+		t.Fatalf("停止撞自然完成应保留 Finished: %s", taskStateName(mt.GetState()))
+	}
+	waitIdle(t, mgr, 3*time.Second)
+
+	// ② 停止命令仍留在命令通道(自然完成后)
+	repo2 := newFakeBuiltinRepo(newBuiltinTask(2, "finisher"))
+	strat2 := newScriptedStrategy("finish")
+	mgr2 := NewManager(2, repo2, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"finisher": strat2}, nil, nil)
+	defer func() { close(mgr2.closeCh); <-mgr2.flushDone }()
+
+	if err := mgr2.StartTaskTrees(context.Background(), []int64{2}); err != nil {
+		t.Fatalf("启动失败: %v", err)
+	}
+	<-strat2.entered
+	waitState(t, mgr2, 2, TaskStateProcessing, 3*time.Second)
+	mgr2.mu.RLock()
+	mt2 := mgr2.taskMap[2]
+	mgr2.mu.RUnlock()
+
+	strat2.release <- struct{}{} // 自然完成在前:终态 → actor 退出,命令通道移交善后消费
+	<-mt2.actorDone              // actor 已退出,此后投递的停止命令只留在命令通道
+	if err := stopSingleAck(mt2); !errors.Is(err, ErrTaskActorExited) {
+		t.Fatalf("自然完成后投递的停止命令应答 ErrTaskActorExited: %v", err)
+	}
+	if mt2.GetState() != TaskStateFinished {
+		t.Fatalf("自然完成后的停止命令不得改写终态: %s", taskStateName(mt2.GetState()))
+	}
 }
 
 // TestStopTreeCleansAllAndSingleParentRemove 整树停止的收口一致性：各子任务经停止命令自清理，

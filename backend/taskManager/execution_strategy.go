@@ -110,7 +110,8 @@ type StrategyHandle interface {
 	// 取消 runCtx），返回 canceled 交控制面接管；setFailed 单点仍收口确认之后的中断窗口。
 	// Execute 约定不上报终态交控制面接管。
 	WaitReplaceConfirm(conflicts []ConflictInfo) (decision ReplaceDecision, canceled bool)
-	// ConfirmMemo 返回已记住的确认决策记忆（无则 nil；仅策略任务用）
+	// ConfirmMemo 返回已记住的确认决策记忆（无则 nil；仅策略任务用）。返回独立副本，
+	// 修改返回值不影响内部记忆与后续读取
 	ConfirmMemo() *ReplaceConfirmMemo
 	// SetTerminalRollback 登记终态回滚（失败/停止时由控制面 setFailed 单点统一触发；
 	// Execute 的取消返回路径无法区分暂停与停止，不得自行回滚）。两类载荷按 store ID 去重
@@ -164,18 +165,29 @@ func (h *strategyHandle) Task() *entity.Task { return h.m.task }
 
 func (h *strategyHandle) RunCtx() context.Context { return h.m.runCtx }
 
-// ConfirmMemo 返回已记住的确认决策记忆（无则 nil；跨暂停/恢复保留，终态清空）
-func (h *strategyHandle) ConfirmMemo() *ReplaceConfirmMemo { return h.m.confirmMemo }
+// ConfirmMemo 返回已记住的确认决策记忆（无则 nil；跨暂停/恢复保留，终态清空）。
+// 单次原子读快照后复制结构与 ID 切片返回独立副本：调用方可并发读同一份答复的
+// 冲突集合与决策，修改返回值不影响内部记忆与后续读取
+func (h *strategyHandle) ConfirmMemo() *ReplaceConfirmMemo {
+	memo := h.m.confirmMemo.Load()
+	if memo == nil {
+		return nil
+	}
+	dup := *memo
+	dup.ConflictWorkIds = append([]int64(nil), memo.ConflictWorkIds...)
+	return &dup
+}
 
 // Finish 上报成功终态：置 Finished（幂等，重复调用与 Fail 之后的调用均为 no-op）。
-// 替换完成即软删行进入终态，清空回滚登记与确认记忆——重试从空态重新登记，不复活历史软删行
+// 替换完成即软删行进入终态，清空回滚登记与确认记忆——重试从空态重新登记，不复活历史软删行。
+// 确认记忆先清空再发布终态：终态回调的观察者首次读到即空，已发出的历史副本由调用方独立持有
 func (h *strategyHandle) Finish() {
 	if h.terminal {
 		return
 	}
 	h.terminal = true
 	h.m.terminalRollback = nil
-	h.m.confirmMemo = nil
+	h.m.confirmMemo.Store(nil)
 	h.m.setState(TaskStateFinished)
 }
 
@@ -228,10 +240,10 @@ func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDe
 	select {
 	case res := <-m.confirmCh:
 		// 答复已到达：先记记忆——用户点过确认不白点，暂停恢复复用决策
-		m.confirmMemo = &ReplaceConfirmMemo{
+		m.confirmMemo.Store(&ReplaceConfirmMemo{
 			ConflictWorkIds: conflictWorkIds(conflicts),
 			Decision:        res.decision,
-		}
+		})
 		// 答复后重新排队取槽（阻塞取槽可被取消打断；取消时槽位保持释放）
 		select {
 		case m.semaphore <- struct{}{}:
@@ -248,10 +260,10 @@ func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDe
 		// 外层取消竞态：用户已答复但被暂停打断——非阻塞读残留答复记入记忆
 		select {
 		case res := <-m.confirmCh:
-			m.confirmMemo = &ReplaceConfirmMemo{
+			m.confirmMemo.Store(&ReplaceConfirmMemo{
 				ConflictWorkIds: conflictWorkIds(conflicts),
 				Decision:        res.decision,
-			}
+			})
 		default:
 		}
 		return ReplaceDecisionSkip, true

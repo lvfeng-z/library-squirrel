@@ -961,3 +961,103 @@ func TestStrategyWaitConfirmCancelNoMemo(t *testing.T) {
 		t.Fatal("取消时无答复不应记录确认记忆")
 	}
 }
+
+// TestConfirmMemoClearedBeforeFinishPublish 成功终态发布回调首次读到即空：Finish 先清空
+// 记忆再发布 Finished——onStateChange 观察到终态时的读取即为 nil,终态后再读仍为空
+func TestConfirmMemoClearedBeforeFinishPublish(t *testing.T) {
+	m, mgr, _ := newConfirmTestTask(2)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	h := newStrategyHandle(m)
+	m.confirmMemo.Store(&ReplaceConfirmMemo{
+		ConflictWorkIds: []int64{100, 200},
+		Decision:        ReplaceDecisionReplace,
+	})
+
+	terminalObserved := 0
+	var memoAtFinish *ReplaceConfirmMemo
+	m.onStateChange = func(taskId int64, oldState, newState TaskState, errMsg string) {
+		if newState == TaskStateFinished {
+			terminalObserved++
+			memoAtFinish = h.ConfirmMemo()
+		}
+	}
+
+	h.Finish()
+
+	if terminalObserved != 1 {
+		t.Fatalf("应恰好发布一次成功终态,实际 %d 次", terminalObserved)
+	}
+	if memoAtFinish != nil {
+		t.Fatal("成功终态发布回调首次观察到终态时,确认记忆应已清空")
+	}
+	if h.ConfirmMemo() != nil {
+		t.Fatal("成功终态后确认记忆应保持清空")
+	}
+}
+
+// TestConfirmMemoClearedBeforeFailPublish 失败终态发布回调首次读到即空：setFailed 先清空
+// 记忆再发布 Failed（回滚仍在终态发布后触发）——onStateChange 观察到终态时的读取即为 nil
+func TestConfirmMemoClearedBeforeFailPublish(t *testing.T) {
+	m, mgr, _ := newConfirmTestTask(2)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	h := newStrategyHandle(m)
+	m.confirmMemo.Store(&ReplaceConfirmMemo{
+		ConflictWorkIds: []int64{100},
+		Decision:        ReplaceDecisionReplace,
+	})
+
+	terminalObserved := 0
+	var memoAtFail *ReplaceConfirmMemo
+	m.onStateChange = func(taskId int64, oldState, newState TaskState, errMsg string) {
+		if newState == TaskStateFailed {
+			terminalObserved++
+			memoAtFail = h.ConfirmMemo()
+		}
+	}
+
+	h.Fail("替换执行失败")
+
+	if terminalObserved != 1 {
+		t.Fatalf("应恰好发布一次失败终态,实际 %d 次", terminalObserved)
+	}
+	if memoAtFail != nil {
+		t.Fatal("失败终态发布回调首次观察到终态时,确认记忆应已清空")
+	}
+	if h.ConfirmMemo() != nil {
+		t.Fatal("失败终态后确认记忆应保持清空")
+	}
+}
+
+// TestConfirmMemoSnapshotIsIndependentCopy 返回值为内部快照的独立副本：调用方修改
+// 返回值的冲突 ID 列表与决策不影响下一次读取（复用比对仍取原始记忆）
+func TestConfirmMemoSnapshotIsIndependentCopy(t *testing.T) {
+	m, mgr, _ := newConfirmTestTask(2)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	h := newStrategyHandle(m)
+	m.confirmMemo.Store(&ReplaceConfirmMemo{
+		ConflictWorkIds: []int64{100, 200},
+		Decision:        ReplaceDecisionReplace,
+	})
+
+	first := h.ConfirmMemo()
+	if first == nil {
+		t.Fatal("记忆已存时应返回非 nil 副本")
+	}
+	// 污染返回值:改冲突 ID 列表内容与决策
+	first.ConflictWorkIds[0] = 999
+	first.Decision = ReplaceDecisionSkip
+
+	second := h.ConfirmMemo()
+	if second == nil {
+		t.Fatal("污染返回值后再次读取仍应返回记忆副本")
+	}
+	if second.Decision != ReplaceDecisionReplace {
+		t.Fatalf("污染返回值不应影响下一次读取的决策,实际 %v", second.Decision)
+	}
+	if !sameWorkIDSet(second.ConflictWorkIds, []int64{100, 200}) {
+		t.Fatalf("污染返回值不应影响下一次读取的冲突集,实际 %v", second.ConflictWorkIds)
+	}
+}

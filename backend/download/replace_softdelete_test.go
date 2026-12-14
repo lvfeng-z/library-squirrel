@@ -143,15 +143,7 @@ type stubBackupFileRestorer struct {
 	deletedBackupIds []int64
 }
 
-func (f *stubBackupFileRestorer) GetById(ctx context.Context, id int64) (*entity.Backup, error) {
-	b := entity.NewBackup()
-	b.SetID(id)
-	return b, nil
-}
-
-func (f *stubBackupFileRestorer) GetBackupPath(backup *entity.Backup) string { return "" }
-
-func (f *stubBackupFileRestorer) RestoreFile(ctx context.Context, backupPath string, targetPath string) error {
+func (f *stubBackupFileRestorer) RestoreBackupById(ctx context.Context, backupId int64, targetAbs string) error {
 	return nil
 }
 

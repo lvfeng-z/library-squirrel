@@ -177,23 +177,48 @@ func TestCmdWatcher_PauseStageAware(t *testing.T) {
 	close(stop3)
 }
 
-// TestForceCancelDrainStuck drain 超时兜底:软暂停已广播且在途迟迟不落盘时强制取消 runCtx
-// (退化为有损立即暂停);软暂停未广播(误触)不取消
-func TestForceCancelDrainStuck(t *testing.T) {
-	// 软暂停已广播 → 强制取消
-	m := newTestManagedTask()
-	m.broadcastSoftPause()
-	m.forceCancelDrainStuck()
-	if m.runCtx.Err() == nil {
-		t.Fatal("软暂停已广播时兜底应强制取消 runCtx")
+// overrideDrainTimerStart 以捕获式实现替换 drainTimerStart(测试缝):兜底回调不随真实超时
+// 自然触发,而是送入通道由测试手动释放(时序可控);返回回调通道与还原函数
+func overrideDrainTimerStart() (<-chan func(), func()) {
+	orig := drainTimerStart
+	callbacks := make(chan func(), 8)
+	drainTimerStart = func(d time.Duration, f func()) *time.Timer {
+		callbacks <- f
+		// 惰性定时器仅承袭 Stop 语义,不自然触发回调
+		return time.AfterFunc(time.Hour, func() {})
 	}
+	return callbacks, func() { drainTimerStart = orig }
+}
 
-	// 软暂停未广播 → 不取消
-	m2 := newTestManagedTask()
-	m2.forceCancelDrainStuck()
-	if m2.runCtx.Err() != nil {
-		t.Fatal("软暂停未广播时兜底不应取消 runCtx(误触)")
+// TestForceCancelDrainStuck drain 超时兜底:可排空阶段暂停广播软暂停并创建兜底定时器(不立即
+// 取消 runCtx,在途数据照常落盘);在途迟迟不落盘、兜底回调触发时强制取消本轮 runCtx(退化为
+// 有损立即暂停)。回调经定时器创建缝捕获后手动触发验证
+func TestForceCancelDrainStuck(t *testing.T) {
+	callbacks, restore := overrideDrainTimerStart()
+	defer restore()
+
+	m := newTestManagedTask()
+	m.drainPhase.Store(true) // 模拟执行面已上报进入下载循环
+	stop := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() { defer close(watcherDone); m.cmdWatcher(stop) }()
+
+	m.cmdCh <- taskCmd{kind: cmdPause}
+	<-watcherDone // 等 watcher 处理完命令退出（同步沿：后续 drainTimer 读取与 watcher 写入定序）
+
+	if m.runCtx.Err() != nil {
+		t.Fatal("可排空阶段 cmdPause(优雅暂停)不应立即取消 runCtx")
 	}
+	select {
+	case callback := <-callbacks:
+		callback() // 模拟超时触发
+	default:
+		t.Fatal("可排空阶段 cmdPause 应创建 drain 兜底定时器回调")
+	}
+	if m.runCtx.Err() == nil {
+		t.Fatal("drain 超时兜底回调应强制取消本轮 runCtx")
+	}
+	close(stop)
 }
 
 // TestResetRunSignals 执行期信号重置:排空阶段标志清零、软暂停广播通道重建(已 close 的通道
@@ -219,4 +244,67 @@ func TestResetRunSignals(t *testing.T) {
 	if timerFired.Load() {
 		t.Fatal("重置应停用旧 drainTimer")
 	}
+}
+
+// TestCmdWatcher_PauseHandoverJoin 暂停命令交接的 join 时序:受控监听把「写入待处理命令」
+// 按在本轮停止通知之后——即软暂停已广播、执行主体已返回、执行协程正等监听退出时,监听才
+// 写入命令。交接完成前暂停应答不得送出;放行监听写入并退出后,执行协程接手命令处理:应答
+// 成功、状态进入 Paused
+func TestCmdWatcher_PauseHandoverJoin(t *testing.T) {
+	mgr := NewManager(2, nil, nil, nil, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	strat := &softPauseStrategy{entered: make(chan struct{}, 4)}
+	mt := newTestManagedTask()
+	mt.strategy = strat
+	mt.manager = mgr
+	mt.semaphore = make(chan struct{}, 1)
+
+	stopNotified := make(chan struct{})
+	releaseWatcher := make(chan struct{})
+	// 受控监听:取走暂停命令 → 广播软暂停(执行面据此收尾返回)→ 等本轮停止通知 → 等放行 →
+	// 才写入待处理命令。可排空阶段暂停不取消 runCtx,与真实监听的分流一致
+	mt.watcherFn = func(stop <-chan struct{}) {
+		c := <-mt.cmdCh
+		mt.broadcastSoftPause()
+		<-stop
+		close(stopNotified)
+		<-releaseWatcher
+		mt.pendingCmds = append(mt.pendingCmds, c)
+	}
+
+	go mt.actorLoop()
+	mt.postCmd(taskCmd{kind: cmdStart})
+	<-strat.entered // 策略已进入执行,阻塞等待软暂停广播
+
+	pauseAck := make(chan error, 1)
+	mt.postCmd(taskCmd{kind: cmdPause, ack: pauseAck})
+
+	<-stopNotified
+	// 交接完成前:暂停命令未被接手,应答不得送出(状态仍为执行中)
+	select {
+	case err := <-pauseAck:
+		t.Fatalf("交接完成前不应送出暂停应答: %v", err)
+	default:
+	}
+	if mt.GetState() != TaskStateProcessing {
+		t.Fatalf("交接完成前状态应为 Processing: %s", taskStateName(mt.GetState()))
+	}
+
+	// 放行:监听写入命令并退出 → 执行协程收到退出完成信号后接手处理
+	close(releaseWatcher)
+	select {
+	case err := <-pauseAck:
+		if err != nil {
+			t.Fatalf("交接后的暂停应答应为成功: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("交接后暂停应答未到达")
+	}
+	if mt.GetState() != TaskStatePaused {
+		t.Fatalf("交接后状态应进入 Paused: %s", taskStateName(mt.GetState()))
+	}
+
+	mt.cancel()
+	<-mt.actorDone
 }

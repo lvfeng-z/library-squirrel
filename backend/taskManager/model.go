@@ -131,6 +131,9 @@ type ManagedTask struct {
 	drainTimer *time.Timer
 	// 长任务执行期间 watcher 累积的命令(主循环稍后处理)
 	pendingCmds []taskCmd
+	// 本轮命令监听(nil=真实监听 cmdWatcher)。测试注入受控监听,以通道固定「软暂停广播 →
+	// 执行主体返回并发出停止通知 → 写入命令」的交接时序;生产恒为 nil
+	watcherFn func(stop <-chan struct{})
 
 	// 执行面策略（按 task_type 查表注入，恒非 nil；主体执行/终态上报经此）
 	strategy ExecutionStrategy
@@ -141,8 +144,9 @@ type ManagedTask struct {
 	// 触发后清空，Finish 清空；仅 actor goroutine 访问）
 	terminalRollback *TerminalRollback
 	// 覆盖确认决策记忆（WaitReplaceConfirm 答复到达时记录；跨暂停/恢复保留，终态
-	// Finish/setFailed 清空——重跑重新弹窗；仅 actor goroutine 访问）
-	confirmMemo *ReplaceConfirmMemo
+	// Finish/setFailed 清空——重跑重新弹窗）。原子指针承载：写（答复记录/终态清空）
+	// 在 actor goroutine，读可来自任意 goroutine（消费方经 ConfirmMemo 取快照副本）
+	confirmMemo atomic.Pointer[ReplaceConfirmMemo]
 	// 等待确认涉及的冲突作品集合（策略任务 WaitReplaceConfirm 进入等待时记录；替换答复投递前的
 	// 作品锁预检用，答复投递后清空）
 	confirmConflictWorkIds []int64
@@ -302,7 +306,8 @@ func isTerminalState(s TaskState) bool {
 	return s == TaskStateFinished || s == TaskStateFailed || s == TaskStatePartlyFinished
 }
 
-// handleRunCmd 处理 start/resume:取槽位 → 重置执行期信号并派生 runCtx → watcher 监听中断命令 → 执行策略主体 → 处理 result + pendingCmds
+// handleRunCmd 处理 start/resume:取槽位 → 重置执行期信号并派生 runCtx → watcher 监听中断命令 →
+// 执行策略主体 → 关停止通知并等 watcher 退出后接手命令 → 处理 result + pendingCmds
 func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 	// 取信号量槽位(首次进入);取到则出队,取不到入 waitingQueue 等唤醒
 	if !m.slotHeld {
@@ -322,13 +327,27 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 	m.resetRunSignals()
 	// 派生 runCtx(每条 run 命令新建,中断在途长任务用)
 	m.runCtx, m.runCancel = context.WithCancel(m.ctx)
+	// 本轮监听的停止通知与退出完成信号各一条:监听无论因处理暂停/停止命令还是收到停止通知
+	// 返回,包装协程都以 defer 关闭 watcherDone。watcherFn 为测试注入的受控监听,生产走真实
+	// 监听 cmdWatcher
 	stopWatcher := make(chan struct{})
-	go m.cmdWatcher(stopWatcher)
+	watcherDone := make(chan struct{})
+	watch := m.watcherFn
+	if watch == nil {
+		watch = m.cmdWatcher
+	}
+	go func() {
+		defer close(watcherDone)
+		watch(stopWatcher)
+	}()
 
 	// 执行策略主体(阻塞在此,可被 watcher 的 runCancel 中断)
 	result := m.runStrategy()
 
+	// 先关停止通知,再等监听退出完成:监听取走的命令写入 pendingCmds、drainTimer 的创建都
+	// 发生在其返回之前——收到退出完成信号后,本协程接手的待处理命令与定时器才是完整的
 	close(stopWatcher)
+	<-watcherDone
 	if m.drainTimer != nil {
 		// drain 正常完成则停定时器;已触发(超时)则 Stop 返回 false,无副作用
 		m.drainTimer.Stop()
@@ -433,6 +452,10 @@ func (m *ManagedTask) runStrategy() runResult {
 // 单个数据块往返(主程序发起读取 → 插件返回数据 → 主程序落盘)通常 <1s,2s 足够覆盖常态往返,且暂停延迟用户无感。
 const drainTimeout = 2 * time.Second
 
+// drainTimerStart 创建 drain 兜底定时器(默认 time.AfterFunc)。测试替换此函数以捕获超时
+// 回调、控制其释放时机(模拟挂起的旧轮回调晚触发)
+var drainTimerStart = time.AfterFunc
+
 // ackWaitTimeoutDefault 命令应答等待上界的生产默认值:暂停/停止命令的处理时长主体是
 // 执行面中断通知(上界 30s,即 liveness.BusinessWaitTimeout),此值覆盖其上加余量
 // ——插件侧无响应时控制命令按此上界返回
@@ -450,8 +473,15 @@ func (m *ManagedTask) cmdWatcher(stop <-chan struct{}) {
 					// 可排空阶段:优雅暂停——广播执行面完成当前在途往返(读取→落盘)后收尾退出
 					m.broadcastSoftPause()
 					logger.Log.Infof("[TaskManager] 任务 %d 暂停:下载阶段走优雅暂停(softPause drain)", m.taskId)
-					// drain 超时兜底:在途迟迟不落盘则强制取消,退化为有损立即暂停
-					m.drainTimer = time.AfterFunc(drainTimeout, m.forceCancelDrainStuck)
+					// drain 超时兜底:在途迟迟不落盘则强制取消,退化为有损立即暂停。回调按值捕获
+					// 本轮取消函数与任务 ID——挂起的旧轮回调晚触发时只重复取消旧轮 ctx,不触及
+					// 恢复后新轮的执行上下文
+					cancel := m.runCancel
+					taskID := m.taskId
+					m.drainTimer = drainTimerStart(drainTimeout, func() {
+						logger.Log.Warnf("[TaskManager] 任务 %d drain 超时,强制取消(退化为有损立即暂停)", taskID)
+						cancel()
+					})
 				} else {
 					// 其余阶段:无在途数据块需排空,立即取消 runCtx 中断插件 RPC(快速暂停)
 					logger.Log.Infof("[TaskManager] 任务 %d 暂停:立即 runCancel", m.taskId)
@@ -495,15 +525,6 @@ func (m *ManagedTask) softPauseBroadcast() bool {
 		return true
 	default:
 		return false
-	}
-}
-
-// forceCancelDrainStuck drain 超时兜底：软暂停已广播且在途数据迟迟不落盘时强制取消 runCtx，
-// 退化为有损立即暂停（软暂停未广播=非暂停窗口的误触，不取消）
-func (m *ManagedTask) forceCancelDrainStuck() {
-	if m.softPauseBroadcast() && m.runCancel != nil {
-		logger.Log.Warnf("[TaskManager] 任务 %d drain 超时,强制取消(退化为有损立即暂停)", m.taskId)
-		m.runCancel()
 	}
 }
 
@@ -683,8 +704,10 @@ func (m *ManagedTask) setState(state TaskState) {
 // 暂停不触发，软删悬空为合法中间态（等恢复延续替换）
 func (m *ManagedTask) setFailed(errMsg string) {
 	m.errorMessage = errMsg
+	// 失败终态清空确认决策记忆（重跑重新弹窗）：先清空再发布终态——终态回调的
+	// 观察者首次读到即空，已发出的历史副本由调用方独立持有
+	m.confirmMemo.Store(nil)
 	m.setState(TaskStateFailed)
-	m.confirmMemo = nil // 失败终态清空确认决策记忆（重跑重新弹窗）
 	m.triggerTerminalRollback()
 }
 
