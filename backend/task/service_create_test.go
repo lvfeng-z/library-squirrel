@@ -34,7 +34,12 @@ import (
 // （leaf 与 child）、对 array 用返回值，二者一致。
 
 // TestMain 初始化 nop logger——创建路径个别分支会记 Errorf/Infof，未初始化的 logger.Log 会 nil panic。
+// TEMP 形态隔离矩阵经环境标志在本测试二进制内分叉子进程（矩阵定义见 cantopen_matrix_test.go）：
+// 子进程模式不进常规测试集，直跑矩阵负载并按退出码收束。
 func TestMain(m *testing.M) {
+	if os.Getenv(matrixChildEnvFlag) == "1" {
+		os.Exit(runCantopenMatrixChild())
+	}
 	logger.Log = zap.NewNop().Sugar()
 	os.Exit(m.Run())
 }
@@ -300,6 +305,7 @@ func TestHandleCreateTaskStream_Leaf(t *testing.T) {
 func TestHandleCreateTaskStream_SingleChild(t *testing.T) {
 	svc, repo := newTestService(t)
 	in := taskItemChan(&sdkdto.TaskCreateResponse{
+		PluginTaskId: "parent",
 		TaskName:     "work-A",
 		Url:          "http://x/a",
 		SiteKey:      testSiteKey,
@@ -334,6 +340,7 @@ func TestHandleCreateTaskStream_SingleChild(t *testing.T) {
 func TestHandleCreateTaskStream_ParentChildren(t *testing.T) {
 	svc, repo := newTestService(t)
 	in := taskItemChan(&sdkdto.TaskCreateResponse{
+		PluginTaskId: "parent",
 		TaskName:     "work-B",
 		Url:          "http://x/b",
 		SiteKey:      testSiteKey,

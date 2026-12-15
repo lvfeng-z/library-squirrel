@@ -45,12 +45,8 @@ var (
 const currentContractVersion = pluginsdktransport.ContractVersion
 
 // minSupportedContractVersion 主程序仍兼容的最低插件契约版本；低于此版本的插件拒绝加载。
-// 版本 24 分界：SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参（取消信号送进
-// 插件处理器），接口签名更换属源码级破坏——经裁定立硬边界、不留 20-23 混装载状态，与第
-// 9、10、12 代（源码级破坏即升版并同步上移）和第 19、20 代（立硬边界）同派（变更叙述见
-// SDK 契约版本史 transport.ContractHistory 第 24 条），v23 及以下插件包在新宿主加载期拒载
-// 并提示升级，捆绑包随之重建。
-const minSupportedContractVersion = 24
+// 版本 25 要求流式父任务带标识。
+const minSupportedContractVersion = 25
 
 // ValidateContractVersion 校验插件契约版本是否与主程序兼容。
 // pluginContract 为插件声明的契约版本；未声明（=0）视作低于 minSupported，拒绝加载并
@@ -589,6 +585,7 @@ func (l *Loader) LoadPluginProcess(exePath string, pluginPublicId string, deps P
 	}
 	// 构建 HostDeps，用于在 GRPCClient 中注册 HostService
 	hostDeps := &pluginsdktransport.HostDeps{
+		ResolveSubmit:         l.submitResolver(pluginPublicId, deps.PluginInfo, pluginCtx.taskCreate),
 		StorageProvider:       &hostStorageProvider{pluginCtx: pluginCtx},
 		PluginRootProvider:    &hostPluginRootProvider{pluginCtx: pluginCtx},
 		TaskCreateProvider:    &hostTaskCreateProvider{pluginCtx: pluginCtx},
@@ -886,6 +883,37 @@ type PluginInfo struct {
 }
 
 // ========== HostDeps 适配器 ==========
+
+type submitProvider interface {
+	Submission(plugin, id, site string) sdkdto.SubmitConsumer
+}
+
+func (l *Loader) submitResolver(plugin string, info *PluginInfo, provider TaskCreateProvider) sdkdto.SubmitResolver {
+	return func(id string) (sdkdto.SubmitConsumer, func() bool) {
+		p, ok := provider.(submitProvider)
+		if !ok || info == nil || info.PublicID != plugin || id == "" {
+			return nil, nil
+		}
+		for _, decl := range info.WorkFetch {
+			if decl.ID != id {
+				continue
+			}
+			active := func() bool {
+				l.mu.RLock()
+				defer l.mu.RUnlock()
+				entry := l.processes[plugin]
+				if entry == nil || entry.info != info || entry.services == nil || !l.entryParticipates(plugin, settingresolver.PointWorkFetch, id) {
+					return false
+				}
+				handler, err := l.workFetchRegistry.GetWorkFetcher(plugin, id)
+				return err == nil && handler != nil
+			}
+			return p.Submission(plugin, id, strings.TrimSpace(decl.SiteKey)), active
+		}
+		return nil, nil
+	}
+}
+
 // 将主程序内部的插件上下文（*pluginContext）适配为 SDK HostDeps 的 Provider 接口。
 // 服务接口收上下文的调用面（存储、偏好、建任务、库查询）经插件上下文的带上下文核心
 // 透传调用上下文：插件侧放弃等待——超时或取消——时取消信号随本次调用到达主程序的

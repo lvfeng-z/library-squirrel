@@ -851,6 +851,9 @@ var (
 	// ErrPluginTaskStateUnknown 按插件统计或圈定任务时读作品任务领域行失败：停用前检查
 	// 与确认框拿不到如实数字，调用方按错误拒绝操作或返回失败，不按零放行
 	ErrPluginTaskStateUnknown = errors.New("无法确认该插件的任务状态，请稍后重试")
+	// ErrTreeCreationUnfinished 执行入口创建状态守卫：请求任务所属的任务树流式创建尚未收尾
+	//（创建中）或已放弃待清理，派发前拒绝本次执行操作
+	ErrTreeCreationUnfinished = errors.New("任务树尚未创建完成，不能执行")
 )
 
 // TaskManagerError 任务管理器错误

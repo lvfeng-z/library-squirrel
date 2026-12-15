@@ -69,6 +69,7 @@ func (l *GormLogger) Trace(_ context.Context, begin time.Time, fc func() (sql st
 			}
 		} else {
 			Log.Errorf("[GORM] %s | %d rows | %s | %s", elapsed, rows, sql, err)
+			logCantOpenDiagnostics(sql, elapsed, err)
 		}
 	case elapsed > 200*time.Millisecond:
 		Log.Warnf("[GORM] slow sql >= 200ms | %s | %d rows | %s", elapsed, rows, sql)
@@ -76,6 +77,12 @@ func (l *GormLogger) Trace(_ context.Context, begin time.Time, fc func() (sql st
 		Log.Infof("[GORM] %s | %d rows | %s", elapsed, rows, sql)
 	}
 }
+
+// logCantOpenDiagnostics 的实现随 CGO 开关分文件（gorm_logger_cantopen_cgo.go /
+// gorm_logger_cantopen_nocgo.go）：SQLITE_CANTOPEN（主码 14）错误的逐字文案在驱动层
+// 取属性路径上会被「文件不存在」类系统错误污染，单凭文案无法判别环境形态——实现内
+// 补记 SQLite 主码/扩展码/系统错误码与启动期 TEMP 目录探测快照，非 CANTOPEN 错误
+// 静默直通；无 CGO 构建下无 SQLite，恒空实现。
 
 // FormatDuration 格式化持续时间
 func FormatDuration(d time.Duration) string {

@@ -48,3 +48,22 @@
 
 - 依赖：URL 监听派生索引（`urlListener.ListListener`，派生源为插件清单 `extensions.workFetch[].urlPatterns`，宿主激活期按清单条目派生登记、条目级粒度＝插件公开 ID + 条目 id）、多候选路由基座（`backend/route`，URL 监听器候选经其按全键字典序逐个尝试）、粘性记忆（`DisambiguationMemory` 窄接口，`stickymemory.Service` 实现，app.go 装配；交互面冲突的免问直路由与显选落记忆）、站点 / 作品集查询、事务执行器（Transactor，删除链编排用）、workDir 读取（`workDirGetter func() string`，删除链清下载暂存目录用）、resource.task_id 引用清理（repository 层原生 UPDATE，删任务前置义务）
 - 被依赖：**taskManager**（消费 TaskStatusEnum 与任务树核心行查询 ListTaskTreeCore，并实现本模块定义的 `RunningStopper` 运行态停止器；板块选择写行/活跃插件计数投影经 download 模块仓储、work 删除链下载暂存清理经本模块暂存基建 `CleanupStagingByTaskIds` 适配）、前端任务管理页（CRUD + 查询）、site（TaskSiteRefCounter：站点删除守卫的任务引用计数，仓储 `CountBySiteId`）、share（收件侧经 `BuiltinTaskControl` 能力接口创建/启动内置任务树 + `ShareTaskStore` 窄接口读写 share_task 领域行，app.go 装配）、export（经 `TaskControl` 能力接口两步创建/启动/回滚删除导出任务，app.go 装配）、download（`SectionRecorder` 写行展开子成员用 `ListChildrenTask`，app.go 装配）
+
+### 插件任务流的提交边界
+
+流式父任务必须提供非空的 `PluginTaskId`，续块复用首块标识。缺失时拒绝该父块及其子行，继续消费其他任务。独立叶子与非流式父任务可省略标识。内联父任务正常结束时提交，分批父任务收到通过校验的末批后提交。取消或异常时清理未提交树。
+
+`ConsumeTaskStream` 按事务结果统计叶子，父容器不计数。批量写入失败按整批叶子计失败。清理成功才把已写入子行从保留转为回滚，清理失败则从确认保留中移除并标为结果待确认。按项结果以首个任务块序号（从 1 开始，不计子行批次）索引。
+
+契约 25 的插件直接提交经宿主核验执行条目后进入共享消费流程，跳过 URL 候选路由。接入、分批与回执重试规则见[插件开发指南](../../doc/plugin-dev-guide.md#插件直接提交任务契约-25)。
+
+### 未完成树的后台分批清理与重启接管（`creation_cleanup.go`）
+
+放弃的未完成树（缺末批/流取消/必要子行写入失败/收尾事务失败）先持久化「待清理」状态（此后执行入口与手动删除均被拒），实际删除交后台处理循环分批推进：
+
+- **登记与回执**：流收尾把放弃树登记进处理循环后，回执最多等清理 5 秒（`creationCleanupReceiptWait`，受调用方截止时间约束——调用方仍存活时取更早者，在线取消改用剥取消信号的持久化上下文按窗口等待）。窗口内确认清零的树按放弃哨兵透出（缺末批/收尾未提交），超时或清理失败的树按结果待确认透出，清理继续在后台运行。
+- **每批一个短事务**：批内核对父行仍处待清理 → 按父行查下一批实际存在的子任务 ID（`ListChildIdsBatch`，id 升序封顶 `creationCleanupBatchSize`）→ 清 resource.task_id 引用 → 删领域行与核心行；批间提交归还数据库连接给其他写入。最后一个事务核对无剩余子行后删除父行，父行消亡即整树清理确认；每批提交后回收被删任务的下载暂存目录（失败仅记日志，启动清扫兜底）。禁止整树加载到内存。
+- **有界退避重试**：单树清理失败按 `creationCleanupRetryDelays` 退避重试，窗口耗尽即放弃本轮——树保持待清理并记录父行 ID 与错误，登记失败的树由清理入口补偿登记（创建中→待清理）。同一父任务串行处理，重复登记并入同一完成组。
+- **重启接管**：`TakeoverAbandonedCreationTrees` 以部分索引 `idx_task_creation_unfinished` 圈定遗留创建中与待清理的父任务，登记待清理后交后台续清——清理途中重启从仍存在的子行继续，可执行树不在登记面、重复接管幂等。调用时序（app.go 装配）：进程取得同库独占锁（`AcquireDbOwnerLock`，库文件伴随锁，早于数据库初始化）之后、任何新建任务流与执行入口开放之前；接管失败不阻断启动，未完成树保持创建状态拦截执行，下次启动重试。
+
+窗口内清零的树按 `ErrChildrenBatchMissingLastBatch` / `ErrTreeCreationAbandoned` 哨兵透出并附回滚折减数（已透出子行数全数折减）；未确认的树以待确认（Unknown）透出、保留数折减。URL 聚合路由在已写入或待确认时终止本次请求、不落下一候选；主动提交按项透出 complete/partial/unknown。插件侧的终态语义与重提限制见[插件开发指南](../../doc/plugin-dev-guide.md#插件直接提交任务契约-25)。

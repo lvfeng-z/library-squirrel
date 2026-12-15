@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -151,6 +152,10 @@ type App struct {
 	workTaskRepo  *download.WorkTaskRepository
 	shareTaskRepo *task.ShareTaskRepository
 
+	// 同库跨进程独占锁（进程生命周期持有，锁随进程消亡）：取得后才初始化数据库与任务
+	// 服务，同数据目录的后到实例拿不到锁即退出
+	dbOwnerLock *dbOwnerLock
+
 	// 导出产物回灌导入能力（import handler 与 share-receive 任务执行器共用同一实例）
 	manifestIngestor importer.ManifestIngestor
 
@@ -262,8 +267,21 @@ func NewApp() (*App, error) {
 	app.cfg = cfg
 	logger.Log.Infof("配置已加载")
 
-	// 2. 初始化数据库
+	// 1.5 同库跨进程独占：先于数据库初始化取得库文件独占锁。锁未取得=同数据目录已有
+	// 应用实例在运行，本实例以 errDataDirOwnedByAnotherInstance 退出——不初始化数据库、
+	// 不启动任务服务、不接管在途任务（wails 单实例互斥体在 application.New 才生效，
+	// 覆盖不到 NewApp 初始化窗口期，防双开抢库以本锁为准）
 	dbPath := filepath.Join(dataDir, "database/database.db")
+	ownerLock, err := AcquireDbOwnerLock(dbPath)
+	if err != nil {
+		if !errors.Is(err, errDataDirOwnedByAnotherInstance) {
+			logger.Log.Errorf("取得数据库独占锁失败: %v", err)
+		}
+		return nil, err
+	}
+	app.dbOwnerLock = ownerLock
+
+	// 2. 初始化数据库
 	if err := database.Init(dbPath); err != nil {
 		logger.Log.Errorf("初始化数据库失败: %v", err)
 		return nil, err
@@ -716,6 +734,10 @@ func resolveIconURL(iconPath, publicId, cacheKey string) string {
 
 type taskCreateAdapter struct {
 	svc *task.Service
+}
+
+func (a *taskCreateAdapter) Submission(plugin, id, site string) pluginsdkdto.SubmitConsumer {
+	return a.svc.Submission(plugin, id, site)
 }
 
 func (a *taskCreateAdapter) CreateTaskByURL(ctx context.Context, url string) (*pluginsdkdto.CreateTaskResult, error) {
@@ -1537,6 +1559,14 @@ func (app *App) initAdvancedServices() error {
 		if err := staging.SweepAtStartup(sweepCtx, workDir, ownerAlive); err != nil {
 			logger.Log.Warnf("[staging] 暂存启动清扫失败: %v", err)
 		}
+	}
+
+	// 未完成创建树启动接管：上次运行中断的创建中树与清理未竟的待清理树登记为待清理后
+	// 交后台分批清理（实际删除异步推进）。须先于任何新建任务流与执行入口开放（handlers
+	// 在 NewApp 返回后才可达），调用前提的同库独占权在 NewApp 步骤 1.5 已取得。失败不阻断
+	// 启动——未完成树保持创建状态拦截执行，下次启动重新接管
+	if err := app.TaskService.TakeoverAbandonedCreationTrees(context.Background()); err != nil {
+		logger.Log.Warnf("未完成创建树启动接管失败（保持执行拦截，下次启动重试）: %v", err)
 	}
 
 	return nil

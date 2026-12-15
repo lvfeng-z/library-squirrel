@@ -43,13 +43,17 @@ func (h *Handler) GetTaskControlConfig() *model.ApiResponse[*TaskControlConfigDT
 	return model.Success(dto)
 }
 
-// StartTaskTrees 批量启动任务（板块全量执行）：两步编排——先把首跑板块选择写入各任务的作品
+// StartTaskTrees 批量启动任务（板块全量执行）：创建状态守卫先行——请求任务所属树尚未创建
+// 完成（创建中/待清理）时拒绝，不触碰执行设置。两步编排——先把首跑板块选择写入各任务的作品
 // 任务领域行（store_roles=NULL 表示全量、include_work_info=true；创建默认不含作品信息，不写行
 // 则执行面派生出不含作品信息的板块组合），再启动任务树。写行范围=各请求任务及其直接子成员
 // （任务树两级：父→叶子）：整树启动覆盖全部子任务，单独请求叶子只写该叶子自身、不波及其
 // 运行中兄弟。写行先于调度决策进行——请求树上已被调度层跳过的已运行单元，其行同样被覆盖
 // 为全量。重试/恢复不经此处，按各任务已记录的板块模式执行
 func (h *Handler) StartTaskTrees(ctx context.Context, taskIds []int64) *model.ApiResponse[any] {
+	if err := h.mgr.guardTreesForDispatch(ctx, taskIds); err != nil {
+		return model.HandleError[any](err)
+	}
 	if err := h.sectionRecorder.RecordSections(ctx, taskIds,
 		sql.NullString{Valid: false}, true); err != nil {
 		return model.HandleError[any](err)
@@ -130,8 +134,12 @@ func (h *Handler) GetTaskSnapshot() *model.ApiResponse[*TaskSnapshotDTO] {
 }
 
 // Redownload 板块重执行入口:storeRoles 为所选 store_type 集合,includeWorkInfo 决定是否执行作品元数据板块。
-// 两步编排（发起方在 handler）：板块选择写行（空资源集=仅作品信息、非空=所选子集）→ 整树启动
+// 创建状态守卫先行（修改执行设置前拒绝未完成树）。两步编排（发起方在 handler）：板块选择写行
+// （空资源集=仅作品信息、非空=所选子集）→ 整树启动
 func (h *Handler) Redownload(ctx context.Context, taskIds []int64, storeRoles []string, includeWorkInfo bool) *model.ApiResponse[any] {
+	if err := h.mgr.guardTreesForDispatch(ctx, taskIds); err != nil {
+		return model.HandleError[any](err)
+	}
 	if err := h.sectionRecorder.RecordSections(ctx, taskIds,
 		sql.NullString{String: strings.Join(storeRoles, ","), Valid: true}, includeWorkInfo); err != nil {
 		return model.HandleError[any](err)

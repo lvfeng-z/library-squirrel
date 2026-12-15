@@ -110,10 +110,11 @@ func TestTaskDomainTablesSchema(t *testing.T) {
 		}
 	}
 
-	// task 仅 9 核心列：任何领域列回流本表即断言失败
+	// task 仅 10 核心列（creation_status=按父任务树的创建落库完成度，与执行状态列分列）：
+	// 任何领域列回流本表即断言失败
 	assertColumns("task", []string{
 		"id", "create_time", "update_time",
-		"has_child", "pid", "task_name", "status", "error_message", "task_type",
+		"has_child", "pid", "task_name", "status", "error_message", "task_type", "creation_status",
 	})
 	assertColumns("work_task", []string{
 		"id", "create_time", "update_time",

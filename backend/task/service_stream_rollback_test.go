@@ -60,6 +60,18 @@ func assertTableCount(t *testing.T, db *gorm.DB, table string, want int) {
 	}
 }
 
+// assertCreationStatusCount 断言真库 task 表中处于给定创建状态的行数。
+func assertCreationStatusCount(t *testing.T, db *gorm.DB, creationStatus int, want int) {
+	t.Helper()
+	var got int
+	if err := db.Raw("SELECT COUNT(*) FROM task WHERE creation_status = ?", creationStatus).Scan(&got).Error; err != nil {
+		t.Fatalf("按创建状态 %d 统计 task 行失败: %v", creationStatus, err)
+	}
+	if got != want {
+		t.Fatalf("期望创建状态 %d 的 task 行 %d 条，得到 %d", creationStatus, want, got)
+	}
+}
+
 // TestStreamMissingLastRollsBackZeroResidue 桩流「父块 + 无 last 批块 + 关流」：未收批统一
 // 回滚——父任务与全部已落库子行删除，task/work_task 零残留（决策4=甲，阶段1 退出标准①）；
 // 缺末批错误项随回滚折减数（=已透出子行数）透出。
@@ -251,10 +263,13 @@ func TestStreamInlineChildrenCleanOutcomeCommits(t *testing.T) {
 	}
 	assertTableCount(t, db, "task", 6) // 两次消费 ×（父 1+内联 2）
 	assertTableCount(t, db, "work_task", 6)
+	// 单批内联父任务正常流结束：独立短事务开放执行，全部行创建状态=可执行
+	assertCreationStatusCount(t, db, entity.TaskCreationExecutable, 6)
 }
 
 // TestStreamClosedBatchCommitsNotRolledBack 收批（last=true 已到）为原子提交点：同形状流仅
-// 末批 last 差异，流正常结束不回滚——父 + 内联 1 + 批次 1 全部落盘（对照组）。
+// 末批 last 差异，流正常结束不回滚——父 + 内联 1 + 批次 1 全部落盘（对照组），父行创建状态
+// 随最后一批子行同一事务开放执行（可执行）。
 func TestStreamClosedBatchCommitsNotRolledBack(t *testing.T) {
 	svc, db := newRealDBStreamService(t)
 	in := make(chan *sdkdto.CreateStreamItem, 2)
@@ -271,6 +286,8 @@ func TestStreamClosedBatchCommitsNotRolledBack(t *testing.T) {
 	}
 	assertTableCount(t, db, "task", 3)
 	assertTableCount(t, db, "work_task", 3)
+	assertCreationStatusCount(t, db, entity.TaskCreationExecutable, 3)
+	assertCreationStatusCount(t, db, entity.TaskCreationInProgress, 0)
 }
 
 // TestStreamFlushBatchSize2000OnRealDB 落库批量 2000 行/事务（阶段1 退出标准④）：2005 子行
@@ -328,5 +345,46 @@ func TestStreamFlushBoundariesAtProductionBatchSize(t *testing.T) {
 		if repo.createBatchSizes[i] != n {
 			t.Fatalf("第 %d 次批量落库期望 %d 行，得到 %d（全序列 %v）", i+1, n, repo.createBatchSizes[i], repo.createBatchSizes)
 		}
+	}
+}
+
+func TestStreamTransactionStats(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger                      string
+		rows, retained, failed, rolledBack int
+		unknown                            bool
+	}{
+		{"batch", "CREATE TRIGGER reject_batch BEFORE INSERT ON task WHEN NEW.pid IS NOT NULL BEGIN SELECT RAISE(ABORT,'batch'); END", 0, 0, 2, 0, false},
+		{"invalid-last", "", 0, 0, 1, 1, false},
+		{"cleanup", "CREATE TRIGGER reject_cleanup BEFORE DELETE ON task BEGIN SELECT RAISE(ABORT,'cleanup'); END", 3, 0, 0, 0, true},
+		{"missing-id", "", 1, 1, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, db := newRealDBStreamService(t)
+			if tc.trigger != "" {
+				if err := db.Exec(tc.trigger).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			in := make(chan *sdkdto.CreateStreamItem, 2)
+			if tc.name == "missing-id" {
+				in <- sdkdto.TaskItem(&sdkdto.TaskCreateResponse{TaskName: "leaf", SiteKey: testSiteKey})
+				in <- sdkdto.TaskItem(parentBlockOf("", "parent", childOf("first", "1")))
+			} else {
+				in <- sdkdto.TaskItem(parentBlockOf("p", "parent", childOf("first", "1")))
+				child := childOf("second", "2")
+				if tc.name == "invalid-last" {
+					child.SiteKey = "unknown-site"
+				}
+				in <- batchItem("p", tc.name != "cleanup", child)
+			}
+			close(in)
+			got := svc.ConsumeTaskStream(context.Background(), testListener(), in, nil)
+			if got.Err == nil || got.Retained != tc.retained || got.Failed != tc.failed || got.RolledBack != tc.rolledBack || got.Unknown != tc.unknown {
+				t.Fatalf("stats=%+v", got)
+			}
+			assertTableCount(t, db, "task", tc.rows)
+			assertTableCount(t, db, "work_task", tc.rows)
+		})
 	}
 }

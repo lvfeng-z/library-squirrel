@@ -133,3 +133,44 @@ func TestCreateTaskByURL_PassesCallerCtxToCreate(t *testing.T) {
 		t.Fatalf("处理器收到的上下文应随调用方取消而取消，得到 %v", err)
 	}
 }
+
+// TestStreamCancelledIntentMarksTreePendingCleanupWhenCleanupBlocked 流取消意图 + 清理失败
+// 注入（DELETE 全拒触发器）：放弃登记成功而整树清理失败 → 树行保留且父行创建状态=待清理
+// ——执行入口与手动删除均被该状态拒绝，树持续不可执行；错误项按待确认透出（结果待确认，
+// 树行留待后续处置接手）。
+func TestStreamCancelledIntentMarksTreePendingCleanupWhenCleanupBlocked(t *testing.T) {
+	svc, db := newRealDBStreamService(t)
+	if err := db.Exec(`CREATE TRIGGER reject_task_delete BEFORE DELETE ON task BEGIN SELECT RAISE(ABORT,'cleanup-blocked'); END`).Error; err != nil {
+		t.Fatalf("建清理阻断触发器失败: %v", err)
+	}
+	in := make(chan *sdkdto.CreateStreamItem, 1)
+	in <- sdkdto.TaskItem(parentBlockOf("work-X", "work-X", childOf("inline-1", "c-1"), childOf("inline-2", "c-2")))
+	close(in)
+
+	out, err := svc.handleCreateTaskStreamWithOutcome(context.Background(), in, testListener(), createStreamFlushBatchSize,
+		&stubStreamOutcome{kind: sdkdto.CreateIntentCancelled})
+	if err != nil {
+		t.Fatalf("handleCreateTaskStreamWithOutcome 返回错误: %v", err)
+	}
+	var unknown int
+	var errs []error
+	for item := range out {
+		if item.Error != nil {
+			errs = append(errs, item.Error)
+			if item.Unknown {
+				unknown++
+			}
+		}
+	}
+	if len(errs) != 1 || unknown != 1 {
+		t.Fatalf("期望恰 1 个待确认错误项（清理失败），得到 errs=%v unknown=%d", errs, unknown)
+	}
+	var creationStatus int64
+	if err := db.Raw(`SELECT creation_status FROM task WHERE task_name = 'work-X'`).Scan(&creationStatus).Error; err != nil {
+		t.Fatalf("查父行创建状态失败: %v", err)
+	}
+	if creationStatus != int64(entity.TaskCreationPendingCleanup) {
+		t.Fatalf("放弃树父行创建状态应为待清理 %d，得到 %d", entity.TaskCreationPendingCleanup, creationStatus)
+	}
+	assertTableCount(t, db, "task", 3)
+}

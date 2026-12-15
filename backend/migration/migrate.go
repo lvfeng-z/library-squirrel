@@ -191,6 +191,15 @@ func AutoMigrate(db *gorm.DB) error {
 		return fmt.Errorf("迁移 task.pid 索引创建失败: %w", err)
 	}
 
+	// 命名迁移(后置)：task 未完成创建树的部分索引——执行入口守卫、手动删除守卫与启动恢复接管
+	// 都只圈定创建中/待清理的父行（creation_status <> 0），部分索引把这部分行聚成连续小区间；
+	// 全量可执行行（默认值 0，存量任务与非流式任务）不进索引。AutoMigrate 不管部分索引，入命名
+	// 迁移手写建；IF NOT EXISTS 幂等（同上 idx_task_pid 先例）。置于外键表重建批次之前：重建舞步
+	// 按 sqlite_master 现册索引逐一复原，本索引随表重建存续
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_creation_unfinished ON task(creation_status) WHERE creation_status <> 0`).Error; err != nil {
+		return fmt.Errorf("迁移 task.creation_status 部分索引创建失败: %w", err)
+	}
+
 	// 数据迁移：share-host 任务行退役清理（分享方发布去任务化——发布直跑不经任务模块，
 	// 分享参数与生命周期改由 share_record 承载）。存量 share-host 任务行一次性物理删除
 	// （原生 DELETE，无软删改写；task 表无软删列；幂等——二次启动无命中行）

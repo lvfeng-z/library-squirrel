@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -95,6 +96,11 @@ func main() {
 	// Create App instance
 	app, err := NewApp()
 	if err != nil {
+		// 同数据目录已有应用实例持有库锁：本实例未初始化数据库与服务、未接管在途任务，
+		// 经单实例通道聚焦既有实例后退出
+		if errors.Is(err, errDataDirOwnedByAnotherInstance) {
+			exitFocusingRunningInstance()
+		}
 		logger.Log.Fatalf("Failed to create app: %v", err)
 	}
 
@@ -309,6 +315,21 @@ func main() {
 
 	// 关闭完成标记（如果进程异常退出，此行不会出现在日志中）
 	logger.Log.Info("[———————————————— Library Squirrel  已关闭🪂 ————————————————]")
+}
+
+// exitFocusingRunningInstance 数据目录同库被其他应用实例占用时的二启收尾：构造仅含单实例
+// 配置的极简应用实例——wails 检测到既有实例在运行即转发并按其退出码退出（既有实例聚焦
+// 主窗口）；未在 New 内退出属竞态（既有实例恰已退出，库锁判定已过期），记日志后按失败退出。
+// 本路径不携带深链转发：深链二启在 main 早期由 anotherInstanceRunning 探针先行处理
+func exitFocusingRunningInstance() {
+	_ = application.New(application.Options{
+		Name: "library-squirrel",
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: singleInstanceUniqueID(),
+		},
+	})
+	logger.Log.Warn("[main] 同数据目录已有应用实例在运行（数据库独占锁未取得），本实例退出")
+	os.Exit(1)
 }
 
 // cdpArgsFromEnv 读取 LS_CDP_PORT 环境变量构造 WebView2 附加浏览器参数。

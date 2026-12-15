@@ -13,10 +13,8 @@ import (
 )
 
 // TestValidateContractVersion 契约版本协商矩阵：currentContractVersion 跟随 SDK
-// transport.ContractVersion，minSupportedContractVersion=24（取消信号送进插件处理器：
-// SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参，接口签名更换属源码级
-// 破坏——经裁定立硬边界、不留 20-23 混装载状态，与第 9、10、12 代和第 19、20 代同派，
-// 变更叙述见 SDK 契约版本史 transport.ContractHistory 第 24 条），未声明（=0）视作低于
+// transport.ContractVersion，minSupportedContractVersion=25（流式父任务必须提供标识，
+// 变更叙述见 SDK 契约版本史 transport.ContractHistory 第 25 条），未声明（=0）视作低于
 // minSupported 拒载。
 func TestValidateContractVersion(t *testing.T) {
 	tests := []struct {
@@ -46,15 +44,14 @@ func TestValidateContractVersion(t *testing.T) {
 	}
 }
 
-// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 24（取消信号送进插件
-// 处理器：SDK dto.WorkFetcher 五方法与 Create 心跳接口各加 context 首参，源码级破坏），
-// 主程序最低支持版本 24（硬边界保持：v23 及以下插件包拒载），任一侧升版须同步更新本基线
+// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 25（主动创建与流式父任务标识），
+// 主程序最低支持版本 25（硬边界保持：v24 及以下插件包拒载），任一侧升版须同步更新本基线
 func TestContractVersionBaseline(t *testing.T) {
-	if pluginsdktransport.ContractVersion != 24 {
-		t.Errorf("SDK 当前契约版本 = %d, 期望 24", pluginsdktransport.ContractVersion)
+	if pluginsdktransport.ContractVersion != 25 {
+		t.Errorf("SDK 当前契约版本 = %d, 期望 25", pluginsdktransport.ContractVersion)
 	}
-	if minSupportedContractVersion != 24 {
-		t.Errorf("最低支持契约版本 = %d, 期望 24", minSupportedContractVersion)
+	if minSupportedContractVersion != 25 {
+		t.Errorf("最低支持契约版本 = %d, 期望 25", minSupportedContractVersion)
 	}
 }
 

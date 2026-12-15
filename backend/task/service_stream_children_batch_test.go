@@ -2,10 +2,12 @@ package task
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/site"
 
 	sdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
 )
@@ -200,11 +202,12 @@ func TestHandleCreateTaskStream_MultiBatchBlocksSameParent(t *testing.T) {
 }
 
 // TestHandleCreateTaskStream_BatchDanglingReference 悬空引用收流：批次块指称的父 ID 未出现过
-// → 协议违规计失败项，流上后续块丢弃（其后 task 块不落盘），违规前已到的父行与子行保留。
+// → 协议违规计失败项，流上后续块丢弃（其后 task 块不落盘），违规前已收批的父行与子行保留。
 func TestHandleCreateTaskStream_BatchDanglingReference(t *testing.T) {
 	svc, repo := newTestService(t)
-	in := make(chan *sdkdto.CreateStreamItem, 3)
+	in := make(chan *sdkdto.CreateStreamItem, 4)
 	in <- sdkdto.TaskItem(parentBlockOf("work-A", "work-A", childOf("a-1", "c-a1")))
+	in <- batchItem("work-A", true)
 	in <- batchItem("work-unknown", true, childOf("dangling-1", "c-d1"))
 	in <- sdkdto.TaskItem(parentBlockOf("work-B", "work-B", childOf("b-1", "c-b1")))
 	close(in)
@@ -317,9 +320,7 @@ func TestHandleCreateTaskStream_BatchMissingLastRollsBackAtStreamEnd(t *testing.
 	}
 }
 
-// TestHandleCreateTaskStream_EmptyPluginTaskIdParentBlocksIndependent 空 PluginTaskId 的父块
-// 无可指称键：每个父块独立建行、互不合并（空 ID 与任何块都不构成同父）。
-func TestHandleCreateTaskStream_EmptyPluginTaskIdParentBlocksIndependent(t *testing.T) {
+func TestHandleCreateTaskStream_RejectMissingParentID(t *testing.T) {
 	svc, repo := newTestService(t)
 	in := taskItemChan(
 		parentBlockOf("", "work-A", childOf("a-1", "c-a1")),
@@ -331,14 +332,8 @@ func TestHandleCreateTaskStream_EmptyPluginTaskIdParentBlocksIndependent(t *test
 		t.Fatalf("handleCreateTaskStream 返回错误: %v", err)
 	}
 	tasks, parents, errs := drainStreamFull(out)
-	if len(errs) != 0 {
-		t.Fatalf("期望零错误项，得到 %v", errs)
-	}
-	if parents != 2 || tasks != 2 {
-		t.Fatalf("期望 2 个独立 Parent + 2 个 Task，得到 parents=%d tasks=%d", parents, tasks)
-	}
-	if got := countParents(repo.tasks); got != 2 {
-		t.Fatalf("空 PluginTaskId 的父块应各自独立建行（2 个），得到 %d", got)
+	if len(errs) != 2 || parents != 0 || tasks != 0 || len(repo.tasks) != 0 {
+		t.Fatalf("缺标识的两棵树必须写前拒绝: %v parents=%d tasks=%d rows=%d", errs, parents, tasks, len(repo.tasks))
 	}
 }
 
@@ -376,5 +371,268 @@ func TestHandleCreateTaskStream_BatchChildSiteKeyInherit(t *testing.T) {
 		if wt.SiteID.Int64 != want {
 			t.Errorf("子任务 %s SiteID 应为 %d，得到 %d", tk.TaskName.String, want, wt.SiteID.Int64)
 		}
+	}
+}
+
+// ---- 创建状态生命周期：父行与创建状态同事务、收尾同事务开放执行、放弃转待清理 ----
+
+// UpdateCreationStatus 内存模拟创建状态迁移：仅命中仍处 expected 状态的行改写为 next
+// （与生产仓储语义一致），无记录账——迁移结果直接落在行上，断言经行状态读取
+func (f *fakeTaskRepo) UpdateCreationStatus(_ context.Context, ids []int64, expected, next int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idSet := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	for _, tk := range f.tasks {
+		if idSet[tk.GetID()] && tk.CreationStatus == expected {
+			tk.CreationStatus = next
+		}
+	}
+	return nil
+}
+
+// ListCreationGuardRows 内存模拟守卫读：请求行 + 请求行 pid 指向的所属父行（与生产 SQL 的
+// 「请求集 ∪ pid 子查询集」两级行集一致）
+func (f *fakeTaskRepo) ListCreationGuardRows(_ context.Context, ids []int64) ([]*entity.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idSet := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	pidSet := make(map[int64]bool)
+	for _, tk := range f.tasks {
+		if idSet[tk.GetID()] && tk.Pid.Valid {
+			pidSet[tk.Pid.Int64] = true
+		}
+	}
+	rows := make([]*entity.Task, 0)
+	for _, tk := range f.tasks {
+		if idSet[tk.GetID()] || pidSet[tk.GetID()] {
+			rows = append(rows, tk)
+		}
+	}
+	return rows, nil
+}
+
+// creationStatusOf 按任务名取落盘行的创建状态（未找到返回 -1）
+func creationStatusOf(ts []*entity.Task, name string) int {
+	for _, tk := range ts {
+		if tk.TaskName.String == name {
+			return tk.CreationStatus
+		}
+	}
+	return -1
+}
+
+// TestHandleCreateTaskStream_ClosedParentOpensExecutable 收批树收尾开放执行：流正常结束且末批
+// 合法 → 父行创建状态为可执行、子行为默认值（子行不携创建状态）。末批子行跨事务落库时
+// （批量缓存中途满批、收批标记后置于本批子行全部入队），收尾开放执行落在保存最后一批
+// 待写子行的事务——批量分片 [2,1] 锚定前段事务不含收尾标记、末事务一次收尾。
+func TestHandleCreateTaskStream_ClosedParentOpensExecutable(t *testing.T) {
+	svc, repo := newTestService(t)
+	in := make(chan *sdkdto.CreateStreamItem, 2)
+	in <- sdkdto.TaskItem(parentBlockOf("work-X", "work-X", childOf("inline-1", "c-1")))
+	in <- batchItem("work-X", true, childOf("b-1", "c-2"), childOf("b-2", "c-3"))
+	close(in)
+
+	out, err := svc.handleCreateTaskStream(context.Background(), in, testListener(), 2)
+	if err != nil {
+		t.Fatalf("handleCreateTaskStream 返回错误: %v", err)
+	}
+	if _, _, errs := drainStreamFull(out); len(errs) != 0 {
+		t.Fatalf("期望零错误项，得到 %v", errs)
+	}
+	// 首事务落 [inline-1,b-1]（收批标记未置，不收尾），末事务落 [b-2] 并收尾开放执行
+	if len(repo.createBatchSizes) != 2 || repo.createBatchSizes[0] != 2 || repo.createBatchSizes[1] != 1 {
+		t.Fatalf("期望批量分片 [2,1]（收尾在末事务），得到 %v", repo.createBatchSizes)
+	}
+	if got := creationStatusOf(repo.tasks, "work-X"); got != entity.TaskCreationExecutable {
+		t.Fatalf("收批树父行创建状态应为可执行 %d，得到 %d", entity.TaskCreationExecutable, got)
+	}
+	for _, name := range []string{"inline-1", "b-1", "b-2"} {
+		if got := creationStatusOf(repo.tasks, name); got != entity.TaskCreationExecutable {
+			t.Fatalf("子行 %s 创建状态应为默认可执行 %d，得到 %d", name, entity.TaskCreationExecutable, got)
+		}
+	}
+}
+
+// TestHandleCreateTaskStream_MissingLastCleansTreeKeepsFinishedSiblings 混合流逐棵判定
+// （不以整条流计数推定完成）：A 树收批开放执行、独立叶保留、B 树缺末批放弃清理——
+// A 的父行与子行带可执行状态保留，B 全部行删除，恰一条缺末批错误项。
+func TestHandleCreateTaskStream_MissingLastCleansTreeKeepsFinishedSiblings(t *testing.T) {
+	svc, repo := newTestService(t)
+	leaf := &sdkdto.TaskCreateResponse{TaskName: "leaf-1", SiteWorkId: "w-1", Url: "http://x/1", SiteKey: testSiteKey, ResourceType: entity.ResourceTypeImage}
+	in := make(chan *sdkdto.CreateStreamItem, 5)
+	in <- sdkdto.TaskItem(parentBlockOf("work-A", "work-A", childOf("a-1", "c-a1")))
+	in <- sdkdto.TaskItem(leaf)
+	in <- batchItem("work-A", true, childOf("a-2", "c-a2"))
+	in <- sdkdto.TaskItem(parentBlockOf("work-B", "work-B", childOf("b-1", "c-b1")))
+	in <- batchItem("work-B", false, childOf("b-2", "c-b2"))
+	close(in)
+
+	out, err := svc.handleCreateTaskStream(context.Background(), in, testListener(), 2)
+	if err != nil {
+		t.Fatalf("handleCreateTaskStream 返回错误: %v", err)
+	}
+	var errs []error
+	for item := range out {
+		if item.Error != nil {
+			errs = append(errs, item.Error)
+		}
+	}
+	if len(errs) != 1 || !errors.Is(errs[0], ErrChildrenBatchMissingLastBatch) {
+		t.Fatalf("期望恰 1 个 B 树缺末批错误项，得到 %v", errs)
+	}
+	// A 树（收批开放执行）与独立叶保留且可执行
+	if got := creationStatusOf(repo.tasks, "work-A"); got != entity.TaskCreationExecutable {
+		t.Fatalf("A 树父行应开放执行（创建状态 %d），得到 %d", entity.TaskCreationExecutable, got)
+	}
+	if got := creationStatusOf(repo.tasks, "leaf-1"); got != entity.TaskCreationExecutable {
+		t.Fatalf("独立叶应保留（默认可执行 %d），得到 %d", entity.TaskCreationExecutable, got)
+	}
+	for _, name := range []string{"work-B", "b-1", "b-2"} {
+		if creationStatusOf(repo.tasks, name) != -1 {
+			t.Fatalf("放弃树 %s 应随清理消亡，行仍存在", name)
+		}
+	}
+	if got := len(repo.tasks); got != 4 {
+		t.Fatalf("期望保留 4 行（A 父 + a-1/a-2 + leaf-1），得到 %d: %v", got, taskNamesInOrder(repo.tasks))
+	}
+}
+
+// failingCleanupRepo 清理失败注入：DeleteTask 报错，放弃树行保留（可观察放弃登记后的
+// 中间持久化状态）
+type failingCleanupRepo struct {
+	*fakeTaskRepo
+}
+
+func (r *failingCleanupRepo) DeleteTask(_ context.Context, _ []int64) ([]int64, error) {
+	return nil, errors.New("清理失败注入")
+}
+
+// TestHandleCreateTaskStream_MissingLastCleanupFailureKeepsTreeBlocked 放弃登记成功而清理失败：
+// 树行保留且父行创建状态=待清理——仍不可执行、手动删除被拒，结果按待确认透出。
+func TestHandleCreateTaskStream_MissingLastCleanupFailureKeepsTreeBlocked(t *testing.T) {
+	wrapped := &failingCleanupRepo{fakeTaskRepo: newFakeTaskRepo()}
+	siteSvc := site.NewService(fakeSiteRepo{})
+	svc := NewService(wrapped, fakeTransactor{}, nil, nil, siteSvc, nil, nil)
+
+	in := make(chan *sdkdto.CreateStreamItem, 2)
+	in <- sdkdto.TaskItem(parentBlockOf("work-X", "work-X", childOf("inline-1", "c-1")))
+	in <- batchItem("work-X", false, childOf("batch-1", "c-2"))
+	close(in)
+
+	out, err := svc.handleCreateTaskStream(context.Background(), in, testListener(), 100)
+	if err != nil {
+		t.Fatalf("handleCreateTaskStream 返回错误: %v", err)
+	}
+	var unknown int
+	var errs []error
+	for item := range out {
+		if item.Error != nil {
+			errs = append(errs, item.Error)
+			if item.Unknown {
+				unknown++
+			}
+		}
+	}
+	if len(errs) != 1 || unknown != 1 {
+		t.Fatalf("期望恰 1 个待确认错误项（清理失败），得到 errs=%v unknown=%d", errs, unknown)
+	}
+	if got := creationStatusOf(wrapped.tasks, "work-X"); got != entity.TaskCreationPendingCleanup {
+		t.Fatalf("放弃树父行创建状态应为待清理 %d，得到 %d", entity.TaskCreationPendingCleanup, got)
+	}
+	if len(wrapped.tasks) != 3 {
+		t.Fatalf("清理失败时树行应保留（父 + 2 子），得到 %d: %v", len(wrapped.tasks), taskNamesInOrder(wrapped.tasks))
+	}
+}
+
+// TestHandleCreateTaskStream_InlineParentAbnormalStaysBlocked 单批内联父任务异常结束
+// （取消意图终态）：树不开放执行、整树随清理消亡，错误项携带已透出子行折减数。
+func TestHandleCreateTaskStream_InlineParentAbnormalStaysBlocked(t *testing.T) {
+	svc, repo := newTestService(t)
+	in := make(chan *sdkdto.CreateStreamItem, 1)
+	in <- sdkdto.TaskItem(parentBlockOf("work-X", "work-X", childOf("inline-1", "c-1"), childOf("inline-2", "c-2")))
+	close(in)
+
+	out, err := svc.handleCreateTaskStreamWithOutcome(context.Background(), in, testListener(), 100,
+		&stubStreamOutcome{kind: sdkdto.CreateIntentCancelled})
+	if err != nil {
+		t.Fatalf("handleCreateTaskStreamWithOutcome 返回错误: %v", err)
+	}
+	var tasks, retracted int
+	var errs []error
+	for item := range out {
+		switch {
+		case item.Task != nil:
+			tasks++
+		case item.Error != nil:
+			errs = append(errs, item.Error)
+			retracted += item.RetractedTaskCount
+		}
+	}
+	if len(errs) != 1 || !errors.Is(errs[0], ErrChildrenBatchMissingLastBatch) || retracted != 2 || tasks != 2 {
+		t.Fatalf("期望恰 1 个缺末批错误项（折减数 2、透出 2 子），得到 errs=%v retracted=%d tasks=%d", errs, retracted, tasks)
+	}
+	if len(repo.tasks) != 0 {
+		t.Fatalf("异常结束的内联树应随清理消亡，得到 %v", taskNamesInOrder(repo.tasks))
+	}
+}
+
+// ---- 手动删除与未完成树隔离 ----
+
+// TestDeleteTaskRefusesUnfinishedTrees 手动删除守卫：所属父任务创建中/待清理时拒绝删除
+// （父行与子行保留），创建状态可执行的树照常删除——直接请求子任务同样按所属父任务判定。
+func TestDeleteTaskRefusesUnfinishedTrees(t *testing.T) {
+	svc, repo := newTestService(t)
+	newTask := func(name string, pid int64, creationStatus int) *entity.Task {
+		tk := entity.NewTask()
+		tk.TaskName = sql.NullString{String: name, Valid: true}
+		tk.HasChild = sql.NullBool{Bool: pid == 0, Valid: true}
+		if pid > 0 {
+			tk.Pid = sql.NullInt64{Int64: pid, Valid: true}
+		}
+		tk.CreationStatus = creationStatus
+		if err := repo.CreateTask(context.Background(), tk); err != nil {
+			t.Fatalf("播种任务 %s 失败: %v", name, err)
+		}
+		return tk
+	}
+
+	// 直接请求子任务：所属父任务创建中 → 拒绝
+	creatingParent := newTask("creating", 0, entity.TaskCreationInProgress)
+	creatingChild := newTask("creating-child", creatingParent.GetID(), entity.TaskCreationExecutable)
+	err := svc.DeleteTask(context.Background(), []int64{creatingChild.GetID()})
+	if !errors.Is(err, ErrTreeCreationUnfinished) {
+		t.Fatalf("创建中树的手动删除应被拒绝，得到 %v", err)
+	}
+	if len(repo.tasks) != 2 {
+		t.Fatalf("拒绝后树行应保留，得到 %v", taskNamesInOrder(repo.tasks))
+	}
+
+	// 请求父任务：待清理 → 拒绝
+	pendingParent := newTask("pending", 0, entity.TaskCreationPendingCleanup)
+	newTask("pending-child", pendingParent.GetID(), entity.TaskCreationExecutable)
+	if err := svc.DeleteTask(context.Background(), []int64{pendingParent.GetID()}); !errors.Is(err, ErrTreeCreationUnfinished) {
+		t.Fatalf("待清理树的手动删除应被拒绝，得到 %v", err)
+	}
+	if len(repo.tasks) != 4 {
+		t.Fatalf("拒绝后树行应保留，得到 %v", taskNamesInOrder(repo.tasks))
+	}
+
+	// 可执行树照常删除（整树含子行）
+	openParent := newTask("open", 0, entity.TaskCreationExecutable)
+	newTask("open-child", openParent.GetID(), entity.TaskCreationExecutable)
+	if err := svc.DeleteTask(context.Background(), []int64{openParent.GetID()}); err != nil {
+		t.Fatalf("可执行树删除失败: %v", err)
+	}
+	if creationStatusOf(repo.tasks, "open") != -1 || creationStatusOf(repo.tasks, "open-child") != -1 {
+		t.Fatalf("可执行树应随删除消亡，得到 %v", taskNamesInOrder(repo.tasks))
+	}
+	if len(repo.tasks) != 4 {
+		t.Fatalf("未完成的两组树应不受影响，得到 %v", taskNamesInOrder(repo.tasks))
 	}
 }

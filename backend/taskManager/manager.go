@@ -173,6 +173,12 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 		taskById[t.ID] = t
 	}
 
+	// 创建状态守卫：请求任务所属树尚未创建完成（创建中/待清理）时，整批执行操作在派发前
+	// 拒绝——未完成树的行集仍在增长，执行半截树不可预期
+	if err := ensureTreesCreationFinished(taskById, taskIds); err != nil {
+		return err
+	}
+
 	// 2. 重复执行保护改由创建层 claimTask/claimParent 原子保证(取代快照,消除 TOCTOU);
 	//    循环内仅做实时 isUnitLoaded 检查以跳过已加载单元。
 
@@ -262,6 +268,55 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 	}
 
 	return nil
+}
+
+// ensureTreesCreationFinished 执行入口创建状态守卫：按请求任务 ID 解析所属父任务（子任务→所属父，
+// 父任务/独立任务→自身），任一所属树的创建状态非可执行（创建中/待清理）即报错——直接请求子任务
+// 同样检查父任务。数据来自已装载的任务树核心行（ListTaskTreeCore 返回行含创建状态列）
+func ensureTreesCreationFinished(taskById map[int64]*domain.Task, taskIds []int64) error {
+	checked := make(map[int64]struct{}, len(taskIds))
+	blocked := make([]int64, 0)
+	for _, taskId := range taskIds {
+		rootTask := taskById[taskId]
+		if rootTask == nil {
+			continue
+		}
+		owner := taskId
+		if rootTask.Pid.Valid && rootTask.Pid.Int64 > 0 {
+			owner = rootTask.Pid.Int64
+		}
+		if _, done := checked[owner]; done {
+			continue
+		}
+		checked[owner] = struct{}{}
+		if ownerRow := taskById[owner]; ownerRow != nil && ownerRow.CreationStatus != domain.TaskCreationExecutable {
+			blocked = append(blocked, owner)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w（父任务 %v）", ErrTreeCreationUnfinished, blocked)
+}
+
+// guardTreesForDispatch 派发前的创建状态守卫（读库形态）：装载请求任务的任务树核心行后
+// 应用同一守卫。开始/重下载入口在写板块选择等执行设置前调用，未完成树不产生任何副作用
+func (m *Manager) guardTreesForDispatch(ctx context.Context, taskIds []int64) error {
+	if len(taskIds) == 0 {
+		return nil
+	}
+	tasks, err := m.repo.ListTaskTreeCore(ctx, taskIds)
+	if err != nil {
+		return err
+	}
+	if len(tasks) == 0 {
+		return nil // 请求 ID 无行：交由后续树装载路径返回既有 NotFound 语义
+	}
+	taskById := make(map[int64]*domain.Task, len(tasks))
+	for _, t := range tasks {
+		taskById[t.ID] = t
+	}
+	return ensureTreesCreationFinished(taskById, taskIds)
 }
 
 // processParentUnit 处理一个父任务单元:创建层 claim 父任务后构建其直接子任务（整树加载到 children 供聚合）。

@@ -83,7 +83,7 @@ type MyWorkFetcher struct{}
   "version": "1.0.0",
   "author": "author",
   "entryFile": "my_plugin.exe",
-  "contractVersion": 12,
+  "contractVersion": 25,
   "activation": {"type": 1},
   "extensions": {
     "workFetch": [
@@ -210,7 +210,7 @@ type MyWorkFetcher struct{}
 
 ### 契约版本协商
 
-`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 24，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:45`）与 `minSupportedContractVersion`（当前 24，`backend/plugin/extension/loader.go:53`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
+`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 25，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:45`）与 `minSupportedContractVersion`（当前 25，`backend/plugin/extension/loader.go:53`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
 
 **校验**（安装期预检 + 加载期终检，硬拒绝 + 清晰提示）：
 - 插件 `contractVersion` > 主程序 `current` → 插件太新，拒（提示升级主程序）。
@@ -244,6 +244,7 @@ type MyWorkFetcher struct{}
 - 22 — subtitle 存储角色与资源类型注册表投影查询：contract 包新增 `StoreTypeSubtitle` 常量（字幕轨角色：video 规约的可选轨、多语言字幕多例——语言维度由文件名承载，规约无语言字段）；LibraryQuery 线级新增 `ListResourceTypes` RPC（资源类型注册表投影，沿 ListSites 投影先例：内置 6 类+插件运行时注册的自定义类型，类型规约〔结构角色与必含/数量界、展示主体优先级链、各角色文件标准〕一并下发，插件一次拉取缓存消费），SDK `PluginContext` 查询方法组配套 `ListResourceTypes`。线级新增、纯加法（旧插件不调用、形态零变化）——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 22 的插件包对 current<22 的旧宿主仍在加载期被拒。
 - 23 — 作品集声明面开放站点侧元数据：`TaskWorkSetDTO` 加五个可选字段——`siteAuthorId`(4)/`siteWorkSetDescription`(5)/`siteUploadTime`(6)/`siteUpdateTime`(7)/`coverSiteWorkId`(8)，语义=站点作者标识/站点简介/站点侧上传时间/站点侧更新时间（毫秒时间戳）/封面作品（集内某件成员的站点作品标识）；全部 optional：不填=不写该列、填空串=清空（时间填 0=清空），作为「作品集站点侧元数据声明面已开放」的能力标识。加字段向前兼容（旧插件不填、线形态零变化），作为该能力标识升版——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 23 的插件包对 current<23 的旧宿主仍在加载期被拒。
 - 24 — 取消信号送进插件处理器：SDK `dto.WorkFetcher` 五方法（`Create`/`CreateWorkInfo`/`Retry`/`Pause`/`Stop`）与 Create 可选心跳接口 `HeartbeatCreateFetcher.CreateWithHeartbeat` 各加 `context.Context` 首参，SDK 服务端将调用上下文透传给插件处理器——宿主放弃等待（超时或主动取消）时取消信号随本次调用到达插件，插件据此中断手头的活（此前五个处理器拿不到调用上下文，主程序超时放弃后插件照旧跑完；`Start`/`Resume` 原本即带 ctx，行为不变）。线上协议不变（proto 消息与流形态零改动）。SDK 接口签名更换属源码级破坏（旧编译插件不复用、须随新签名重编）——与第 9、10、12 代同派（源码级破坏即升版并同步上移最低支持），并承第 19、20 代先例立硬边界、不留 20-23 混装载状态：主程序 `minSupportedContractVersion` 同步升 24（声明 23 及以下的插件包在新主程序加载期被拒载并提示升级，捆绑包随之重建）。
+- 25 — 新增 HostService.SubmitTasks 客户端流与可选提交接口，所有流式父任务必须提供 PluginTaskId。线级新增，行为不兼容，最低契约升至 25。旧插件须升级，新插件在旧宿主拒载。
 <!-- contract-history:end -->
 
 **填法（注意：手填，不自动跟随）**：插件作者须把 SDK 的 `ContractVersion` 常量（`github.com/lvfeng-z/library-squirrel-sdk/transport.ContractVersion`）**显式写进 plugin.json 的 `contractVersion` 字段**——该字段不会随 SDK 升版自动变化，SDK bump 后漏改即被主程序按「过旧」拒载。bump（提升契约版本）只在破坏性变更或新能力族标识时由 SDK 侧发起（删/改字段、删 RPC、改 DTO 结构/RPC 签名/前端 props 契约必 bump；proto 加字段、加 RPC 通常不 bump，但当其**开启一族新能力**（宿主/插件按契约版本识别该能力是否可用，如 v7 周边写面、v13 偏好域）时作为能力标识 bump）。加 RPC 不必然 bump 意味着版本门可能拦不住「同代宿主缺某端点」的组合——运行期探测约定见 5.1「Unimplemented 降级」。
@@ -1494,3 +1495,18 @@ parentTask := &sdkdto.TaskCreateResponse{
 
 1. **一律用 `identity.*` 常量，禁止手抄键值字面量**——统一引用防止拼写变体与注册表演进脱节，抄错会静默指向不存在的键而被拒（或指向错误站点）。
 2. **站点侧 ID 须为站点侧稳定 ID**（`SiteWorkId`/siteTagId/siteAuthorId/siteWorkSetId 取站点自身体系的持久标识，禁用展示名/列表序号/URL 临时参数）——稳定性契约与治理分层见规范第五、六节。
+
+## 插件直接提交任务（契约 25）
+
+激活后从插件上下文断言 `submit, ok := any(pluginContext).(dto.TaskSubmitter)`，不支持时提示升级。条目须属于本插件、已启用并注册作品执行者。宿主按当前连接核对身份，任务 URL 只作资料。以下两种清单片段均对应 SDK README「主动提交任务」里的可运行示例。
+
+- 只执行任务时使用 `"workFetch":[{"id":"main","name":"执行导入"}]`，在后台调用示例的单任务生产函数。保留 SDK 要求的 WorkFetcher 方法，直接提交不会回调 Create。
+- 兼具 URL 路由时使用 `"workFetch":[{"id":"main","name":"导入","urlPatterns":["^https://example[.]org/"]}]`。手工输入链接仍经 Create 路由，插件动作直接提交示例中的分批父子树。执行时按实际来源填写站点键和资源类型。
+
+单流最多 4096 个提交项，项 ID 最长 128 字节。所有流式父行须有 PluginTaskId，首块携带子行，续批沿用父标识和项 ID，最后一批填 last。独立任务可省略父标识。生产函数正常返回才表示完成，取消时返回 context.Canceled 等待清理回执。直接取消 RPC 可能丢失结果。保留、失败、清理数量均按叶子计。部分完成只允许重提回执中逐项确认为 none 的整项，unknown 或丢失回执须先核对任务管理。SDK 不重放。
+
+### 中断放弃与清理回执的时序
+
+取消、异常收流或缺末批声明的父树整树放弃：宿主先把该树持久化为「待清理」（执行与删除入口随即拒绝它），实际删除由宿主后台分批清理推进。回执最多等清理 5 秒（并受本次调用的截止时间约束）：窗口内确认清零的项按保留/回滚计数透出（放弃树的已透出子行经回滚计数折减）；超时或清理失败的项按 unknown 透出，清理仍在后台继续，完成后树行消失，宿主不补发回执。
+
+对插件可感知的行为约束：unknown 项的结果未定——插件须保留原始选择并暂停该项的重提（如本地导入工作台保留勾选集并阻止同选择集再次发起），直到用户在任务管理确认未保留后再发起新的创建；已完成（complete）与明确回滚（回执计数可核对）的项不受清理后台化影响。URL 入口同理：宿主在已写入或结果待确认时终止本次路由，不再尝试下一候选插件。

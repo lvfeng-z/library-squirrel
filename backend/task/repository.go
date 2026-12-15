@@ -534,6 +534,55 @@ func (r *TaskRepository) ListSchedule(ctx context.Context, ids []int64) ([]*doma
 	return r.ListStatus(ctx, ids)
 }
 
+// ListCreationGuardRows 创建状态守卫数据源：按任务 ID 集查核心行，并连带各行的所属父行
+// （id IN 集合 ∪ pid IN (SELECT pid FROM task WHERE id IN 集合)）——执行/删除入口按请求任务 ID
+// 解析所属父任务后核对创建状态，一次查询取齐两级行。事务感知（删除事务内复检走同一方法）。
+// 与删除链同款分片：请求行 id 与 pid 子查询两份 IN 列表同片展开，单语句绑定参数保持远低于
+// SQLite 变量上限；按 id 去重（同一行可能同时命中请求集与父行集）
+func (r *TaskRepository) ListCreationGuardRows(ctx context.Context, taskIds []int64) ([]*domain.Task, error) {
+	if len(taskIds) == 0 {
+		return make([]*domain.Task, 0), nil
+	}
+	db := r.dbFromCtx(ctx).WithContext(ctx)
+	seen := make(map[int64]struct{}, len(taskIds))
+	rows := make([]*domain.Task, 0, len(taskIds))
+	for _, shard := range shardInt64IDs(taskIds, deleteIDShardSize) {
+		idsStr := int64ArrayToString(shard)
+		var shardRows []*domain.Task
+		if err := db.Raw(fmt.Sprintf(
+			`SELECT * FROM task WHERE id IN (%[1]s) OR id IN (SELECT pid FROM task WHERE id IN (%[1]s))`,
+			idsStr)).Scan(&shardRows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range shardRows {
+			if _, dup := seen[row.GetID()]; dup {
+				continue
+			}
+			seen[row.GetID()] = struct{}{}
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+// UpdateCreationStatus 批量改写父任务创建状态（创建中→可执行的收尾、创建中→待清理的放弃登记）。
+// 仅命中当前仍处 expected 状态的行——状态迁移按单义方向推进，已开放执行的树不会被后续放弃
+// 登记改写。事务感知（收尾更新与最后一批子行写入同一事务）；IN 列表按删除链同款分片，
+// 多树交错流的大父任务集不触 SQLite 变量上限
+func (r *TaskRepository) UpdateCreationStatus(ctx context.Context, parentIds []int64, expected int, next int) error {
+	if len(parentIds) == 0 {
+		return nil
+	}
+	for _, shard := range shardInt64IDs(parentIds, deleteIDShardSize) {
+		if err := r.dbFromCtx(ctx).Model(&domain.Task{}).
+			Where("id IN ? AND creation_status = ?", shard, expected).
+			Update("creation_status", next).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // deleteIDShardSize SQLite 绑定变量分片批大小：SQLITE_MAX_VARIABLE_NUMBER=32766（mattn/go-sqlite3
 // 内置 SQLite ≥3.32 默认值），大选择集删除链的全 id IN 列表（如 6.8 万子行级）超限即报
 // 「too many SQL variables」整链失败（净室 C 清理实测：resource 引用清理与领域行删除双双超限）。
@@ -555,6 +604,39 @@ func shardInt64IDs(ids []int64, size int) [][]int64 {
 		shards = append(shards, ids[start:end])
 	}
 	return shards
+}
+
+// ListChildIdsBatch 按父行查下一批实际存在的子任务 ID（id 升序、limit 封顶）：后台分批清理
+// 的批次边界数据源——只取现存量、已删子行不回读，清理途中断点后按剩余子行继续。
+// 事务感知（批次查询与该批删除同一事务，杜绝跨事务的批间悬空）。
+func (r *TaskRepository) ListChildIdsBatch(ctx context.Context, pid int64, limit int) ([]int64, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var ids []int64
+	if err := r.dbFromCtx(ctx).WithContext(ctx).
+		Model(&domain.Task{}).
+		Where("pid = ?", pid).
+		Order("id ASC").
+		Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// ListUnfinishedCreationParentIds 启动接管扫描：以部分索引 idx_task_creation_unfinished
+// 圈定创建状态非可执行（创建中/待清理）的父任务行——创建状态仅流式父任务持有非零值，
+// 命中行集即未完成的树。启动恢复以索引区间探测圈定接管清单，不扫全表。
+func (r *TaskRepository) ListUnfinishedCreationParentIds(ctx context.Context) ([]int64, error) {
+	var ids []int64
+	if err := r.dbFromCtx(ctx).WithContext(ctx).
+		Model(&domain.Task{}).
+		Where("creation_status <> ?", domain.TaskCreationExecutable).
+		Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // ClearResourceTaskId 批量清空资源行对任务及其子任务的 task_id 引用（置 NULL=非任务产）。

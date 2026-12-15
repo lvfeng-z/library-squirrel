@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/library-squirrel/backend/base/logger"
@@ -134,6 +135,17 @@ type Repository interface {
 	ClearResourceTaskId(ctx context.Context, ids []int64) error
 	// BatchSetStatus 批量设置任务状态（同时更新 error_message）
 	BatchSetStatus(ctx context.Context, statuses map[int64]StatusUpdate) error
+	// ListCreationGuardRows 创建状态守卫数据源：按任务 ID 集查核心行并连带所属父行（事务感知，
+	// 执行/删除入口解析所属树后核对创建状态；删除事务内复检同源）
+	ListCreationGuardRows(ctx context.Context, taskIds []int64) ([]*entity.Task, error)
+	// UpdateCreationStatus 批量改写父任务创建状态（仅命中仍处 expected 状态的行；事务感知——
+	// 收尾开放执行与最后一批子行写入同一事务）
+	UpdateCreationStatus(ctx context.Context, parentIds []int64, expected int, next int) error
+	// ListChildIdsBatch 按父行查下一批实际存在的子任务 ID（id 升序、limit 封顶；事务感知——
+	// 后台分批清理的批次边界，批查询与该批删除同一事务）
+	ListChildIdsBatch(ctx context.Context, pid int64, limit int) ([]int64, error)
+	// ListUnfinishedCreationParentIds 启动接管扫描：以部分索引圈定创建状态非可执行的父任务行
+	ListUnfinishedCreationParentIds(ctx context.Context) ([]int64, error)
 	// ListBySiteAndSiteWorkID 根据站点和站点作品ID查询关联任务列表
 	ListBySiteAndSiteWorkID(ctx context.Context, siteId int64, siteWorkId string) ([]*entity.Task, error)
 }
@@ -226,6 +238,10 @@ type Service struct {
 	runningStopper   RunningStopper
 	workDirGetter    func() string
 	disambigMemory   DisambiguationMemory
+	// cleanupOnce/cleanupRunner 后台分批清理的单例启动面：首次登记放弃树时惰性创建
+	// 处理循环（进程生命周期常驻，队列排空后挂起等待下一次登记）
+	cleanupOnce   sync.Once
+	cleanupRunner *creationCleanupRunner
 }
 
 // NewService 创建任务服务。workDirGetter 供删除链清理下载暂存目录取 workDir
@@ -693,10 +709,16 @@ func (s *Service) CreateBuiltinTaskChildren(ctx context.Context, taskType string
 // 自然落在停止完成后）——运行态是瞬态、内存权威、不落库，运行判定由停止器按内存目标集
 // 自查，非运行任务（不在内存或已终态，含建树回滚删 Created 态树）在其内部快速直通；等待
 // 超时拒绝删除（提示稍后重试，不强行删除——删行但执行继续属不可预期态）。
+// 手动删除守卫：请求任务解析所属父任务后核对创建状态，创建中或待清理的树拒绝删除
+// （未完成树的行集仍在增长、已放弃树归清理入口处置）；删除事务内复检同一守卫，
+// 覆盖检查后状态变化。
 // 事务内先清 resource.task_id 引用再删任务行：外键强制下引用未清即删行被拒（NULL=非任务产）。
 // 提交后清理被删任务（含子任务）的下载暂存目录——暂存目录按任务 ID 派生，生命周期与任务行一致，
 // 任务行消亡即失去归属；删除时即时清理，不等启动清扫兜底
 func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
+	if err := s.refuseUnfinishedTrees(ctx, ids); err != nil {
+		return err
+	}
 	if s.runningStopper != nil {
 		if err := s.runningStopper.StopAndWaitTerminal(ctx, ids, deleteStopWaitTimeout); err != nil {
 			return err
@@ -704,6 +726,9 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 	}
 	var deletedIds []int64
 	if err := s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
+		if err := s.refuseUnfinishedTrees(txCtx, ids); err != nil {
+			return err
+		}
 		if err := s.repo.ClearResourceTaskId(txCtx, ids); err != nil {
 			return err
 		}
@@ -724,6 +749,49 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 		}
 	}
 	return nil
+}
+
+// refuseUnfinishedTrees 手动删除守卫：按请求任务 ID 解析所属父任务（子任务→所属父，
+// 父任务/独立任务→自身），任一所属树的创建状态非可执行（创建中/待清理）即拒绝本次删除。
+// 数据经 ListCreationGuardRows 一次取齐（请求行 + 所属父行，事务感知）
+func (s *Service) refuseUnfinishedTrees(ctx context.Context, ids []int64) error {
+	rows, err := s.repo.ListCreationGuardRows(ctx, ids)
+	if err != nil {
+		return err
+	}
+	rowById := make(map[int64]*entity.Task, len(rows))
+	for _, row := range rows {
+		rowById[row.GetID()] = row
+	}
+	checked := make(map[int64]struct{}, len(ids))
+	blocked := make([]int64, 0)
+	for _, id := range ids {
+		row := rowById[id]
+		if row == nil {
+			continue // 行不存在的 ID 交由删除链按既有语义处理
+		}
+		owner := id
+		if row.Pid.Valid && row.Pid.Int64 > 0 {
+			owner = row.Pid.Int64
+		}
+		if _, done := checked[owner]; done {
+			continue
+		}
+		checked[owner] = struct{}{}
+		if ownerRow := rowById[owner]; ownerRow != nil && ownerRow.CreationStatus != int(entity.TaskCreationExecutable) {
+			blocked = append(blocked, owner)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w（父任务 %v）", ErrTreeCreationUnfinished, blocked)
+}
+
+// openTreeCreation 独立短事务开放执行：已无待写行的父任务收尾（创建中 → 可执行）。
+// 仅命中仍处创建中的行，事务失败时状态保持创建中
+func (s *Service) openTreeCreation(ctx context.Context, parentId int64) error {
+	return s.repo.UpdateCreationStatus(ctx, []int64{parentId}, int(entity.TaskCreationInProgress), int(entity.TaskCreationExecutable))
 }
 
 // QueryTreeDataPage 查询任务树数据分页
@@ -1161,21 +1229,21 @@ func (a *taskRouteAdapter) Invoke(ctx context.Context, c *pluginTaskUrlListener.
 		// 流终态面（result 的意图/失败原因）随传：泵侧在 close(ch) 前写入、消费侧在
 		// itemChan 关闭后读取（happens-before 由 channel close 建立）——内联首批面的
 		// 未收批回滚判定依赖它（见 handleCreateTaskStreamWithOutcome）
-		streamCh, streamErr := a.service.handleCreateTaskStreamWithOutcome(ctx, itemCh, c, createStreamFlushBatchSize, result)
-		if streamErr != nil {
-			logger.Log.Errorf("处理流式任务失败 (plugin=%s): %v", pluginPublicId, streamErr)
-			return nil, route.Failed, failedCandidate(fmt.Sprintf("插件 %s 创建任务失败：%v", pluginName, streamErr))
+		stats := a.service.ConsumeTaskStream(ctx, c, itemCh, result)
+		count, failed = stats.Retained, stats.Failed
+		if stats.Unknown {
+			return nil, route.Failed, &candidateFailure{resp: &CreateTaskByURLResponse{AddedQuantity: count, Msg: fmt.Sprintf("已确认创建 %d 个任务，部分任务清理失败，结果待确认", count)}}
 		}
-		// 计数叶子级单元：leaf 与 child（Task 项），parent 容器（Parent 项）不计；
-		// 单项字段填充或落库失败以 Error 项计入失败数
-		for item := range streamCh {
-			if item.Task != nil {
-				count++
-			} else if item.Error != nil {
-				failed++
-				// 未收批统一回滚折减：缺末批错误项携带的已透出子行数从成功计数扣除
-				//（行已随父任务删除，不得计为已创建；见 handleCreateTaskStream 回滚分支）
-				count -= item.RetractedTaskCount
+		if ctx.Err() != nil {
+			return nil, route.Failed, failedCandidate(ctx.Err().Error())
+		}
+		if stats.Err != nil {
+			logger.Log.Errorf("处理流式任务失败 (plugin=%s): %v", pluginPublicId, stats.Err)
+			if count > 0 && failed == 0 {
+				return &CreateTaskByURLResponse{Succeed: true, AddedQuantity: count, Msg: fmt.Sprintf("成功创建 %d 个任务，部分任务未完成（详见日志）", count)}, route.Succeeded, nil
+			}
+			if count == 0 && failed > 0 {
+				return nil, route.Failed, failedCandidate(fmt.Sprintf("插件 %s 创建任务失败：%d 个失败（详见日志）", pluginName, failed))
 			}
 		}
 	} else {
@@ -1405,7 +1473,7 @@ func auditCrossSiteResponse(taskResp *sdkdto.TaskCreateResponse, listener *plugi
 // auditCrossSiteChild 跨站产出审计②（子行级：创建域 vs 归属域）：子行有效站点键（自带非空键，
 // 空=继承父键）≠ 父行站点键 → 记 Info 级结构化日志留痕。捕获批次内归属分裂（同一父批次下
 // 子任务归属到非创建域站点）。继承态（子行键为空）与同键态不判。内联子行与批次子行
-//（children_batch）同受审计，parentSiteKey 均取父任务块声明的 SiteKey。
+// （children_batch）同受审计，parentSiteKey 均取父任务块声明的 SiteKey。
 func auditCrossSiteChild(parentSiteKey string, childResp *sdkdto.TaskCreateChildResponse, listener *pluginTaskUrlListener.PluginWithExtension) {
 	if childResp.SiteKey == "" || childResp.SiteKey == parentSiteKey {
 		return
@@ -1505,9 +1573,11 @@ func responseLeafUnits(resp *sdkdto.TaskCreateResponse) int {
 // CreateTaskStreamChan Go 风格的流式任务创建通道
 // 用于异步流式处理插件返回的任务
 type CreateTaskStreamChan struct {
-	Task   *entity.Task
-	Parent *entity.Task // 父任务（如果是子任务的话）
-	Error  error
+	Index, Failed, Uncertain int
+	Unknown                  bool
+	Task                     *entity.Task
+	Parent                   *entity.Task // 父任务（如果是子任务的话）
+	Error                    error
 	// RetractedTaskCount 回滚折减数：未收批统一回滚的父任务，其子行此前已按 Task 项透出、
 	// 被消费方计入成功数——行已随父任务删除，消费方须从成功计数折减该数（随本父的
 	// 缺末批错误项携带）
@@ -1515,10 +1585,10 @@ type CreateTaskStreamChan struct {
 }
 
 // 子行批次块（children_batch）在流式聚合中的三类协议违规，均为插件侧协议错误，宿主按流错误
-// 收流并计一次失败项。悬空引用与收批后再到（前两类）丢弃流上后续块，已落库行照常落盘（部分
-// 完成语义）；流结束缺末批（第三类）按未收批统一回滚处置（决策4=甲）——不区分显式取消与
+// 收流并报告错误。违规后丢弃剩余块，未提交的树回滚。
+// 流结束缺末批按未收批统一回滚处置。
 // 异常中断（插件死亡/通道断/读挂起在宿主侧同表现为流结束未收批），父任务与全部已落库子行删除，
-// 显式取消的文案区分由插件侧意图终态承担；收批（last=true 已到）为原子提交点，其后不回滚。
+// 显式取消的文案由插件意图终态承担；合法末批通过校验后不再回滚。
 var (
 	// ErrChildrenBatchDanglingParent 悬空引用：批次块指称的父 ID 未出现过（含空 ID）或指向独立叶任务
 	ErrChildrenBatchDanglingParent = &pkgerr.BusinessError{Code: 500, Message: "子行批次块引用了未声明的父任务（plugin_task_id 未出现或指向独立叶任务）"}
@@ -1527,20 +1597,34 @@ var (
 	// ErrChildrenBatchMissingLastBatch 流结束缺末批：已开批的父任务至流关闭未收到 last 声明，
 	// 触发未收批统一回滚（父行与全部已落库子行删除）
 	ErrChildrenBatchMissingLastBatch = &pkgerr.BusinessError{Code: 500, Message: "流结束时子行批次序列缺少末批声明（last），父任务与已落库子行已统一回滚"}
+	// ErrTreeCreationAbandoned 收尾未提交的已收批树整树放弃：合法末批已到但其子行写入或收尾
+	// 开放执行的事务失败，树保持不可执行并清理，已透出子行经折减数纠偏
+	ErrTreeCreationAbandoned = &pkgerr.BusinessError{Code: 500, Message: "任务树创建收尾未提交，已放弃并清理"}
+	// ErrTreeCreationUnfinished 手动删除守卫：目标树的所属父任务仍处创建中（流式写入未收尾）
+	// 或待清理（已放弃等待清理入口处置），行集不允许经手动删除链变更
+	ErrTreeCreationUnfinished = &pkgerr.BusinessError{Code: 400, Message: "任务树尚未创建完成或已放弃待清理，不能删除"}
 )
 
 // streamParentState 流式聚合中一个已落库父任务的指称状态：行载体（子行回填 Pid 用）与站点键
-//（子行归属键的继承基准，取父任务块声明值，合并续块不改写）。批次进度两标志——开批（收到过
+// （子行归属键的继承基准，取父任务块声明值，合并续块不改写）。批次进度两标志——开批（收到过
 // 批次块）与收批（收到 last=true 末批）；未收批统一回滚（决策4）按双面判定：开批未收批（批次
 // 块面），或批次块从未到达而流终态为取消/失败（内联首批面——分帧插件首批随父块内联，见
 // inlineBatchUnclosedRollbackFace）。
-// emittedChildren 累计该父已按 Task 项透出（并计入消费方成功数）的子行数，回滚时作折减数
+// emittedChildren 累计该父已按 Task 项透出（并计入消费方成功数）的子行数，回滚时作折减数。
+// pendingRows 已入批量缓存、尚未随事务提交的行数（flushBatch 成功后扣减）。
+// creationClosed 收尾事务已提交（创建状态已开放执行）——该树保留、可执行。
+// writeFailed 该父的子行批量写入失败过一次：必要子行缺失，即使其后收到合法末批也不再收尾，
+// 整树放弃（收批不得越过已缺失的必要子行）。
 type streamParentState struct {
+	index           int
 	parent          *TaskWithWorkTask
 	siteKey         string
 	batchStarted    bool
 	batchClosed     bool
 	emittedChildren int
+	pendingRows     int
+	creationClosed  bool
+	writeFailed     bool
 }
 
 // createStreamFlushBatchSize 流式创建批量落库的每事务行数（flushBatch 的切片容量即事务边界，
@@ -1555,12 +1639,14 @@ const createStreamFlushBatchSize = 2000
 // task 块按 PluginTaskId 指称聚合：同 ID 的多块归入同一 parent（合并），让插件可把一个超大 work
 // 拆成多块流式发（如 local 扫描含大量文件的目录：边扫边发、复用同一 PluginTaskId），不同任务的
 // 块交错发送也各归其父（不依赖块位置）。子行批次块（children_batch）按 plugin_task_id 挂到既有
-// 父，last=true 即该父收批；同一父的内联子行与批次子行都计入该父。
-// 批次块协议违规按流错误收流：悬空引用与收批后再到计一次失败项并丢弃后续块，已落库行保留
-//（部分完成语义）；流结束缺 last 按未收批统一回滚（决策4=甲）——父行与全部已落库子行删除、
-// 批量缓存中未落库子行一并丢弃，不区分显式取消与异常中断（取消文案区分留给插件侧意图终态）；
-// 调用方 ctx 取消（=通道断）中断消费时同样落入回滚分支，回滚与收尾落盘以剥取消信号的
-// persistCtx 执行——源 ctx 已取消不致回滚事务失败。
+// 父，末批校验通过即收批。内联父任务须正常结束才提交。
+// 悬空引用与收批后再到均报告错误并丢弃后续块。
+// 流结束先完成批量事务，再处置未完成树：未开放执行（缺末批/流取消/协议违规/必要子行写入
+// 失败/收尾事务失败）的树逐棵放弃——登记待清理状态后交专用清理入口整树删除；已收批且收尾
+// 事务提交的树与独立叶子保留。
+// 取消和异常中断遵守相同的收尾规则。
+// 调用方 ctx 取消（=通道断）中断消费时同样落入放弃分支，放弃登记与收尾落盘以剥取消信号的
+// persistCtx 执行——源 ctx 已取消不致事务失败。
 // parent 即时落盘（CreateTask），leaf/child 进批量缓存经 CreateBatch 落盘；通过 channel 返回结果。
 func (s *Service) handleCreateTaskStream(ctx context.Context, itemChan <-chan *sdkdto.CreateStreamItem, listener *pluginTaskUrlListener.PluginWithExtension, batchSize int) (<-chan *CreateTaskStreamChan, error) {
 	// 无终态面（桩流/旧应答形态适配路径）：内联首批面维持提交语义（见下），批次块面不受影响
@@ -1581,7 +1667,7 @@ type streamOutcomeReader interface {
 // 插件分帧发射的首批即随父块内联（契约 21：大批次父块 children 携带首批），取消/失败落在
 // 首个批次块之前时该父的批次两标志均为 false，仅靠批次块判定会漏回滚（B3 实测缺陷 1：
 // 取消后父行+首批 2 万子行静默残留、零日志）。干净 EOF 与「转入解析」意图 = 单批原子提交点
-//（无批次块=无回滚面——单批全内联的正常完成形态）；nil（无终态面）维持既有提交语义。
+// （无批次块=无回滚面——单批全内联的正常完成形态）；nil（无终态面）维持既有提交语义。
 func inlineBatchUnclosedRollbackFace(outcome streamOutcomeReader) bool {
 	if outcome == nil {
 		return false
@@ -1590,6 +1676,111 @@ func inlineBatchUnclosedRollbackFace(outcome streamOutcomeReader) bool {
 		return true
 	}
 	return outcome.Reason() != ""
+}
+
+// CreationStats 只计已确认的叶子。Parent 表示该提交项仍保留父容器。
+type CreationStats struct {
+	Retained, Failed, RolledBack int
+	Parent, Unknown              bool
+	Err                          error
+}
+
+func (r *CreationStats) record(e *CreateTaskStreamChan) {
+	if e.Task != nil {
+		r.Retained++
+	}
+	if e.Error != nil {
+		r.Err = e.Error
+	}
+	r.Failed += e.Failed
+	r.Retained -= e.RetractedTaskCount + e.Uncertain
+	r.RolledBack += e.RetractedTaskCount
+	r.Unknown = r.Unknown || e.Unknown
+}
+
+type StreamStats struct {
+	CreationStats
+	Items map[int]*CreationStats
+}
+
+// Submission 将连接所属插件和清单条目绑定到本次消费。
+func (s *Service) Submission(plugin, id, site string) sdkdto.SubmitConsumer {
+	owner := &pluginTaskUrlListener.PluginWithExtension{Plugin: &entity.Plugin{PublicID: sql.NullString{String: plugin, Valid: true}}, ExtensionID: id, SiteKey: site}
+	return func(ctx context.Context, ch <-chan *sdkdto.CreateStreamItem, end *sdkdto.SubmitOutcome) *sdkdto.SubmitReceipt {
+		stats := s.ConsumeTaskStream(context.WithoutCancel(ctx), owner, ch, end)
+		receipt := &sdkdto.SubmitReceipt{Retained: int64(stats.Retained), Failed: int64(stats.Failed), RolledBack: int64(stats.RolledBack), Detail: end.Failure}
+		if stats.Err != nil && receipt.Detail == "" {
+			receipt.Detail = "创建任务失败"
+		}
+		indexes := make([]int, 0, len(end.IDs))
+		for i := range end.IDs {
+			indexes = append(indexes, i)
+		}
+		sort.Ints(indexes)
+		incomplete := false
+		for _, i := range indexes {
+			v := stats.Items[i]
+			state := sdkdto.SubmitNone
+			switch {
+			case v == nil || v.Unknown:
+				stats.Unknown = true
+				state = sdkdto.SubmitUnknown
+			case v.Retained > 0 || v.Parent:
+				state = sdkdto.SubmitComplete
+				if v.Failed > 0 || v.Err != nil || v.RolledBack > 0 {
+					state = sdkdto.SubmitPartial
+				}
+			}
+			if state != sdkdto.SubmitComplete {
+				incomplete = true
+			}
+			receipt.Items = append(receipt.Items, &sdkdto.SubmitItemResult{ItemId: end.IDs[i], State: state})
+		}
+		switch {
+		case stats.Unknown:
+			receipt.State = sdkdto.SubmitUnknown
+		case end.Cancelled:
+			receipt.State = sdkdto.SubmitCancelled
+		case incomplete || receipt.Detail != "" || stats.Failed > 0:
+			receipt.State = sdkdto.SubmitFailed
+			if stats.Retained > 0 {
+				receipt.State = sdkdto.SubmitPartial
+			}
+		default:
+			receipt.State = sdkdto.SubmitComplete
+		}
+		return receipt
+	}
+}
+
+// ConsumeTaskStream 接收宿主核实的插件、扩展点及站点身份。Items 以首个 task 块序号（从 1 开始）索引。
+func (s *Service) ConsumeTaskStream(ctx context.Context, owner *pluginTaskUrlListener.PluginWithExtension, items <-chan *sdkdto.CreateStreamItem, outcome streamOutcomeReader) StreamStats {
+	events, err := s.handleCreateTaskStreamWithOutcome(ctx, items, owner, createStreamFlushBatchSize, outcome)
+	stats := StreamStats{Items: make(map[int]*CreationStats)}
+	if err != nil {
+		stats.Err = err
+		return stats
+	}
+	for e := range events {
+		stats.record(e)
+		if e.Index == 0 {
+			continue
+		}
+		if stats.Items[e.Index] == nil {
+			stats.Items[e.Index] = &CreationStats{}
+		}
+		entry := stats.Items[e.Index]
+		entry.record(e)
+		if e.Parent != nil {
+			entry.Parent = true
+		}
+		// 整树放弃的两类错误项（缺末批 / 收尾未提交）：该父任务不再保留，消费方的父容器
+		// 计数随之撤下（已透出子行经折减数纠偏）
+		if errors.Is(e.Error, ErrChildrenBatchMissingLastBatch) || errors.Is(e.Error, ErrTreeCreationAbandoned) {
+			entry.Parent = false
+		}
+	}
+	return stats
 }
 
 // handleCreateTaskStreamWithOutcome handleCreateTaskStream 的终态面接线条目：outcome 携带
@@ -1608,20 +1799,40 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 		persistCtx := context.WithoutCancel(ctx)
 
 		siteCache := make(map[string]int)
-		batch := make([]*TaskWithWorkTask, 0, batchSize)
-		// 已落库父任务的指称表：PluginTaskId → 父行状态。父块必带首批子行内联（无 children 的
-		// task 块是独立叶、不进本表，批次块指向它即悬空引用）；空 PluginTaskId 无可指称键、
-		// 不登记——每个父块独立建行，永不与后续块合并
+		type pendingRow struct {
+			*TaskWithWorkTask
+			index int
+			state *streamParentState
+		}
+		batch := make([]pendingRow, 0, batchSize)
 		parents := make(map[string]*streamParentState)
 
-		// 批量保存缓存中的 leaf/child：核心行批量落库拿 id → 领域行批量绑定共享主键（同一事务）；
-		// 事务走 persistCtx——ctx 取消后已收批（last 已到）父任务的待落库子行仍完整收尾
-		//（收批=原子提交点，取消不得截断其子行集）
+		// 批量保存缓存中的 leaf/child：核心行批量落库拿 id → 领域行批量绑定共享主键 → 已收批
+		// 父任务的收尾开放执行，三者同一事务；事务走 persistCtx——ctx 取消后已收批（last 已到）
+		// 父任务的待落库子行仍完整收尾（收批=原子提交点，取消不得截断其子行集）。
+		// 收尾集合按父任务各自判定：已收批、无写入失败、且其全部待写行都落在本批中的父任务，
+		// 才随本事务开放执行——不以整条流的计数推定某棵树已完成；收尾事务失败时该父保持创建中
+		//（执行拦截继续生效），交由放弃登记处置
 		flushBatch := func() {
 			if len(batch) == 0 {
 				return
 			}
 			pending := batch
+			rowsByParent := make(map[*streamParentState]int)
+			for _, row := range pending {
+				if row.state != nil {
+					rowsByParent[row.state]++
+				}
+			}
+			closing := make(map[*streamParentState]int64, len(rowsByParent))
+			closeIds := make([]int64, 0, len(rowsByParent))
+			for state, n := range rowsByParent {
+				if state.batchClosed && !state.writeFailed && !state.creationClosed && state.pendingRows == n {
+					id := state.parent.Task.GetID()
+					closing[state] = id
+					closeIds = append(closeIds, id)
+				}
+			}
 			err := s.transactor.ExecInTransaction(persistCtx, func(txCtx context.Context) error {
 				coreBatch := make([]*entity.Task, 0, len(pending))
 				for _, pair := range pending {
@@ -1635,61 +1846,94 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 					pair.WorkTask.SetID(pair.Task.GetID())
 					workBatch = append(workBatch, pair.WorkTask)
 				}
-				return s.repo.CreateWorkTaskBatch(txCtx, workBatch)
-			})
-			if err != nil {
-				for range pending {
-					outChan <- &CreateTaskStreamChan{Error: err}
+				if err := s.repo.CreateWorkTaskBatch(txCtx, workBatch); err != nil {
+					return err
 				}
+				return s.repo.UpdateCreationStatus(txCtx, closeIds, int(entity.TaskCreationInProgress), int(entity.TaskCreationExecutable))
+			})
+			for _, row := range pending {
+				if err != nil {
+					if row.state != nil {
+						row.state.writeFailed = true
+					}
+					outChan <- &CreateTaskStreamChan{Index: row.index, Error: err, Failed: 1}
+					continue
+				}
+				if row.state != nil {
+					row.state.emittedChildren++
+					row.state.pendingRows--
+					if _, ok := closing[row.state]; ok {
+						row.state.creationClosed = true
+					}
+				}
+				outChan <- &CreateTaskStreamChan{Index: row.index, Task: row.Task}
 			}
 			batch = batch[:0]
 		}
 
-		// appendChildren 把子行挂到指定父（回填 Pid）并进批量缓存，逐行经 outChan 透出；
-		// 内联子行与批次子行同经此通路。state 非空时累计该父已透出子行数（回滚折减数；
-		// 空 PluginTaskId 父不进指称表、无回滚面，state 传 nil）
 		appendChildren := func(parentId int64, state *streamParentState, children []*TaskWithWorkTask) {
 			for _, child := range children {
 				child.Task.Pid = sql.NullInt64{Int64: parentId, Valid: true}
-				batch = append(batch, child)
+				if state != nil {
+					state.pendingRows++
+				}
+				batch = append(batch, pendingRow{child, state.index, state})
 				if len(batch) >= batchSize {
 					flushBatch()
 				}
-				outChan <- &CreateTaskStreamChan{Task: child.Task}
-				if state != nil {
-					state.emittedChildren++
-				}
+
 			}
 		}
 
 		streamViolated := false
 		ctxCancelled := false
+		index := 0
 	itemLoop:
-		for item := range itemChan {
+		for {
+			var item *sdkdto.CreateStreamItem
+			var ok bool
 			select {
 			case <-ctx.Done():
-				// ctx 取消=通道断（插件死亡/调用方放弃，决策4 明列形态）：不裸退——跳出消费
-				// 循环后走流结束分支执行未收批统一回滚（回滚语义优先于既有早退语义）
 				ctxCancelled = true
 				break itemLoop
-			default:
+			case item, ok = <-itemChan:
+				if !ok || ctx.Err() != nil {
+					ctxCancelled = ctx.Err() != nil
+					break itemLoop
+				}
 			}
 
 			taskResp := item.Task()
 			if taskResp != nil {
-				plan, err := s.planCreateResponse(ctx, taskResp, listener, siteCache)
+				index++
+				key := index
+				if len(taskResp.Children) > 0 {
+					if strings.TrimSpace(taskResp.PluginTaskId) == "" {
+						outChan <- &CreateTaskStreamChan{Index: key, Failed: len(taskResp.Children), Error: errors.New("流式父任务缺少 PluginTaskId")}
+						continue
+					}
+					if st := parents[taskResp.PluginTaskId]; st != nil {
+						key = st.index
+						if st.batchClosed {
+							outChan <- &CreateTaskStreamChan{Index: key, Failed: len(taskResp.Children), Error: ErrChildrenBatchAfterLastBatch}
+							streamViolated = true
+							break
+						}
+					}
+				}
+				plan, err := s.planCreateResponse(persistCtx, taskResp, listener, siteCache)
 				if err != nil {
-					outChan <- &CreateTaskStreamChan{Error: err}
+					outChan <- &CreateTaskStreamChan{Index: key, Failed: responseLeafUnits(taskResp), Error: err}
 					continue
 				}
 
 				if plan.leaf != nil {
 					// 独立 leaf：进批量缓存
-					batch = append(batch, plan.leaf)
+					batch = append(batch, pendingRow{plan.leaf, key, nil})
 					if len(batch) >= batchSize {
 						flushBatch()
 					}
-					outChan <- &CreateTaskStreamChan{Task: plan.leaf.Task}
+
 					continue
 				}
 
@@ -1700,15 +1944,17 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 					parent = existed.parent
 					parentState = existed
 				} else {
-					if err := s.persistPlanPair(ctx, plan.parent); err != nil {
-						outChan <- &CreateTaskStreamChan{Error: err}
+					// 流式父任务首写：创建状态=创建中随父行同一事务落库（同一 INSERT），收尾开放
+					// 执行前该树不可执行；独立叶子与非流式创建不受此状态约束（默认可执行）
+					plan.parent.Task.CreationStatus = int(entity.TaskCreationInProgress)
+					if err := s.persistPlanPair(persistCtx, plan.parent); err != nil {
+						outChan <- &CreateTaskStreamChan{Index: key, Failed: len(plan.children), Error: err}
 						continue
 					}
-					outChan <- &CreateTaskStreamChan{Parent: plan.parent.Task}
-					if taskResp.PluginTaskId != "" {
-						parentState = &streamParentState{parent: plan.parent, siteKey: taskResp.SiteKey}
-						parents[taskResp.PluginTaskId] = parentState
-					}
+					outChan <- &CreateTaskStreamChan{Index: key, Parent: plan.parent.Task}
+					parentState = &streamParentState{index: key, parent: plan.parent, siteKey: taskResp.SiteKey}
+					parents[taskResp.PluginTaskId] = parentState
+
 				}
 				appendChildren(parent.Task.GetID(), parentState, plan.children)
 				continue
@@ -1720,27 +1966,27 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 			}
 			state, ok := parents[batchBlock.PluginTaskId]
 			if !ok {
-				outChan <- &CreateTaskStreamChan{Error: fmt.Errorf("%w（plugin_task_id=%q）", ErrChildrenBatchDanglingParent, batchBlock.PluginTaskId)}
+				outChan <- &CreateTaskStreamChan{Failed: len(batchBlock.Items), Error: fmt.Errorf("%w（plugin_task_id=%q）", ErrChildrenBatchDanglingParent, batchBlock.PluginTaskId)}
 				streamViolated = true
 				break
 			}
 			if state.batchClosed {
-				outChan <- &CreateTaskStreamChan{Error: fmt.Errorf("%w（plugin_task_id=%q）", ErrChildrenBatchAfterLastBatch, batchBlock.PluginTaskId)}
+				outChan <- &CreateTaskStreamChan{Failed: len(batchBlock.Items), Error: fmt.Errorf("%w（plugin_task_id=%q）", ErrChildrenBatchAfterLastBatch, batchBlock.PluginTaskId)}
 				streamViolated = true
 				break
 			}
-			// 批次进度随块到达推进（与子行字段填充成败无关——协议形状与行有效性分层）
+
 			state.batchStarted = true
-			if batchBlock.Last {
-				state.batchClosed = true
-			}
-			children, err := s.planChildrenBatch(ctx, state.siteKey, batchBlock.Items, listener, siteCache)
+
+			children, err := s.planChildrenBatch(persistCtx, state.siteKey, batchBlock.Items, listener, siteCache)
 			if err != nil {
-				// 批次内子行字段填充失败：本批块计失败项，流照常继续（与 task 块填充失败同语义）
-				outChan <- &CreateTaskStreamChan{Error: err}
+				outChan <- &CreateTaskStreamChan{Index: state.index, Failed: len(batchBlock.Items), Error: err}
 				continue
 			}
 			appendChildren(state.parent.Task.GetID(), state, children)
+			// 收批标记后置到本批子行全部入队之后：末批子行跨事务落库时（批量缓存中途满批），
+			// 前段事务不满足收尾条件，收尾开放执行落在保存最后一批待写子行的事务
+			state.batchClosed = batchBlock.Last
 		}
 
 		if streamViolated {
@@ -1759,60 +2005,83 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 				}
 			}
 		}
-		if !streamViolated || ctxCancelled {
-			// 流结束（正常收尾，或 ctx 取消=通道断——含违规排空中途取消）：未收批（无
-			// last）的父任务按未收批统一回滚（决策4=甲）——父行与全部已落库子行删除，不区分
-			// 显式取消与异常中断（取消文案区分留给插件侧意图终态）；无开批父的流（零任务早退、
-			// 内联形态）无回滚面，天然不受影响。违规收流且排空至流关闭（未取消）时本分支不进
-			//——悬空引用/收批后再到两类违规保持既有部分完成语义。
-			// 未收批判定双面（B3 缺陷 1 修复）：①批次块面（既有）——开批未收批；②内联首批面
-			//（新增）——批次块从未到达的父，在流终态为「已取消」意图或失败收尾时同属未收批
-			//（插件分帧首批随父块内联，取消/失败落在首个批次块前仅此面可达）；收批（last=true）
-			// 为原子提交点、单批全内联的干净收尾为隐式提交点，均不回滚
-			rollbackParentIds := make([]int64, 0, len(parents))
-			for _, state := range parents {
-				if state.batchClosed {
+		flushBatch()
+
+		// 收尾开放执行（无待写行形态）：已收批父任务的待写子行已全部随事务提交（含零行末批——
+		// 合法末批只声明收批不携行），用独立短事务开放执行；开放失败保持创建中（仍拦截执行），
+		// 交由下方放弃登记处置
+		for _, state := range parents {
+			if state.batchClosed && !state.writeFailed && !state.creationClosed && state.pendingRows == 0 {
+				if err := s.openTreeCreation(persistCtx, state.parent.Task.GetID()); err != nil {
+					logger.Log.Errorf("[Task] 父任务 %q 收尾开放执行失败: %v", state.parent.Task.GetID(), err)
 					continue
 				}
-				if state.batchStarted || inlineBatchUnclosedRollbackFace(outcome) {
-					rollbackParentIds = append(rollbackParentIds, state.parent.Task.GetID())
-				}
+				state.creationClosed = true
 			}
-			rollbackSet := make(map[int64]bool, len(rollbackParentIds))
-			for _, id := range rollbackParentIds {
-				rollbackSet[id] = true
-			}
-			if len(rollbackParentIds) > 0 {
-				// 批量缓存中属待回滚父的未落库子行一并丢弃：父行将删，落盘即成 pid 悬空引用；
-				// 独立 leaf 的 Pid 无效（Int64=0）不命中任何父 ID，不受回滚过滤影响
-				kept := batch[:0]
-				for _, pair := range batch {
-					if !rollbackSet[pair.Task.Pid.Int64] {
-						kept = append(kept, pair)
+		}
+
+		abnormal := ctxCancelled || streamViolated || inlineBatchUnclosedRollbackFace(outcome)
+
+		// 单批内联父任务（children_batch 批次块从未到达）：正常流结束才有资格开放执行——
+		// 沿用各入口既有的正常流结束判定（干净 EOF / 转入解析意图为正常，取消意图与失败
+		// 收尾为异常）；已发父和子、但异常结束的树仍为未完成，落入放弃登记
+		if !abnormal {
+			for _, state := range parents {
+				if !state.batchStarted && !state.batchClosed && !state.writeFailed && !state.creationClosed {
+					if err := s.openTreeCreation(persistCtx, state.parent.Task.GetID()); err != nil {
+						logger.Log.Errorf("[Task] 父任务 %q 开放执行失败: %v", state.parent.Task.GetID(), err)
+						continue
 					}
-				}
-				batch = kept
-				// 复用批量删除链（先停后删直通 Created 态 → 清 resource.task_id 引用 → 领域行 →
-				// 核心行，单事务），以 persistCtx 执行——源 ctx 已取消（通道断）时回滚事务仍须
-				// 落地（仅剥取消信号，事务连接与 dbFromCtx 纪律不变）；15 万行级回滚占 SQLite
-				// 唯一写连接，事务时长见方案风险3
-				if err := s.DeleteTask(persistCtx, rollbackParentIds); err != nil {
-					logger.Log.Errorf("[Task] 未收批统一回滚失败（父任务 %v）: %v", rollbackParentIds, err)
-				}
-			}
-			// 缺末批错误项随回滚折减数透出：判定集与回滚集同源（双面谓词），内联面回滚的
-			// 父同样计一项（已透出子行数全数折减）
-			for id, state := range parents {
-				if rollbackSet[state.parent.Task.GetID()] {
-					outChan <- &CreateTaskStreamChan{
-						Error:              fmt.Errorf("%w（plugin_task_id=%q）", ErrChildrenBatchMissingLastBatch, id),
-						RetractedTaskCount: state.emittedChildren,
-					}
+					state.creationClosed = true
 				}
 			}
 		}
 
-		flushBatch()
+		// 放弃登记与后台清理：未开放执行的树（缺末批、流取消/协议违规、必要子行写入失败、收尾
+		// 事务失败）逐棵判定为放弃。先持久化待清理状态（此后执行入口与手动删除均被拒），实际
+		// 删除交后台分批清理（creation_cleanup）——登记失败由清理入口按有界退避重试补偿登记。
+		abandonedIds := make([]int64, 0, len(parents))
+		for _, state := range parents {
+			if !state.creationClosed {
+				abandonedIds = append(abandonedIds, state.parent.Task.GetID())
+			}
+		}
+		if len(abandonedIds) > 0 {
+			if err := s.repo.UpdateCreationStatus(persistCtx, abandonedIds, int(entity.TaskCreationInProgress), int(entity.TaskCreationPendingCleanup)); err != nil {
+				logger.Log.Errorf("[Task] 未完成树放弃登记失败（父任务 %v）: %v", abandonedIds, err)
+			}
+		}
+		cleanupGroup := s.enqueueCreationCleanup(abandonedIds)
+		// 回执等待：全部放弃树在回执窗口内落定（清理确认或本轮放弃）才继续透出；窗口取
+		// 调用方截止时间与回执上限的更早者（源 ctx 已取消时改用剥离面按上限等待——在线取消
+		// 的回执最多等清理一个窗口，超时后清理继续在后台运行，重启后由接管续清）
+		cleanupGroup.waitSettled(ctx, persistCtx)
+		// 缺末批错误项随折减数透出（已透出子行数全数折减）；已收批但收尾未提交的树以放弃
+		// 哨兵错误透出——其末批合法，失败面在子行写入或开放执行的事务。回执窗口内未能确认
+		// 清零（超时/清理失败）的树按待确认透出，树行保持待清理状态持续拦截执行
+		for id, state := range parents {
+			if state.creationClosed {
+				continue
+			}
+			cleanupErr, settled := cleanupGroup.resultOf(state.parent.Task.GetID())
+			if settled && cleanupErr == nil {
+				sentinel := error(ErrChildrenBatchMissingLastBatch)
+				if state.batchClosed {
+					sentinel = ErrTreeCreationAbandoned
+				}
+				outChan <- &CreateTaskStreamChan{Index: state.index,
+					Error:              fmt.Errorf("%w（plugin_task_id=%q）", sentinel, id),
+					RetractedTaskCount: state.emittedChildren,
+				}
+				continue
+			}
+			detail := "清理未能在回执窗口内确认，仍在后台进行"
+			if settled {
+				detail = cleanupErr.Error()
+			}
+			outChan <- &CreateTaskStreamChan{Index: state.index, Unknown: true, Uncertain: state.emittedChildren, Error: fmt.Errorf("父任务 %q 结果待确认（%s）", id, detail)}
+		}
+
 	}()
 
 	return outChan, nil
@@ -1820,7 +2089,7 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 
 // taskItemsFromResponses 把旧「纯应答 channel」流产物（SDK 保留兼容形态）适配为条目形态：
 // 每条应答包装为 task 块条目，源 channel 关闭即关闭条目 channel。条目形态是流式消费的统一入口
-//（可携 task 块与子行批次块），旧形态经本适配零改动接入。
+// （可携 task 块与子行批次块），旧形态经本适配零改动接入。
 func taskItemsFromResponses(respCh <-chan *sdkdto.TaskCreateResponse) <-chan *sdkdto.CreateStreamItem {
 	itemCh := make(chan *sdkdto.CreateStreamItem)
 	go func() {
