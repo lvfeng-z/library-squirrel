@@ -48,6 +48,11 @@ type Manager struct {
 	parentMap map[int64]*ParentTask
 	// 等待信号量的任务队列（FIFO）
 	waitingQueue []*ManagedTask
+	// 在途唤醒登记：taskId → 本次排队标识。同一排队至多一个在途唤醒；可用空槽数按登记数
+	// 扣减（只约束唤醒发送量，实际槽位仍由信号量决定），投递结果反馈后核销或撤销
+	pendingWake map[int64]uint64
+	// 排队标识分配（每次进入等待队列递增；0 表示不在队列）
+	queueTokenSeq atomic.Uint64
 	// 互斥锁
 	mu sync.RWMutex
 	// 优雅关闭标记
@@ -146,6 +151,7 @@ func NewManager(maxParallel int, repo Repository, pusher TaskEventPusher, deps *
 		parentMap:              make(map[int64]*ParentTask),
 		runtimeIndex:           make(map[int64]any),
 		waitingQueue:           make([]*ManagedTask, 0),
+		pendingWake:            make(map[int64]uint64),
 		maxParallel:            maxParallel,
 		semaphore:              make(chan struct{}, maxParallel),
 		pendingStatusUpdates:   make(map[int64]task.StatusUpdate),
@@ -539,17 +545,137 @@ func (m *Manager) dispatch(task *ManagedTask) bool {
 	return true
 }
 
-// dispatchFromQueue 信号量槽位释放后唤醒等待队列:向队首投 cmdResume,actor 重新竞争槽位(取到则 dequeueSelf 出队,取不到则留在队内)。
+// dispatchFromQueue 信号量槽位释放后的等待队列唤醒：锁内按队列顺序选择「本次排队尚无在途
+// 唤醒」的等待任务，按可用空槽数（扣除在途唤醒登记）登记在途后锁外逐个投递内部唤醒命令。
+// 同一次排队至多一个在途唤醒，连续释放的多个空槽可依次选中不同等待者；在途扣减只约束
+// 发送量，实际槽位仍由信号量决定
 func (m *Manager) dispatchFromQueue() {
+	type queuedWake struct {
+		task  *ManagedTask
+		token uint64
+	}
 	m.mu.Lock()
-	if len(m.waitingQueue) > 0 {
-		task := m.waitingQueue[0]
-		m.mu.Unlock()
-		logger.Log.Debugf("[TaskManager] dispatchFromQueue 唤醒等待队列任务 %d (队内剩 %d)", task.taskId, len(m.waitingQueue)-1)
-		task.postCmd(taskCmd{kind: cmdResume})
-		return
+	avail := cap(m.semaphore) - len(m.semaphore) - len(m.pendingWake)
+	if avail < 0 {
+		avail = 0
+	}
+	wakes := make([]queuedWake, 0, avail)
+	for _, t := range m.waitingQueue {
+		if avail == 0 {
+			break
+		}
+		if _, inFlight := m.pendingWake[t.taskId]; inFlight {
+			continue
+		}
+		token := t.queueToken.Load()
+		m.pendingWake[t.taskId] = token
+		wakes = append(wakes, queuedWake{task: t, token: token})
+		avail--
 	}
 	m.mu.Unlock()
+	for _, w := range wakes {
+		logger.Log.Debugf("[TaskManager] 唤醒等待队列任务 %d (排队标识 %d)", w.task.taskId, w.token)
+		m.postWake(w.task, w.token)
+	}
+}
+
+// nextQueueToken 分配本次排队标识（调用方持 m.mu，随队列登记一并发布）
+func (m *Manager) nextQueueToken() uint64 {
+	return m.queueTokenSeq.Add(1)
+}
+
+// wakeRetryAttempts/wakeRetryInterval 内部唤醒投递的有界重试参数：命令通道忙时按间隔重试，
+// 耗尽后撤销在途登记、留待下次槽位释放重新调度
+const (
+	wakeRetryAttempts = 50
+	wakeRetryInterval = 2 * time.Millisecond
+)
+
+// postWake 投递内部唤醒命令；命令通道忙时转后台有界重试（重试期间在途登记保留，持续约束
+// 同一排队的重复唤醒）
+func (m *Manager) postWake(task *ManagedTask, token uint64) {
+	if task.postCmd(taskCmd{kind: cmdWake, queueToken: token}) {
+		return
+	}
+	go m.retryWake(task, token)
+}
+
+// retryWake 命令通道忙的内部唤醒有界重试：每轮先核对在途登记仍对应当前排队标识（登记已被
+// 撤销或换轮即作废退出，不投递迟到旧唤醒），重试耗尽撤销在途登记并留待下次槽位释放重新调度
+func (m *Manager) retryWake(task *ManagedTask, token uint64) {
+	for i := 0; i < wakeRetryAttempts; i++ {
+		time.Sleep(wakeRetryInterval)
+		m.mu.Lock()
+		cur, inFlight := m.pendingWake[task.taskId]
+		m.mu.Unlock()
+		if !inFlight || cur != token {
+			return
+		}
+		if task.postCmd(taskCmd{kind: cmdWake, queueToken: token}) {
+			return
+		}
+	}
+	m.revokeWake(task.taskId, token)
+	logger.Log.Warnf("[TaskManager] 任务 %d 内部唤醒重试耗尽, 撤销在途登记(排队标识 %d)", task.taskId, token)
+}
+
+// revokeWake 撤销指定排队标识的在途唤醒登记：仅当登记仍对应该标识时核销，新一轮登记不受
+// 迟到撤销影响
+func (m *Manager) revokeWake(taskId int64, token uint64) {
+	m.mu.Lock()
+	if cur, ok := m.pendingWake[taskId]; ok && cur == token {
+		delete(m.pendingWake, taskId)
+	}
+	m.mu.Unlock()
+}
+
+// discardOrphanWake 失效内部唤醒的残留清理：控制对象已被摘除（taskMap 不再登记本对象）时，
+// 其排队条目与在途登记一并作废，不继续占据等待队列与在途额度；其余失效形态（摘队待控制、
+// 换轮）的登记归各自路径收口
+func (m *Manager) discardOrphanWake(task *ManagedTask) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.taskMap[task.taskId]; ok && cur == task {
+		return
+	}
+	kept := make([]*ManagedTask, 0, len(m.waitingQueue))
+	for _, t := range m.waitingQueue {
+		if t.taskId != task.taskId {
+			kept = append(kept, t)
+		}
+	}
+	m.waitingQueue = kept
+	delete(m.pendingWake, task.taskId)
+}
+
+// restoreQueueEligibility 控制命令拒投后恢复等待资格：核对同一控制对象（taskMap 仍登记本
+// 对象）与同一排队身份仍有效（仍处等待状态、任务级 ctx 存活）后，按原排队标识重新登记等待
+// 队列并触发一次调度，使被拒投的等待任务不滞留在队列之外
+func (m *Manager) restoreQueueEligibility(task *ManagedTask) bool {
+	if task.GetState() != TaskStateWaiting || task.ctx.Err() != nil || isTerminalState(task.GetState()) {
+		return false
+	}
+	restored := false
+	m.mu.Lock()
+	if cur, ok := m.taskMap[task.taskId]; ok && cur == task {
+		already := false
+		for _, t := range m.waitingQueue {
+			if t.taskId == task.taskId {
+				already = true
+				break
+			}
+		}
+		if !already {
+			m.waitingQueue = append(m.waitingQueue, task)
+			restored = true
+		}
+	}
+	m.mu.Unlock()
+	if restored {
+		logger.Log.Infof("[TaskManager] 任务 %d 控制命令拒投, 恢复等待资格(排队标识 %d)", task.taskId, task.queueToken.Load())
+		m.dispatchFromQueue()
+	}
+	return restored
 }
 
 // nextConfirmRequestID 分配本轮确认请求标识（每次进入确认等待一个独立标识）
@@ -637,7 +763,8 @@ func (m *Manager) removeWaitingForInput(taskId int64) {
 	}
 }
 
-// removeFromQueue 从等待队列中移除指定任务(Pause/Stop 第一阶段清队列用)
+// removeFromQueue 从等待队列中移除指定任务并结束其在途唤醒登记（暂停/停止/按插件终止
+// 撤销等待资格的第一段；控制命令拒投时经 restoreQueueEligibility 按同一排队身份恢复）
 func (m *Manager) removeFromQueue(taskId int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -649,6 +776,7 @@ func (m *Manager) removeFromQueue(taskId int64) {
 		kept = append(kept, t)
 	}
 	m.waitingQueue = kept
+	delete(m.pendingWake, taskId)
 }
 
 // PauseTaskTrees 批量暂停任务:对每个 taskId 的目标(父→整树、叶子→自身、独立→自身)投 cmdPause
@@ -707,7 +835,11 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			go func(c *ManagedTask) {
 				defer wg.Done()
 				ack := make(chan error, 1)
-				c.postCmd(taskCmd{kind: cmdPause, ack: ack})
+				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
+				// 恢复等待资格并触发调度，不使该任务滞留队列之外
+				if !c.postCmd(taskCmd{kind: cmdPause, ack: ack}) {
+					m.restoreQueueEligibility(c)
+				}
 				// 有界等待:命令被队列满丢弃、actor 已退出或应答超时即返回,不无限等待
 				if err := c.waitAck(ack); err != nil {
 					logger.Log.Warnf("[TaskManager] 批量暂停:任务 %d 暂停应答异常: %v", c.taskId, err)
@@ -817,7 +949,11 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 			go func(c *ManagedTask) {
 				defer wg.Done()
 				ack := make(chan error, 1)
-				c.postCmd(taskCmd{kind: cmdStop, ack: ack})
+				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
+				// 恢复等待资格并触发调度，不使该任务滞留队列之外
+				if !c.postCmd(taskCmd{kind: cmdStop, ack: ack}) {
+					m.restoreQueueEligibility(c)
+				}
 				// 有界等待:命令被丢弃、actor 已退出或应答超时即返回,批量停止不因单任务异常无限等待
 				if err := c.waitAck(ack); err != nil {
 					logger.Log.Warnf("[TaskManager] 批量停止:任务 %d 停止应答异常: %v", c.taskId, err)
@@ -1084,9 +1220,12 @@ func (m *Manager) StopTasksByPlugin(ctx context.Context, pluginPublicId string, 
 			m.removeWaitingForInput(mt.taskId)
 		}
 	}
-	// 第二步：投递停止命令，fire-and-forget
+	// 第二步：投递停止命令，fire-and-forget；拒投（命令通道满）时按同一控制对象与排队身份
+	// 恢复等待资格并触发调度，不使该任务滞留队列之外
 	for _, mt := range targets {
-		mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true})
+		if !mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true}) {
+			m.restoreQueueEligibility(mt)
+		}
 	}
 	return nil
 }
@@ -1183,12 +1322,13 @@ func (m *Manager) GracefulShutdown(ctx context.Context) error {
 	}
 	logger.Log.Info("[TaskManager] 开始优雅关闭")
 
-	// 清空等待队列
+	// 清空等待队列与在途唤醒登记
 	m.mu.Lock()
 	for _, t := range m.waitingQueue {
 		t.cancel()
 	}
 	m.waitingQueue = nil
+	m.pendingWake = make(map[int64]uint64)
 	tasks := make([]*ManagedTask, 0, len(m.taskMap))
 	for _, t := range m.taskMap {
 		tasks = append(tasks, t)
