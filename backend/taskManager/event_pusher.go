@@ -17,8 +17,9 @@ type TaskEventPusher interface {
 	PushError(taskId int64, err string)
 	PushTaskRemove(taskIds []int64)
 	PushParentTaskRemove(taskIds []int64)
-	// PushDuplicateDetected 推送覆盖确认事件;conflictRoles 为将被覆盖的板块角色(行级交集,查询失败时为 nil 表示未知)
-	PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string)
+	// PushDuplicateDetected 推送覆盖确认事件;conflictRoles 为将被覆盖的板块角色(行级交集,查询失败时为 nil 表示未知)；
+	// confirmRequestID 为本轮等待确认请求标识（同一请求的多个冲突作品共用），round 为执行轮次
+	PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64)
 }
 
 // WailsEventEmitter Wails 事件发射器接口
@@ -140,16 +141,20 @@ type duplicateDetectedDTO struct {
 	ExistingWorkId   int64    `json:"existingWorkId"`
 	ExistingWorkName string   `json:"existingWorkName"`
 	ConflictRoles    []string `json:"conflictRoles"`
+	ConfirmRequestID string   `json:"confirmRequestId,omitempty"`
+	Round            uint64   `json:"round,omitempty"`
 }
 
 // PushDuplicateDetected 推送作品重复检测事件到前端
-func (p *WailsTaskEventPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string) {
+func (p *WailsTaskEventPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64) {
 	dto := &duplicateDetectedDTO{
 		TaskId:           taskId,
 		TaskName:         taskName,
 		ExistingWorkId:   existingWorkId,
 		ExistingWorkName: existingWorkName,
 		ConflictRoles:    conflictRoles,
+		ConfirmRequestID: confirmRequestID,
+		Round:            round,
 	}
 	p.emitter.Emit("taskStatus-duplicateDetected", dto)
 }
@@ -163,15 +168,16 @@ func NewNoopEventPusher() *NoopEventPusher {
 	return &NoopEventPusher{}
 }
 
-func (p *NoopEventPusher) PushStateChange(int64, string, TaskState)                     {}
-func (p *NoopEventPusher) PushParentStateChange(int64, string, TaskState)               {}
-func (p *NoopEventPusher) PushProgress(int64, int64, int64)                             {}
-func (p *NoopEventPusher) PushProgressBatch([]*taskScheduleDTO)                         {}
-func (p *NoopEventPusher) PushParentProgress(int64, int64, int64)                       {}
-func (p *NoopEventPusher) PushError(int64, string)                                      {}
-func (p *NoopEventPusher) PushTaskRemove([]int64)                                       {}
-func (p *NoopEventPusher) PushParentTaskRemove([]int64)                                 {}
-func (p *NoopEventPusher) PushDuplicateDetected(int64, string, int64, string, []string) {}
+func (p *NoopEventPusher) PushStateChange(int64, string, TaskState)       {}
+func (p *NoopEventPusher) PushParentStateChange(int64, string, TaskState) {}
+func (p *NoopEventPusher) PushProgress(int64, int64, int64)               {}
+func (p *NoopEventPusher) PushProgressBatch([]*taskScheduleDTO)           {}
+func (p *NoopEventPusher) PushParentProgress(int64, int64, int64)         {}
+func (p *NoopEventPusher) PushError(int64, string)                        {}
+func (p *NoopEventPusher) PushTaskRemove([]int64)                         {}
+func (p *NoopEventPusher) PushParentTaskRemove([]int64)                   {}
+func (p *NoopEventPusher) PushDuplicateDetected(int64, string, int64, string, []string, string, uint64) {
+}
 
 // TaskSnapshotDTO 快照推送 DTO，包含 Manager 实时快照 + 被移除任务的缓冲区
 type TaskSnapshotDTO struct {
@@ -185,9 +191,86 @@ type TaskSnapshotDTO struct {
 type TaskSnapshotItem struct {
 	ID       int64  `json:"id"`
 	TaskName string `json:"taskName"`
+	TaskType string `json:"taskType,omitempty"`
+	ParentID int64  `json:"parentId,omitempty"`
 	Status   int    `json:"status"`
 	Total    int64  `json:"total"`
 	Finished int64  `json:"finished"`
+	Version  uint64 `json:"version,omitempty"`
+	Round    uint64 `json:"round,omitempty"`
+}
+
+// BoundedTaskEventPusher 有界事件推送器：把管理器确认的原始事件交给订阅中心，按版本合并后
+// 以受限的普通/优先批次进入 Wails。原始事件仍在每次调用时同步进入订阅中心，终态记账等
+// 旁路观察者包装在这层之外，不受批次合并、超限与重载影响。
+type BoundedTaskEventPusher struct {
+	emitter WailsEventEmitter
+	hub     *TaskSubscriptionHub
+}
+
+// NewBoundedTaskEventPusher 创建有界订阅推送器（订阅中心由调用方通过 Hub 取用）
+func NewBoundedTaskEventPusher(emitter WailsEventEmitter, source TaskRuntimeSource, budget TaskSubscriptionBudget) *BoundedTaskEventPusher {
+	return &BoundedTaskEventPusher{emitter: emitter, hub: NewTaskSubscriptionHub(emitter, source, budget)}
+}
+
+// Hub 返回任务订阅中心（供 Handler 的订阅协议使用）
+func (p *BoundedTaskEventPusher) Hub() *TaskSubscriptionHub {
+	return p.hub
+}
+
+// Close 停止订阅中心的后台协程
+func (p *BoundedTaskEventPusher) Close() {
+	p.hub.Close()
+}
+
+func (p *BoundedTaskEventPusher) PushStateChange(taskId int64, taskName string, state TaskState) {
+	p.hub.PublishState(taskId, false, taskName, state)
+}
+
+func (p *BoundedTaskEventPusher) PushParentStateChange(taskId int64, taskName string, state TaskState) {
+	p.hub.PublishState(taskId, true, taskName, state)
+}
+
+func (p *BoundedTaskEventPusher) PushProgress(taskId int64, total int64, finished int64) {
+	p.hub.PublishProgress(taskId)
+}
+
+func (p *BoundedTaskEventPusher) PushProgressBatch(batch []*taskScheduleDTO) {
+	ids := make([]int64, 0, len(batch))
+	for _, dto := range batch {
+		ids = append(ids, dto.ID)
+	}
+	p.hub.PublishProgressBatch(ids)
+}
+
+func (p *BoundedTaskEventPusher) PushParentProgress(taskId int64, total int64, finished int64) {
+	p.hub.PublishParentProgress(taskId)
+}
+
+func (p *BoundedTaskEventPusher) PushError(int64, string) {}
+
+func (p *BoundedTaskEventPusher) PushTaskRemove(taskIds []int64) {
+	p.hub.PublishRemove(taskIds, false)
+}
+
+func (p *BoundedTaskEventPusher) PushParentTaskRemove(taskIds []int64) {
+	p.hub.PublishRemove(taskIds, true)
+}
+
+// PushDuplicateDetected 覆盖确认仍走独立 topic（与有界订阅批次解耦）
+func (p *BoundedTaskEventPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64) {
+	if p.emitter == nil {
+		return
+	}
+	p.emitter.Emit("taskStatus-duplicateDetected", &duplicateDetectedDTO{
+		TaskId:           taskId,
+		TaskName:         taskName,
+		ExistingWorkId:   existingWorkId,
+		ExistingWorkName: existingWorkName,
+		ConflictRoles:    conflictRoles,
+		ConfirmRequestID: confirmRequestID,
+		Round:            round,
+	})
 }
 
 // SnapshotDataProvider 快照数据提供者接口，由 Manager 实现
@@ -366,9 +449,17 @@ func (s *SnapshotPusher) PushParentProgress(taskId int64, total int64, finished 
 func (s *SnapshotPusher) PushError(int64, string) {}
 
 func (s *SnapshotPusher) PushTaskRemove(taskIds []int64) {
+	source, hasSource := s.provider.(interface {
+		RemovedRuntime(taskID int64) (TaskRuntime, bool)
+	})
 	s.mu.Lock()
 	for _, id := range taskIds {
 		if item, ok := s.taskStates[id]; ok {
+			if hasSource {
+				if rt, found := source.RemovedRuntime(id); found {
+					item = snapshotItemFromRuntime(rt)
+				}
+			}
 			s.removedTaskItems = append(s.removedTaskItems, item)
 			delete(s.taskStates, id)
 		}
@@ -378,9 +469,17 @@ func (s *SnapshotPusher) PushTaskRemove(taskIds []int64) {
 }
 
 func (s *SnapshotPusher) PushParentTaskRemove(taskIds []int64) {
+	source, hasSource := s.provider.(interface {
+		RemovedRuntime(taskID int64) (TaskRuntime, bool)
+	})
 	s.mu.Lock()
 	for _, id := range taskIds {
 		if item, ok := s.parentStates[id]; ok {
+			if hasSource {
+				if rt, found := source.RemovedRuntime(id); found {
+					item = snapshotItemFromRuntime(rt)
+				}
+			}
 			s.removedParentItems = append(s.removedParentItems, item)
 			delete(s.parentStates, id)
 		}
@@ -389,14 +488,32 @@ func (s *SnapshotPusher) PushParentTaskRemove(taskIds []int64) {
 	s.markDirty()
 }
 
+// snapshotItemFromRuntime 由移除时保留的运行态构建快照条目（含任务类型/父任务/轮次与版本），
+// 供旧快照回退路径的通知消费方区分子任务与独立任务并按执行轮次归档。
+func snapshotItemFromRuntime(rt TaskRuntime) *TaskSnapshotItem {
+	return &TaskSnapshotItem{
+		ID:       rt.ID,
+		TaskName: rt.TaskName,
+		TaskType: rt.TaskType,
+		ParentID: rt.ParentID,
+		Status:   int(rt.State),
+		Total:    rt.Total,
+		Finished: rt.Finished,
+		Version:  rt.Version,
+		Round:    rt.Round,
+	}
+}
+
 // PushDuplicateDetected 重复检测仍走独立 topic（与状态推送解耦）
-func (s *SnapshotPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string) {
+func (s *SnapshotPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64) {
 	dto := &duplicateDetectedDTO{
 		TaskId:           taskId,
 		TaskName:         taskName,
 		ExistingWorkId:   existingWorkId,
 		ExistingWorkName: existingWorkName,
 		ConflictRoles:    conflictRoles,
+		ConfirmRequestID: confirmRequestID,
+		Round:            round,
 	}
 	s.emitter.Emit("taskStatus-duplicateDetected", dto)
 }

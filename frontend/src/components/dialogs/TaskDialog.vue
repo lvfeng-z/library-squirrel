@@ -265,6 +265,7 @@ function getTaskStatusElTag(data: TaskStatusEnum): VNode {
         class="task-dialog-search-table"
         :style="{ height: taskListHeight }"
         :search="taskQueryChildrenTaskPage"
+        :subscription-parent-id="formTask.id"
         :selectable="true"
         :multi-select="true"
         @view="onViewChild"

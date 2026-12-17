@@ -38,6 +38,18 @@ function progressPercent(item: NotificationItem): number {
   }
   return 0
 }
+// 进度文案：有总量时显示已完成/总量（如父任务子项 18/30），否则回退百分比
+function progressText(item: NotificationItem): string {
+  const p = item.progress
+  if (isNullish(p)) return ''
+  if (notNullish(p.total) && p.total > 0 && notNullish(p.current)) {
+    return `${p.current}/${p.total}`
+  }
+  if (notNullish(p.percent)) {
+    return `${p.percent}%`
+  }
+  return `${progressPercent(item)}%`
+}
 // level → 状态 tone 令牌色（el-progress color 用，四色分离：info→蓝/success→绿/warning→橙/error→红）
 function levelColor(level: NotificationItem['level']): string {
   switch (level) {
@@ -102,6 +114,7 @@ function handleClick(item: NotificationItem): void {
               :color="levelColor(item.level)"
               :stroke-width="6"
               :show-text="true"
+              :format="() => progressText(item)"
             />
             <span
               v-if="isNotBlank(item.exception)"

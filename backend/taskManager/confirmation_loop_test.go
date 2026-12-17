@@ -29,9 +29,11 @@ type fakePusher struct {
 }
 
 type duplicateCall struct {
-	taskId        int64
-	existingId    int64
-	conflictRoles []string
+	taskId           int64
+	existingId       int64
+	conflictRoles    []string
+	confirmRequestID string
+	round            uint64
 }
 
 func (p *fakePusher) PushStateChange(int64, string, TaskState)       {}
@@ -42,8 +44,14 @@ func (p *fakePusher) PushParentProgress(int64, int64, int64)         {}
 func (p *fakePusher) PushError(int64, string)                        {}
 func (p *fakePusher) PushTaskRemove([]int64)                         {}
 func (p *fakePusher) PushParentTaskRemove([]int64)                   {}
-func (p *fakePusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string) {
-	p.duplicates = append(p.duplicates, duplicateCall{taskId: taskId, existingId: existingWorkId, conflictRoles: conflictRoles})
+func (p *fakePusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64) {
+	p.duplicates = append(p.duplicates, duplicateCall{
+		taskId:           taskId,
+		existingId:       existingWorkId,
+		conflictRoles:    conflictRoles,
+		confirmRequestID: confirmRequestID,
+		round:            round,
+	})
 }
 
 // stubStrategy 无操作执行面策略桩（确认回路测试直接调用 handle，不经 Execute）
@@ -382,6 +390,10 @@ func TestStrategyWaitConfirmOverallAnswer(t *testing.T) {
 	}
 	if pusher.duplicates[0].existingId != 100 || pusher.duplicates[1].existingId != 200 {
 		t.Fatalf("冲突事件载荷应为各自 existingWorkId,实际 %+v", pusher.duplicates)
+	}
+	if pusher.duplicates[0].confirmRequestID == "" ||
+		pusher.duplicates[0].confirmRequestID != pusher.duplicates[1].confirmRequestID {
+		t.Fatalf("同一确认请求的冲突事件应携带相同请求标识,实际 %+v", pusher.duplicates)
 	}
 	// 答复后已自确认表移除（ConfirmReplace 提取时删除）
 	if _, ok := mgr.waitingForInputMap[1]; ok {

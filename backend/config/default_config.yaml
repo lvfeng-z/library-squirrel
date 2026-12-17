@@ -14,7 +14,8 @@ app:
   dataPath: ./data
 
 task:
-  useSnapshotMode: true
+  # 桌面任务推送：subscription=有界订阅推送（默认）；snapshot=旧整份快照推送（显式回退，重启生效）
+  pushMode: subscription
   operationCooldownMs: 1500
   operationWaitResponse: true
 

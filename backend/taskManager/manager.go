@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,8 +74,6 @@ type Manager struct {
 
 	// 任务事件推送器
 	pusher TaskEventPusher
-	// 快照推送器引用（仅在快照模式下非 nil，供 GetTaskSnapshot 使用）
-	snapshotPusher *SnapshotPusher
 
 	// Repository（任务数据库操作）
 	repo Repository
@@ -84,10 +83,54 @@ type Manager struct {
 	// 等待用户确认的任务（WaitingForInput 状态，已释放信号量）
 	waitingForInputMap map[int64]*ManagedTask
 	waitingForInputMu  sync.Mutex
+	// 等待确认请求标识分配（每次进入确认等待递增）
+	confirmRequestSeq atomic.Uint64
 
 	// 程序退出阻断点（窗口销毁后、进程退出前由 app 调用 WaitAll；其他模块的退出前收尾
 	// 经同一 gate 注册）。构造时自注册本模块的优雅关闭阻断项
 	shutdownGate *ShutdownGate
+
+	// 执行轮次标识分配（每个新任务对象/父树实例一个新轮次）
+	roundSeq atomic.Uint64
+	// 运行态快照索引（与 taskMap/parentMap 同步维护，供订阅/有界推送在不取主锁的情况下读取）
+	runtimeMu    sync.RWMutex
+	runtimeIndex map[int64]any
+	// 最近移除记录（独立于桌面推送，供外部快照按需读取移除字段与订阅移除事件补取）
+	removalMu            sync.Mutex
+	removedTaskEntries   []*removedRuntimeEntry
+	removedParentEntries []*removedRuntimeEntry
+	// 任务订阅服务（桌面有界推送装配时注入；旧推送模式下为 nil）
+	subscriptionHub atomic.Pointer[TaskSubscriptionHub]
+	// 父任务汇总重建次数（正常增量维护路径恒为零，用于观测是否退化为重扫）
+	parentSummaryRebuilds atomic.Uint64
+}
+
+// TaskConfirmRequestItem 一条当前等待用户确认的冲突作品项（按子任务+确认请求标识归属）
+type TaskConfirmRequestItem struct {
+	TaskID           int64    `json:"taskId"`
+	TaskName         string   `json:"taskName"`
+	ConfirmRequestID string   `json:"confirmRequestId"`
+	Round            uint64   `json:"round"`
+	ExistingWorkID   int64    `json:"existingWorkId"`
+	ExistingWorkName string   `json:"existingWorkName"`
+	ConflictRoles    []string `json:"conflictRoles"`
+}
+
+// TaskConfirmRequestPage 当前待确认列表分页结果
+type TaskConfirmRequestPage struct {
+	Items      []TaskConfirmRequestItem `json:"items"`
+	Total      int                      `json:"total"`
+	PageNumber int                      `json:"pageNumber"`
+	PageSize   int                      `json:"pageSize"`
+}
+
+// removalLedgerLimit 外部快照/订阅移除补取保留的最近移除条数
+const removalLedgerLimit = 512
+
+// removedRuntimeEntry 一条被移除任务的运行态快照（含执行轮次与版本）
+type removedRuntimeEntry struct {
+	runtime TaskRuntime
+	item    *TaskSnapshotItem
 }
 
 // NewManager 创建任务管理器。
@@ -101,6 +144,7 @@ func NewManager(maxParallel int, repo Repository, pusher TaskEventPusher, deps *
 	m := &Manager{
 		taskMap:                make(map[int64]*ManagedTask),
 		parentMap:              make(map[int64]*ParentTask),
+		runtimeIndex:           make(map[int64]any),
 		waitingQueue:           make([]*ManagedTask, 0),
 		maxParallel:            maxParallel,
 		semaphore:              make(chan struct{}, maxParallel),
@@ -358,6 +402,10 @@ func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*do
 		// claim 了但立即终态:回退 claim,避免 parentMap 残留导致重启误判"已在运行"
 		m.mu.Lock()
 		delete(m.parentMap, actualParentId)
+		m.unregisterRuntimeLocked(actualParentId)
+		removedRuntime := parentTask.runtimeSnapshot()
+		removedRuntime.State = finalState
+		m.recordRemovedRuntime(removedRuntime)
 		m.mu.Unlock()
 		m.deps.Pusher.PushParentStateChange(actualParentId, parentTaskName, finalState)
 		m.deps.Pusher.PushParentTaskRemove([]int64{actualParentId})
@@ -504,6 +552,70 @@ func (m *Manager) dispatchFromQueue() {
 	m.mu.Unlock()
 }
 
+// nextConfirmRequestID 分配本轮确认请求标识（每次进入确认等待一个独立标识）
+func (m *Manager) nextConfirmRequestID() string {
+	return fmt.Sprintf("confirm-%d", m.confirmRequestSeq.Add(1))
+}
+
+// ListConfirmRequests 按当前等待确认记录分页读取冲突作品项（子任务、确认请求标识、轮次与冲突明细）
+func (m *Manager) ListConfirmRequests(pageNumber, pageSize int) *TaskConfirmRequestPage {
+	if pageNumber < 1 {
+		pageNumber = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	m.waitingForInputMu.Lock()
+	defer m.waitingForInputMu.Unlock()
+	ids := make([]int64, 0, len(m.waitingForInputMap))
+	for id := range m.waitingForInputMap {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	items := make([]TaskConfirmRequestItem, 0)
+	for _, id := range ids {
+		task := m.waitingForInputMap[id]
+		if task == nil {
+			continue
+		}
+		taskName := ""
+		if task.task != nil && task.task.TaskName.Valid {
+			taskName = task.task.TaskName.String
+		}
+		for _, conflict := range task.confirmConflicts {
+			roles := append([]string(nil), conflict.ConflictRoles...)
+			items = append(items, TaskConfirmRequestItem{
+				TaskID:           task.taskId,
+				TaskName:         taskName,
+				ConfirmRequestID: task.confirmRequestID,
+				Round:            task.runRound,
+				ExistingWorkID:   conflict.WorkID,
+				ExistingWorkName: conflict.WorkName,
+				ConflictRoles:    roles,
+			})
+		}
+	}
+	total := len(items)
+	start := (pageNumber - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	pageItems := items[start:end]
+	if pageItems == nil {
+		pageItems = []TaskConfirmRequestItem{}
+	}
+	return &TaskConfirmRequestPage{
+		Items:      pageItems,
+		Total:      total,
+		PageNumber: pageNumber,
+		PageSize:   pageSize,
+	}
+}
+
 // enqueueWaitingForInput 把任务放入等待确认 map(策略 WaitReplaceConfirm 进入执行内挂起等待时由其调用)
 func (m *Manager) enqueueWaitingForInput(task *ManagedTask) {
 	m.waitingForInputMu.Lock()
@@ -515,8 +627,14 @@ func (m *Manager) enqueueWaitingForInput(task *ManagedTask) {
 // RunCtx 取消时由等待原语自移除，防后续确认命令误投）
 func (m *Manager) removeWaitingForInput(taskId int64) {
 	m.waitingForInputMu.Lock()
+	task := m.waitingForInputMap[taskId]
 	delete(m.waitingForInputMap, taskId)
 	m.waitingForInputMu.Unlock()
+	if task != nil {
+		task.confirmConflicts = nil
+		task.confirmRequestID = ""
+		task.confirmConflictWorkIds = nil
+	}
 }
 
 // removeFromQueue 从等待队列中移除指定任务(Pause/Stop 第一阶段清队列用)
@@ -847,19 +965,11 @@ func (m *Manager) GetPusher() TaskEventPusher {
 // SetPusher 设置任务事件推送器（用于 emitter 延迟就绪时替换 Noop）
 func (m *Manager) SetPusher(pusher TaskEventPusher) {
 	m.deps.Pusher = pusher
-	// 若为快照推送器，保存引用以供 GetTaskSnapshot 使用
-	if sp, ok := pusher.(*SnapshotPusher); ok {
-		m.snapshotPusher = sp
-	} else {
-		m.snapshotPusher = nil
-	}
 }
 
-// GetTaskSnapshot 获取当前所有活跃任务的完整状态快照
+// GetTaskSnapshot 获取当前所有活跃任务的完整状态快照（只读查询：不触发桌面推送，
+// 也不消耗桌面推送的移除补取记录；移除字段取自管理器自己的最近移除记录）
 func (m *Manager) GetTaskSnapshot() *TaskSnapshotDTO {
-	if m.snapshotPusher != nil {
-		m.snapshotPusher.EmitSnapshot()
-	}
 	return m.BuildSnapshot()
 }
 
@@ -1009,6 +1119,8 @@ func (m *Manager) ConfirmReplace(taskId int64, action string) error {
 	delete(m.waitingForInputMap, taskId)
 	m.waitingForInputMu.Unlock()
 	task.confirmConflictWorkIds = nil
+	task.confirmConflicts = nil
+	task.confirmRequestID = ""
 
 	logger.Log.Infof("[TaskManager] 确认替换任务: taskId=%d, action=%s", taskId, action)
 	task.confirmCh <- replaceConfirmResult{decision: confirmDecision(action)}
@@ -1043,6 +1155,8 @@ func (m *Manager) ConfirmReplaceBatch(taskIds []int64, action string) error {
 	logger.Log.Infof("[TaskManager] 批量确认替换: count=%d, action=%s", len(tasks), action)
 	for _, task := range tasks {
 		task.confirmConflictWorkIds = nil
+		task.confirmConflicts = nil
+		task.confirmRequestID = ""
 		task.confirmCh <- replaceConfirmResult{decision: confirmDecision(action)}
 	}
 	return nil
@@ -1182,7 +1296,27 @@ func (m *Manager) claimTask(t *domain.Task) (mt *ManagedTask, created bool) {
 		return existing, false // 输者复用赢家
 	}
 	m.taskMap[nm.taskId] = nm
+	m.registerRuntimeLocked(nm.taskId, nm)
 	return nm, true
+}
+
+// registerRuntimeLocked 登记运行态快照索引（调用方持有 m.mu）
+func (m *Manager) registerRuntimeLocked(id int64, runtime any) {
+	m.runtimeMu.Lock()
+	m.runtimeIndex[id] = runtime
+	m.runtimeMu.Unlock()
+}
+
+// unregisterRuntimeLocked 摘除运行态快照索引（调用方持有 m.mu）
+func (m *Manager) unregisterRuntimeLocked(id int64) {
+	m.runtimeMu.Lock()
+	delete(m.runtimeIndex, id)
+	m.runtimeMu.Unlock()
+}
+
+// nextRunRound 分配一个新的执行轮次标识
+func (m *Manager) nextRunRound() uint64 {
+	return m.roundSeq.Add(1)
 }
 
 // claimParent 原子 insert-or-get 父任务(创建层守卫):NewParentTask 仅结构初始化,可在锁内完成
@@ -1193,7 +1327,9 @@ func (m *Manager) claimParent(id int64, name string) (*ParentTask, bool) {
 		return existing, false
 	}
 	p := NewParentTask(id, name)
+	p.runRound = m.nextRunRound()
 	m.parentMap[id] = p
+	m.registerRuntimeLocked(id, p)
 	return p, true
 }
 
@@ -1210,6 +1346,105 @@ func (m *Manager) isUnitLoaded(unitId int64, isStandalone bool) bool {
 	return ok
 }
 
+// recordRemovedRuntime 记录一条被移除任务的运行态（含执行轮次与版本），供外部快照移除字段
+// 与订阅移除补取按需只读查询；查询与桌面发送都不消耗该记录
+func (m *Manager) recordRemovedRuntime(rt TaskRuntime) {
+	item := &TaskSnapshotItem{
+		ID:       rt.ID,
+		TaskName: rt.TaskName,
+		TaskType: rt.TaskType,
+		ParentID: rt.ParentID,
+		Status:   int(rt.State),
+		Total:    rt.Total,
+		Finished: rt.Finished,
+		Version:  rt.Version,
+		Round:    rt.Round,
+	}
+	entry := &removedRuntimeEntry{runtime: rt, item: item}
+	m.removalMu.Lock()
+	if rt.IsParent {
+		m.removedParentEntries = append(m.removedParentEntries, entry)
+		if len(m.removedParentEntries) > removalLedgerLimit {
+			m.removedParentEntries = m.removedParentEntries[len(m.removedParentEntries)-removalLedgerLimit:]
+		}
+	} else {
+		m.removedTaskEntries = append(m.removedTaskEntries, entry)
+		if len(m.removedTaskEntries) > removalLedgerLimit {
+			m.removedTaskEntries = m.removedTaskEntries[len(m.removedTaskEntries)-removalLedgerLimit:]
+		}
+	}
+	m.removalMu.Unlock()
+}
+
+// RemovedRuntime 按任务 ID 查询最近移除记录中的运行态（供桌面订阅移除事件关联执行轮次）
+func (m *Manager) RemovedRuntime(taskID int64) (TaskRuntime, bool) {
+	m.removalMu.Lock()
+	defer m.removalMu.Unlock()
+	for i := len(m.removedTaskEntries) - 1; i >= 0; i-- {
+		if m.removedTaskEntries[i].runtime.ID == taskID {
+			return m.removedTaskEntries[i].runtime, true
+		}
+	}
+	for i := len(m.removedParentEntries) - 1; i >= 0; i-- {
+		if m.removedParentEntries[i].runtime.ID == taskID {
+			return m.removedParentEntries[i].runtime, true
+		}
+	}
+	return TaskRuntime{}, false
+}
+
+// RuntimeSnapshot 读取任务（父任务或子/独立任务）当前运行态快照；不在内存返回 false。
+// 快照索引与 dict 分离，订阅/有界推送可重复读取而不持任务主锁。
+func (m *Manager) RuntimeSnapshot(taskID int64) (TaskRuntime, bool) {
+	m.runtimeMu.RLock()
+	entry, ok := m.runtimeIndex[taskID]
+	m.runtimeMu.RUnlock()
+	if !ok {
+		return TaskRuntime{}, false
+	}
+	switch object := entry.(type) {
+	case *ManagedTask:
+		return object.runtimeSnapshot(), true
+	case *ParentTask:
+		return object.runtimeSnapshot(), true
+	default:
+		return TaskRuntime{}, false
+	}
+}
+
+// SetSubscriptionHub 注入桌面任务订阅服务（有界推送装配时注入；nil 表示当前推送模式
+// 未启用订阅协议）
+func (m *Manager) SetSubscriptionHub(hub *TaskSubscriptionHub) {
+	m.subscriptionHub.Store(hub)
+}
+
+// SubscriptionHub 取得当前任务订阅服务（未装配时返回 nil）
+func (m *Manager) SubscriptionHub() *TaskSubscriptionHub {
+	return m.subscriptionHub.Load()
+}
+
+// ParentSummaryRebuilds 已执行的父任务汇总重建次数（正常增量维护路径恒为零）
+func (m *Manager) ParentSummaryRebuilds() uint64 {
+	return m.parentSummaryRebuilds.Load()
+}
+
+// RebuildParentSummary 重建指定父任务的状态计数并刷新汇总（成员或状态被外部修改后的
+// 受控恢复入口；只处理受影响父任务，不遍历其他树）
+func (m *Manager) RebuildParentSummary(parentID int64) bool {
+	m.mu.RLock()
+	parent, ok := m.parentMap[parentID]
+	m.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	parent.refreshMu.Lock()
+	parent.RebuildCounts()
+	parent.RefreshState()
+	parent.refreshMu.Unlock()
+	m.parentSummaryRebuilds.Add(1)
+	return true
+}
+
 // cleanupFinishedTask 清理已终态的子任务，并检查父任务是否可清理
 func (m *Manager) cleanupFinishedTask(mt *ManagedTask) {
 	// 收集需要从前端 Store 移除的任务 ID（包含当前任务）
@@ -1218,6 +1453,8 @@ func (m *Manager) cleanupFinishedTask(mt *ManagedTask) {
 	// 从 taskMap 移除子任务
 	m.mu.Lock()
 	delete(m.taskMap, mt.taskId)
+	m.unregisterRuntimeLocked(mt.taskId)
+	m.recordRemovedRuntime(mt.runtimeSnapshot())
 
 	// 检查父任务是否所有子任务已终态
 	if mt.parentId != 0 {
@@ -1236,11 +1473,15 @@ func (m *Manager) cleanupFinishedTask(mt *ManagedTask) {
 				if _, exists := m.taskMap[child.taskId]; exists {
 					removeIds = append(removeIds, child.taskId)
 					delete(m.taskMap, child.taskId)
+					m.unregisterRuntimeLocked(child.taskId)
+					m.recordRemovedRuntime(child.runtimeSnapshot())
 				}
 			}
 
 			logger.Log.Infof("[TaskManager] cleanupFinishedTask: 删除 parentMap[%d]（所有子任务终态）", mt.parentId)
 			delete(m.parentMap, mt.parentId)
+			m.unregisterRuntimeLocked(mt.parentId)
+			m.recordRemovedRuntime(parent.runtimeSnapshot())
 			m.mu.Unlock()
 			m.deps.Pusher.PushParentTaskRemove([]int64{mt.parentId})
 		} else {
@@ -1282,6 +1523,8 @@ func (m *Manager) cleanupStoppedTree(parentId int64, parent *ParentTask) {
 		if _, exists := m.taskMap[child.taskId]; exists {
 			removeIds = append(removeIds, child.taskId)
 			delete(m.taskMap, child.taskId)
+			m.unregisterRuntimeLocked(child.taskId)
+			m.recordRemovedRuntime(child.runtimeSnapshot())
 			// 未首次 dispatch 的兄弟 actor 空转阻塞 cmdCh,须 cancel 退出避免 goroutine 泄漏
 			if !child.actorStarted.Load() {
 				child.cancel()
@@ -1290,6 +1533,8 @@ func (m *Manager) cleanupStoppedTree(parentId int64, parent *ParentTask) {
 	}
 
 	delete(m.parentMap, parentId)
+	m.unregisterRuntimeLocked(parentId)
+	m.recordRemovedRuntime(parent.runtimeSnapshot())
 	logger.Log.Infof("[TaskManager] cleanupStoppedTree: 删除 parentMap[%d]（任务树已停止）", parentId)
 	m.mu.Unlock()
 
@@ -1384,12 +1629,20 @@ func (m *Manager) BuildSnapshot() *TaskSnapshotDTO {
 
 	// 收集子任务快照（从 atomic 字段读取进度，并发安全）
 	for _, mt := range m.taskMap {
+		taskType := ""
+		if mt.task != nil && mt.task.TaskType.Valid {
+			taskType = mt.task.TaskType.String
+		}
 		snapshot.Tasks = append(snapshot.Tasks, &TaskSnapshotItem{
 			ID:       mt.taskId,
 			TaskName: mt.task.TaskName.String,
+			TaskType: taskType,
+			ParentID: mt.parentId,
 			Status:   int(mt.GetState()),
 			Total:    mt.progressTotal.Load(),
 			Finished: mt.progressFinished.Load(),
+			Version:  mt.stateVersion.Load(),
+			Round:    mt.runRound,
 		})
 	}
 
@@ -1404,21 +1657,52 @@ func (m *Manager) BuildSnapshot() *TaskSnapshotDTO {
 			Status:   int(state),
 			Total:    int64(total),
 			Finished: int64(finished),
+			Version:  pt.version.Load(),
+			Round:    pt.runRound,
 		})
 	}
 
 	// 收集等待确认的任务（无进度数据）
 	m.waitingForInputMu.Lock()
 	for _, mt := range m.waitingForInputMap {
+		taskType := ""
+		if mt.task != nil && mt.task.TaskType.Valid {
+			taskType = mt.task.TaskType.String
+		}
 		snapshot.Tasks = append(snapshot.Tasks, &TaskSnapshotItem{
 			ID:       mt.taskId,
 			TaskName: mt.task.TaskName.String,
+			TaskType: taskType,
+			ParentID: mt.parentId,
 			Status:   int(mt.GetState()),
+			Version:  mt.stateVersion.Load(),
+			Round:    mt.runRound,
 		})
 	}
 	m.waitingForInputMu.Unlock()
 
+	// 最近移除记录（只读快照，不消耗桌面推进的移除缓冲）
+	m.removalMu.Lock()
+	snapshot.RemovedTasks = make([]*TaskSnapshotItem, 0, len(m.removedTaskEntries))
+	for _, entry := range m.removedTaskEntries {
+		snapshot.RemovedTasks = append(snapshot.RemovedTasks, cloneSnapshotItem(entry.item))
+	}
+	snapshot.RemovedParentTasks = make([]*TaskSnapshotItem, 0, len(m.removedParentEntries))
+	for _, entry := range m.removedParentEntries {
+		snapshot.RemovedParentTasks = append(snapshot.RemovedParentTasks, cloneSnapshotItem(entry.item))
+	}
+	m.removalMu.Unlock()
+
 	return snapshot
+}
+
+// cloneSnapshotItem 复制快照条目，避免调用方修改影响移除记录
+func cloneSnapshotItem(item *TaskSnapshotItem) *TaskSnapshotItem {
+	if item == nil {
+		return nil
+	}
+	dup := *item
+	return &dup
 }
 
 // newManagedTask 构建托管任务并绑定执行面策略：按 task_type 查注册的策略表，
@@ -1441,6 +1725,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	}
 	mt := NewManagedTask(t.GetID(), parentId, t, m.deps, m, m.semaphore)
 	mt.strategy = strategy
+	mt.runRound = m.nextRunRound()
 
 	// 设置状态变化回调
 	taskName := t.TaskName.String
@@ -1479,9 +1764,12 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 
 	// 设置进度回调（写入待合并 map，由 flushLoop 批量推送；同时更新 atomic 字段供快照使用）
 	mt.SetOnProgress(func(taskId int64, total int64, finished int64) {
-		// 同步更新 atomic 进度字段（快照模式使用）
-		mt.progressTotal.Store(total)
-		mt.progressFinished.Store(finished)
+		// 同步更新 atomic 进度字段（快照模式使用）；进度变化计入版本以支撑订阅交接
+		if mt.progressTotal.Load() != total || mt.progressFinished.Load() != finished {
+			mt.progressTotal.Store(total)
+			mt.progressFinished.Store(finished)
+			mt.stateVersion.Add(1)
+		}
 
 		m.pendingMu.Lock()
 		m.pendingProgressUpdates[taskId] = &taskScheduleDTO{ID: taskId, Total: total, Finished: finished}

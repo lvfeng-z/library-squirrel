@@ -1,10 +1,20 @@
 import { defineStore } from 'pinia'
 import { v4 } from 'uuid'
-import { isNullish } from '@renderer/utils/CommonUtil.ts'
+import { isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
 import {
   type NotificationItem,
   type NewNotificationItem
 } from '@renderer/model/util/NotificationItem.ts'
+
+/** 通知被 remove 入口移除时的观察回调（id + 移除前的条目）；用于同步终态通知删除到恢复记录 */
+export type NotificationRemoveObserver = (id: string, item: NotificationItem | undefined) => void
+
+const removeObservers = new Set<NotificationRemoveObserver>()
+
+export function observeNotificationRemove(observer: NotificationRemoveObserver): () => void {
+  removeObservers.add(observer)
+  return () => { removeObservers.delete(observer) }
+}
 
 export const useNotificationStore = defineStore('notification', {
   state: (): {
@@ -72,10 +82,14 @@ export const useNotificationStore = defineStore('notification', {
       Object.assign(stored, partial)
     },
     remove(id: string): void {
+      const stored = this.notificationMap.get(id)
       this.notificationMap.delete(id)
       const index = this.notificationList.findIndex((notification) => notification.id === id)
       if (index !== -1) {
         this.notificationList.splice(index, 1)
+      }
+      if (notNullish(stored)) {
+        for (const observer of removeObservers) observer(id, stored)
       }
     }
   },

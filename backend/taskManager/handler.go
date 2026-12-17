@@ -133,6 +133,163 @@ func (h *Handler) GetTaskSnapshot() *model.ApiResponse[*TaskSnapshotDTO] {
 	return model.Success(snapshot)
 }
 
+// subscriptionHub 取当前装配的任务订阅服务
+func (h *Handler) subscriptionHub() (*TaskSubscriptionHub, error) {
+	hub := h.mgr.SubscriptionHub()
+	if hub == nil {
+		return nil, ErrTaskSubscriptionUnavailable
+	}
+	return hub, nil
+}
+
+// RegisterTaskSubscription 登记任务订阅（窗口身份 + 会话代次；可携初始收窄 ID）
+func (h *Handler) RegisterTaskSubscription(req *TaskSubscriptionRegisterRequest) *model.ApiResponse[*TaskSubscriptionRegisterResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionRegisterResult](err)
+	}
+	result, err := hub.Register(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionRegisterResult](err)
+	}
+	return model.Success(result)
+}
+
+// NarrowTaskSubscription 页面数据返回后按稳定任务 ID 收窄订阅（返回带版本补发记录）
+func (h *Handler) NarrowTaskSubscription(req *TaskSubscriptionNarrowRequest) *model.ApiResponse[*TaskSubscriptionNarrowResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionNarrowResult](err)
+	}
+	result, err := hub.Narrow(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionNarrowResult](err)
+	}
+	return model.Success(result)
+}
+
+// RenewTaskSubscriptions 批量续期当前持有的订阅
+func (h *Handler) RenewTaskSubscriptions(req *TaskSubscriptionRenewRequest) *model.ApiResponse[*TaskSubscriptionRenewResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionRenewResult](err)
+	}
+	result, err := hub.Renew(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionRenewResult](err)
+	}
+	return model.Success(result)
+}
+
+// AckTaskSubscriptionBatch 确认已应用某发布批次，继续发送累计的下一批
+func (h *Handler) AckTaskSubscriptionBatch(req *TaskSubscriptionAckRequest) *model.ApiResponse[*TaskSubscriptionAckResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionAckResult](err)
+	}
+	result, err := hub.Ack(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionAckResult](err)
+	}
+	return model.Success(result)
+}
+
+// UnregisterTaskSubscriptions 注销订阅（订阅 ID 为空表示注销该会话全部订阅）
+func (h *Handler) UnregisterTaskSubscriptions(req *TaskSubscriptionUnregisterRequest) *model.ApiResponse[*TaskSubscriptionUnregisterResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionUnregisterResult](err)
+	}
+	result, err := hub.Unregister(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionUnregisterResult](err)
+	}
+	return model.Success(result)
+}
+
+// InvalidateTaskSubscriptions 声明一个范围可能发生页成员变化（命中订阅收到一次页面失效通知）
+func (h *Handler) InvalidateTaskSubscriptions(scope TaskSubscriptionScope) *model.ApiResponse[int] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[int](err)
+	}
+	return model.Success(hub.Invalidate(scope))
+}
+
+// BeginTaskSubscriptionResync 申请开始一次范围恢复查询（同一订阅同时只允许一次）
+func (h *Handler) BeginTaskSubscriptionResync(req *TaskSubscriptionResyncRequest) *model.ApiResponse[*TaskSubscriptionResyncResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionResyncResult](err)
+	}
+	result, err := hub.BeginResync(req)
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionResyncResult](err)
+	}
+	return model.Success(result)
+}
+
+// AbortTaskSubscriptionResync 放弃恢复查询占位（查询失败时释放）
+func (h *Handler) AbortTaskSubscriptionResync(req *TaskSubscriptionResyncRequest) *model.ApiResponse[any] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[any](err)
+	}
+	return model.HandleVoid(hub.AbortResync(req))
+}
+
+// GetTaskTerminalRecovery 读取指定窗口最近的终态摘要（只读，不消耗）
+func (h *Handler) GetTaskTerminalRecovery(windowID string) *model.ApiResponse[*TaskTerminalRecoveryResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskTerminalRecoveryResult](err)
+	}
+	return model.Success(hub.ListTerminalRecovery(windowID))
+}
+
+// GetTaskNotificationRecovery 读取指定窗口的任务通知恢复数据：活动父任务/独立任务摘要、
+// 终态留档及前端提醒确认标识（只读，不消耗记录）
+func (h *Handler) GetTaskNotificationRecovery(windowID string) *model.ApiResponse[*TaskNotificationRecoveryResult] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskNotificationRecoveryResult](err)
+	}
+	return model.Success(hub.NotificationRecovery(windowID))
+}
+
+// AcknowledgeTaskReminder 确认某终态通知的提醒已展示并完成去重（前端应用状态后调用）
+func (h *Handler) AcknowledgeTaskReminder(req *TaskNotificationReminderAckRequest) *model.ApiResponse[bool] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[bool](err)
+	}
+	return model.Success(hub.AcknowledgeReminder(req))
+}
+
+// RemoveTaskTerminalNotification 同步终态通知删除到窗口恢复记录
+func (h *Handler) RemoveTaskTerminalNotification(req *TaskNotificationRemovalRequest) *model.ApiResponse[bool] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[bool](err)
+	}
+	return model.Success(hub.RemoveTerminalNotification(req))
+}
+
+// ListTaskConfirmRequests 分页读取当前等待用户确认的冲突作品项（含子任务与确认请求标识）
+func (h *Handler) ListTaskConfirmRequests(pageNumber int, pageSize int) *model.ApiResponse[*TaskConfirmRequestPage] {
+	return model.Success(h.mgr.ListConfirmRequests(pageNumber, pageSize))
+}
+
+// GetTaskSubscriptionStats 读取指定窗口的发送观测值（阶段 1 用于测定预算）
+func (h *Handler) GetTaskSubscriptionStats(windowID string) *model.ApiResponse[*TaskSubscriptionStats] {
+	hub, err := h.subscriptionHub()
+	if err != nil {
+		return model.HandleError[*TaskSubscriptionStats](err)
+	}
+	stats := hub.Stats(windowID)
+	return model.Success(&stats)
+}
+
 // Redownload 板块重执行入口:storeRoles 为所选 store_type 集合,includeWorkInfo 决定是否执行作品元数据板块。
 // 创建状态守卫先行（修改执行设置前拒绝未完成树）。两步编排（发起方在 handler）：板块选择写行
 // （空资源集=仅作品信息、非空=所选子集）→ 整树启动

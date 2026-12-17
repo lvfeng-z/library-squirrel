@@ -266,6 +266,9 @@ func NewApp() (*App, error) {
 	}
 	app.cfg = cfg
 	logger.Log.Infof("配置已加载")
+	for _, note := range cfg.MigrationNotes {
+		logger.Log.Warnf("配置迁移: %s", note)
+	}
 
 	// 1.5 同库跨进程独占：先于数据库初始化取得库文件独占锁。锁未取得=同数据目录已有
 	// 应用实例在运行，本实例以 errDataDirOwnedByAnotherInstance 退出——不初始化数据库、
@@ -459,10 +462,14 @@ func (app *App) SetEventEmitter(emitter extension2.WailsEventEmitter, onEvent fu
 	// Manager 在 initAdvancedServices 中已创建（此时 emitter 尚未就绪），需要补设 pusher
 	if app.TaskManagerService != nil {
 		var pusher taskManager.TaskEventPusher
-		if app.cfg.Task.UseSnapshotMode {
+		if app.cfg.Task.PushMode == config.TaskPushModeSnapshot {
+			// 显式回退：旧整份快照推送（重启生效；需要回退时同时只能有这一条桌面消费路径）
 			pusher = taskManager.NewSnapshotPusher(emitter, app.TaskManagerService, 50)
 		} else {
-			pusher = taskManager.NewWailsTaskEventPusher(emitter)
+			// 默认桌面推送：订阅式有界发送（原始事件仍同步进入订阅中心，终态记账包装在外层）
+			bounded := taskManager.NewBoundedTaskEventPusher(emitter, app.TaskManagerService, taskManager.DefaultTaskSubscriptionBudget())
+			app.TaskManagerService.SetSubscriptionHub(bounded.Hub())
+			pusher = bounded
 		}
 		app.TaskManagerService.SetPusher(app.wrapTaskPusherWithJournal(pusher))
 	}
@@ -478,6 +485,33 @@ func (app *App) wrapTaskPusherWithJournal(pusher taskManager.TaskEventPusher) ta
 		return pusher
 	}
 	return journal.NewTaskTerminalPusher(pusher, journal.NewTaskTerminalRecorder(app.JournalService))
+}
+
+// taskPageSubscriptionInvalidator 任务页订阅失效适配器：把任务模块的页成员变化声明转发给
+// 任务管理器订阅中心（hub 由 SetEventEmitter 延迟装配，调用时实时读取；未装配时为空操作）
+type taskPageSubscriptionInvalidator struct {
+	mgr *taskManager.Manager
+}
+
+// InvalidateChildrenPage 声明指定父任务的子任务页成员可能变化
+func (a *taskPageSubscriptionInvalidator) InvalidateChildrenPage(parentID int64) {
+	hub := a.mgr.SubscriptionHub()
+	if hub == nil {
+		return
+	}
+	hub.Invalidate(taskManager.TaskSubscriptionScope{
+		Kind:     taskManager.TaskSubscriptionScopeChildrenPage,
+		ParentID: parentID,
+	})
+}
+
+// InvalidateParentSummaries 声明根任务页（父任务与独立任务）成员可能变化
+func (a *taskPageSubscriptionInvalidator) InvalidateParentSummaries() {
+	hub := a.mgr.SubscriptionHub()
+	if hub == nil {
+		return
+	}
+	hub.Invalidate(taskManager.TaskSubscriptionScope{Kind: taskManager.TaskSubscriptionScopeParentSummaries})
 }
 
 // CreateAssetHandler 创建路由多路复用器并注册所有路由
@@ -1524,6 +1558,9 @@ func (app *App) initAdvancedServices() error {
 	app.TaskService.SetTaskTypeRegistry(app.TaskManagerService)
 	// 将 TaskManager 注入 TaskService 作为运行态任务停止器（任务删除链「先停后删」编排）
 	app.TaskService.SetRunningStopper(app.TaskManagerService)
+	// 将 TaskManager 的任务订阅中心接入 TaskService：任务行增删或筛选相关字段变化时
+	// 声明对应任务页范围失效（订阅中心未装配时适配器为空操作）
+	app.TaskService.SetPageSubscriptionInvalidator(&taskPageSubscriptionInvalidator{mgr: app.TaskManagerService})
 
 	// 将 TaskManager 注入到 work 作为运行中任务停止器（打破 work ↔ TaskManager 循环依赖）
 	app.WorkService.SetRunningTaskStopper(app.TaskManagerService)

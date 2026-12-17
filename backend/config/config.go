@@ -19,15 +19,17 @@ var lockedConfigFS embed.FS
 
 // Config 应用配置（统一配置结构）
 type Config struct {
-	Server  ServerConfig  `mapstructure:"server"`
-	Log     LogConfig     `mapstructure:"log"`
-	App     AppConfig     `mapstructure:"app"`
-	Task    TaskConfig    `mapstructure:"task"`
-	Sites   []SiteConfig  `mapstructure:"sites"`
+	Server  ServerConfig   `mapstructure:"server"`
+	Log     LogConfig      `mapstructure:"log"`
+	App     AppConfig      `mapstructure:"app"`
+	Task    TaskConfig     `mapstructure:"task"`
+	Sites   []SiteConfig   `mapstructure:"sites"`
 	Plugins []PluginConfig `mapstructure:"plugins"`
 	// Locked 订死配置：随二进制分发的权威数据，由 loadLocked 独立加载（不走 viper 合并链，
 	// 磁盘 config.yaml 无对应覆盖物）；mapstructure:"-" 显式排除出主 Unmarshal，防磁盘手写 locked 键弄脏单一来源
 	Locked LockedConfig `mapstructure:"-"`
+	// MigrationNotes 加载期配置迁移记录（由装配层在日志器就绪后记录）
+	MigrationNotes []string `mapstructure:"-"`
 }
 
 // LockedConfig 订死配置——随二进制分发的权威数据。加载走独立 go:embed + yaml.Unmarshal，
@@ -81,7 +83,12 @@ type PluginConfig struct {
 
 // TaskConfig 任务相关配置
 type TaskConfig struct {
-	UseSnapshotMode bool `mapstructure:"useSnapshotMode"` // 是否使用快照模式推送任务状态（默认 true）
+	// PushMode 桌面任务推送入口：subscription=有界订阅推送（默认）；snapshot=旧整份快照推送
+	// （显式回退，重新启动生效）。一次启动固定一个桌面消费路径。
+	PushMode string `mapstructure:"pushMode"`
+	// UseSnapshotMode 旧键（原快照模式开关）：仅用于识别旧配置并在加载时迁移记录，
+	// 不再参与桌面推送装配
+	UseSnapshotMode bool `mapstructure:"useSnapshotMode"`
 	// OperationCooldownMs 任务控制操作防重入冷却（毫秒）：操作返回后该窗口内按钮不可再点，
 	// 压制高频启停烧拨号配额；0=不启用（开发者调试放开）。默认 1500
 	OperationCooldownMs int `mapstructure:"operationCooldownMs"`
@@ -90,6 +97,12 @@ type TaskConfig struct {
 	// 默认 true
 	OperationWaitResponse bool `mapstructure:"operationWaitResponse"`
 }
+
+// 桌面任务推送模式取值
+const (
+	TaskPushModeSubscription = "subscription"
+	TaskPushModeSnapshot     = "snapshot"
+)
 
 var cfg *Config
 
@@ -106,7 +119,8 @@ func Load(configPath string) (*Config, error) {
 	viper.SetDefault("app.host", "127.0.0.1")
 	viper.SetDefault("app.resourcePath", "./resources")
 	viper.SetDefault("app.dataPath", "./data")
-	viper.SetDefault("task.useSnapshotMode", true)
+	viper.SetDefault("task.pushMode", TaskPushModeSubscription)
+	viper.SetDefault("task.useSnapshotMode", false)
 	viper.SetDefault("task.operationCooldownMs", 1500)
 	viper.SetDefault("task.operationWaitResponse", true)
 
@@ -118,8 +132,25 @@ func Load(configPath string) (*Config, error) {
 	if err := viper.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	cfg.Task.PushMode = normalizePushMode(cfg.Task.PushMode)
 
 	return cfg, nil
+}
+
+// normalizePushMode 把推送模式归一为已知取值；旧值或非法值按新默认订阅推送处理。
+func normalizePushMode(mode string) string {
+	if mode == TaskPushModeSnapshot {
+		return TaskPushModeSnapshot
+	}
+	return TaskPushModeSubscription
+}
+
+// taskConfigProbe 读取磁盘配置中与推送模式迁移相关的原始键存在性。
+type taskConfigProbe struct {
+	Task struct {
+		PushMode        string `yaml:"pushMode"`
+		UseSnapshotMode *bool  `yaml:"useSnapshotMode"`
+	} `yaml:"task"`
 }
 
 // LoadFromDir 从指定目录加载配置
@@ -138,17 +169,32 @@ func LoadFromDir(dir string) (*Config, error) {
 
 	// 如果磁盘上存在 config.yaml，作为覆盖层合并
 	configFile := filepath.Join(dir, "config.yaml")
-	if _, err := os.Stat(configFile); err == nil {
-		viper.SetConfigFile(configFile)
-		if err := viper.MergeInConfig(); err != nil {
+	var probe taskConfigProbe
+	legacyKeyPresent := false
+	pushModeKeyPresent := false
+	if data, readErr := os.ReadFile(configFile); readErr == nil {
+		if err := viper.MergeConfig(bytes.NewReader(data)); err != nil {
 			return nil, fmt.Errorf("合并磁盘配置失败: %w", err)
 		}
+		if err := yaml.Unmarshal(data, &probe); err == nil {
+			legacyKeyPresent = probe.Task.UseSnapshotMode != nil
+			pushModeKeyPresent = probe.Task.PushMode != ""
+		}
+	} else if !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("读取磁盘配置失败: %w", readErr)
 	}
 
 	cfg = &Config{}
 	if err := viper.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
+	if legacyKeyPresent && !pushModeKeyPresent {
+		// 旧配置的快照开关不再生效：迁移到新默认订阅推送并记录来源
+		cfg.MigrationNotes = append(cfg.MigrationNotes,
+			"检测到旧配置 task.useSnapshotMode，已迁移为 task.pushMode: subscription；"+
+				"如需回退旧整份快照推送请显式设置 task.pushMode: snapshot 并重启")
+	}
+	cfg.Task.PushMode = normalizePushMode(cfg.Task.PushMode)
 	cfg.Locked = loadLocked()
 
 	return cfg, nil

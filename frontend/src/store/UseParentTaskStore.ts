@@ -4,6 +4,7 @@ import { arrayNotEmpty, isNullish, notNullish } from '@renderer/utils/CommonUtil
 import TaskScheduleDTO from '@renderer/model/dto/TaskScheduleDTO.ts'
 import { copyIgnoreUndefined } from '@renderer/utils/ObjectUtil.ts'
 import { TaskSnapshotItem } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
+import type { TaskSubscriptionRecord } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto'
 import { TaskProgressDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 import { hasTaskListChange, publishTaskListUpdates, updateTaskListProgress } from './TaskListUpdates'
@@ -46,11 +47,14 @@ export const useParentTaskStore = defineStore('parentTask', {
     recentlyRemovedIds: Set<number>
     /** 延迟移除的定时器，key 为任务 ID，收到该 ID 的 setParentTask 时取消定时器以防止误删 */
     pendingRemoveTimers: Map<number, ReturnType<typeof setTimeout>>
+    /** 订阅记录已应用到的父任务版本（执行轮次、版本），用于基线/先到更新按行版本取较新值 */
+    subscriptionVersions: Map<number, { round: number; version: number }>
   } => {
     return {
       parentTasks: new Map<number, TaskProgressDTO>(),
       recentlyRemovedIds: new Set<number>(),
-      pendingRemoveTimers: new Map<number, ReturnType<typeof setTimeout>>()
+      pendingRemoveTimers: new Map<number, ReturnType<typeof setTimeout>>(),
+      subscriptionVersions: new Map<number, { round: number; version: number }>()
     }
   },
   actions: {
@@ -121,6 +125,37 @@ export const useParentTaskStore = defineStore('parentTask', {
       })
       publishTaskListUpdates(this, changed)
     },
+    /**
+     * 应用父任务订阅记录：按（执行轮次、版本）只接受较新的记录，先到的更新留在存储中，
+     * 随后到达的持久化基线不会覆盖较新的行值。
+     */
+    applySubscriptionRecords(records: TaskSubscriptionRecord[]): void {
+      if (arrayNotEmpty(records)) {
+        const changed = new Set<number>()
+        records.forEach((record) => {
+          if (isNullish(record?.id) || record.id <= 0) return
+          const id = record.id
+          const existing = this.parentTasks.get(id)
+          if (!isParentSubscriptionRecordNewer(this.subscriptionVersions.get(id), record, existing)) return
+          this.subscriptionVersions.set(id, { round: record.round ?? 0, version: record.version ?? 0 })
+          this.cancelPendingRemove(id)
+          this.recentlyRemovedIds.delete(id)
+          let task = existing
+          if (isNullish(task)) {
+            task = new TaskProgressDTO()
+            task.task = new TaskDTO()
+            this.parentTasks.set(id, task)
+            changed.add(id)
+          }
+          const previousStatus = task.task?.status
+          const fieldsChanged = mergeParentSubscriptionRecord(task, record)
+          if (notNullish(record.status) && record.status !== previousStatus) changed.add(id)
+          else if (fieldsChanged) changed.add(id)
+          if (record.removed) this.scheduleRemove(id)
+        })
+        publishTaskListUpdates(this, changed)
+      }
+    },
     removeParentTask(ids: number[]) {
       if (arrayNotEmpty(ids)) {
         const pending = new Set(ids.filter((id) => this.scheduleRemove(id)))
@@ -190,3 +225,44 @@ export const useParentTaskStore = defineStore('parentTask', {
     }
   }
 })
+
+/** 订阅记录是否比已应用版本更新：先比较执行轮次，同轮次再比较版本。 */
+function isParentSubscriptionRecordNewer(
+  previous: { round: number; version: number } | undefined,
+  record: TaskSubscriptionRecord,
+  current: TaskProgressDTO | undefined
+): boolean {
+  if (isNullish(previous)) return true
+  const round = record.round ?? 0
+  const version = record.version ?? 0
+  if (round !== previous.round) return round > previous.round
+  if (version !== previous.version) return version > previous.version
+  if (record.removed) return true
+  if (isNullish(current)) return true
+  return current.task?.status !== record.status ||
+    current.total !== record.total ||
+    current.finished !== record.finished ||
+    (typeof record.taskName === 'string' && record.taskName !== '' && current.task?.taskName !== record.taskName)
+}
+
+/** 把订阅记录合并进父任务进度 DTO（缺省字段保留旧值），返回状态或进度是否变化。 */
+function mergeParentSubscriptionRecord(target: TaskProgressDTO, record: TaskSubscriptionRecord): boolean {
+  let changed = false
+  let task = target.task
+  if (isNullish(task)) {
+    task = new TaskDTO()
+    target.task = task
+  }
+  if (typeof record.taskName === 'string' && record.taskName !== '' && task.taskName !== record.taskName) {
+    task.taskName = record.taskName
+  }
+  if (typeof record.taskType === 'string' && record.taskType !== '' && task.taskType !== record.taskType) {
+    task.taskType = record.taskType
+  }
+  if (notNullish(record.status) && task.status !== record.status) {
+    task.status = record.status
+    changed = true
+  }
+  if (updateTaskListProgress(target, record)) changed = true
+  return changed
+}

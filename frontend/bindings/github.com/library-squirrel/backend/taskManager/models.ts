@@ -6,6 +6,98 @@
 import { Create as $Create } from "@wailsio/runtime";
 
 /**
+ * TaskConfirmRequestItem 一条当前等待用户确认的冲突作品项（按子任务+确认请求标识归属）
+ */
+export class TaskConfirmRequestItem {
+    "taskId": number;
+    "taskName": string;
+    "confirmRequestId": string;
+    "round": number;
+    "existingWorkId": number;
+    "existingWorkName": string;
+    "conflictRoles": string[];
+
+    /** Creates a new TaskConfirmRequestItem instance. */
+    constructor($$source: Partial<TaskConfirmRequestItem> = {}) {
+        if (!("taskId" in $$source)) {
+            this["taskId"] = 0;
+        }
+        if (!("taskName" in $$source)) {
+            this["taskName"] = "";
+        }
+        if (!("confirmRequestId" in $$source)) {
+            this["confirmRequestId"] = "";
+        }
+        if (!("round" in $$source)) {
+            this["round"] = 0;
+        }
+        if (!("existingWorkId" in $$source)) {
+            this["existingWorkId"] = 0;
+        }
+        if (!("existingWorkName" in $$source)) {
+            this["existingWorkName"] = "";
+        }
+        if (!("conflictRoles" in $$source)) {
+            this["conflictRoles"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskConfirmRequestItem instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskConfirmRequestItem {
+        const $$createField6_0 = $$createType0;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("conflictRoles" in $$parsedSource) {
+            $$parsedSource["conflictRoles"] = $$createField6_0($$parsedSource["conflictRoles"]);
+        }
+        return new TaskConfirmRequestItem($$parsedSource as Partial<TaskConfirmRequestItem>);
+    }
+}
+
+/**
+ * TaskConfirmRequestPage 当前待确认列表分页结果
+ */
+export class TaskConfirmRequestPage {
+    "items": TaskConfirmRequestItem[];
+    "total": number;
+    "pageNumber": number;
+    "pageSize": number;
+
+    /** Creates a new TaskConfirmRequestPage instance. */
+    constructor($$source: Partial<TaskConfirmRequestPage> = {}) {
+        if (!("items" in $$source)) {
+            this["items"] = [];
+        }
+        if (!("total" in $$source)) {
+            this["total"] = 0;
+        }
+        if (!("pageNumber" in $$source)) {
+            this["pageNumber"] = 0;
+        }
+        if (!("pageSize" in $$source)) {
+            this["pageSize"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskConfirmRequestPage instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskConfirmRequestPage {
+        const $$createField0_0 = $$createType2;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("items" in $$parsedSource) {
+            $$parsedSource["items"] = $$createField0_0($$parsedSource["items"]);
+        }
+        return new TaskConfirmRequestPage($$parsedSource as Partial<TaskConfirmRequestPage>);
+    }
+}
+
+/**
  * TaskControlConfigDTO 任务控制操作防重入配置（IPC 响应体）
  */
 export class TaskControlConfigDTO {
@@ -41,6 +133,119 @@ export class TaskControlConfigDTO {
 }
 
 /**
+ * TaskNotificationRecoveryResult 通知中心恢复结果：活动父任务摘要、独立任务摘要与窗口内
+ * 最近终态留档（终态带前端提醒确认标识）。按窗口身份保留，跨同一次宿主进程中的页面重载恢复。
+ */
+export class TaskNotificationRecoveryResult {
+    "windowId": string;
+    "active": TaskSubscriptionRecord[];
+    "terminals": TaskTerminalRecord[];
+
+    /** Creates a new TaskNotificationRecoveryResult instance. */
+    constructor($$source: Partial<TaskNotificationRecoveryResult> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("active" in $$source)) {
+            this["active"] = [];
+        }
+        if (!("terminals" in $$source)) {
+            this["terminals"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskNotificationRecoveryResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskNotificationRecoveryResult {
+        const $$createField1_0 = $$createType4;
+        const $$createField2_0 = $$createType6;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("active" in $$parsedSource) {
+            $$parsedSource["active"] = $$createField1_0($$parsedSource["active"]);
+        }
+        if ("terminals" in $$parsedSource) {
+            $$parsedSource["terminals"] = $$createField2_0($$parsedSource["terminals"]);
+        }
+        return new TaskNotificationRecoveryResult($$parsedSource as Partial<TaskNotificationRecoveryResult>);
+    }
+}
+
+/**
+ * TaskNotificationReminderAckRequest 前端应用终态通知并完成提醒去重后的确认
+ */
+export class TaskNotificationReminderAckRequest {
+    "windowId": string;
+    "taskId": number;
+    "parent": boolean;
+    "round": number;
+
+    /** Creates a new TaskNotificationReminderAckRequest instance. */
+    constructor($$source: Partial<TaskNotificationReminderAckRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("taskId" in $$source)) {
+            this["taskId"] = 0;
+        }
+        if (!("parent" in $$source)) {
+            this["parent"] = false;
+        }
+        if (!("round" in $$source)) {
+            this["round"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskNotificationReminderAckRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskNotificationReminderAckRequest {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskNotificationReminderAckRequest($$parsedSource as Partial<TaskNotificationReminderAckRequest>);
+    }
+}
+
+/**
+ * TaskNotificationRemovalRequest 终态通知删除同步（对应通知中心原 remove 入口）
+ */
+export class TaskNotificationRemovalRequest {
+    "windowId": string;
+    "taskId": number;
+    "parent": boolean;
+    "round": number;
+
+    /** Creates a new TaskNotificationRemovalRequest instance. */
+    constructor($$source: Partial<TaskNotificationRemovalRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("taskId" in $$source)) {
+            this["taskId"] = 0;
+        }
+        if (!("parent" in $$source)) {
+            this["parent"] = false;
+        }
+        if (!("round" in $$source)) {
+            this["round"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskNotificationRemovalRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskNotificationRemovalRequest {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskNotificationRemovalRequest($$parsedSource as Partial<TaskNotificationRemovalRequest>);
+    }
+}
+
+/**
  * TaskSnapshotDTO 快照推送 DTO，包含 Manager 实时快照 + 被移除任务的缓冲区
  */
 export class TaskSnapshotDTO {
@@ -71,10 +276,10 @@ export class TaskSnapshotDTO {
      * Creates a new TaskSnapshotDTO instance from a string or object.
      */
     static createFrom($$source: any = {}): TaskSnapshotDTO {
-        const $$createField0_0 = $$createType2;
-        const $$createField1_0 = $$createType2;
-        const $$createField2_0 = $$createType2;
-        const $$createField3_0 = $$createType2;
+        const $$createField0_0 = $$createType9;
+        const $$createField1_0 = $$createType9;
+        const $$createField2_0 = $$createType9;
+        const $$createField3_0 = $$createType9;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("tasks" in $$parsedSource) {
             $$parsedSource["tasks"] = $$createField0_0($$parsedSource["tasks"]);
@@ -98,9 +303,13 @@ export class TaskSnapshotDTO {
 export class TaskSnapshotItem {
     "id": number;
     "taskName": string;
+    "taskType"?: string;
+    "parentId"?: number;
     "status": number;
     "total": number;
     "finished": number;
+    "version"?: number;
+    "round"?: number;
 
     /** Creates a new TaskSnapshotItem instance. */
     constructor($$source: Partial<TaskSnapshotItem> = {}) {
@@ -132,7 +341,746 @@ export class TaskSnapshotItem {
     }
 }
 
+/**
+ * TaskSubscriptionAckRequest 确认已应用某个发布批次（按批次确认，清除该通道的未确认占位）
+ */
+export class TaskSubscriptionAckRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "batchId": number;
+
+    /** Creates a new TaskSubscriptionAckRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionAckRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("batchId" in $$source)) {
+            this["batchId"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionAckRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionAckRequest {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionAckRequest($$parsedSource as Partial<TaskSubscriptionAckRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionAckResult 确认结果
+ */
+export class TaskSubscriptionAckResult {
+    "acked": boolean;
+    "batchKind"?: string;
+
+    /** Creates a new TaskSubscriptionAckResult instance. */
+    constructor($$source: Partial<TaskSubscriptionAckResult> = {}) {
+        if (!("acked" in $$source)) {
+            this["acked"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionAckResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionAckResult {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionAckResult($$parsedSource as Partial<TaskSubscriptionAckResult>);
+    }
+}
+
+/**
+ * TaskSubscriptionNarrowRequest 页成员确定后按稳定 ID 收窄状态跟踪
+ */
+export class TaskSubscriptionNarrowRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionId": string;
+    "taskIds": number[];
+    "observedMembershipVersion"?: number;
+
+    /** Creates a new TaskSubscriptionNarrowRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionNarrowRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("subscriptionId" in $$source)) {
+            this["subscriptionId"] = "";
+        }
+        if (!("taskIds" in $$source)) {
+            this["taskIds"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionNarrowRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionNarrowRequest {
+        const $$createField3_0 = $$createType10;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("taskIds" in $$parsedSource) {
+            $$parsedSource["taskIds"] = $$createField3_0($$parsedSource["taskIds"]);
+        }
+        return new TaskSubscriptionNarrowRequest($$parsedSource as Partial<TaskSubscriptionNarrowRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionNarrowResult 收窄结果；PageInvalidated=true 表示查询期间页成员可能已变化，
+ * 本次未提交收窄，调用方应重新读取页面后再次收窄。Seq 为当前订阅最后发布序号，作为新基线的
+ * 序号起点（后续批次从 Seq+1 开始）。
+ */
+export class TaskSubscriptionNarrowResult {
+    "subscriptionId": string;
+    "seq": number;
+    "membershipVersion": number;
+    "trackedIds"?: number[];
+    "catchUp"?: TaskSubscriptionRecord[];
+    "pageInvalidated"?: boolean;
+
+    /** Creates a new TaskSubscriptionNarrowResult instance. */
+    constructor($$source: Partial<TaskSubscriptionNarrowResult> = {}) {
+        if (!("subscriptionId" in $$source)) {
+            this["subscriptionId"] = "";
+        }
+        if (!("seq" in $$source)) {
+            this["seq"] = 0;
+        }
+        if (!("membershipVersion" in $$source)) {
+            this["membershipVersion"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionNarrowResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionNarrowResult {
+        const $$createField3_0 = $$createType10;
+        const $$createField4_0 = $$createType4;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("trackedIds" in $$parsedSource) {
+            $$parsedSource["trackedIds"] = $$createField3_0($$parsedSource["trackedIds"]);
+        }
+        if ("catchUp" in $$parsedSource) {
+            $$parsedSource["catchUp"] = $$createField4_0($$parsedSource["catchUp"]);
+        }
+        return new TaskSubscriptionNarrowResult($$parsedSource as Partial<TaskSubscriptionNarrowResult>);
+    }
+}
+
+/**
+ * TaskSubscriptionRecord 一条任务/父任务状态或进度记录。Status 为 TaskState 枚举值。
+ */
+export class TaskSubscriptionRecord {
+    "id": number;
+    "parentId"?: number;
+    "parent"?: boolean;
+    "taskName": string;
+    "taskType"?: string;
+    "status": number;
+    "total": number;
+    "finished": number;
+    "version": number;
+    "round": number;
+    "removed"?: boolean;
+
+    /** Creates a new TaskSubscriptionRecord instance. */
+    constructor($$source: Partial<TaskSubscriptionRecord> = {}) {
+        if (!("id" in $$source)) {
+            this["id"] = 0;
+        }
+        if (!("taskName" in $$source)) {
+            this["taskName"] = "";
+        }
+        if (!("status" in $$source)) {
+            this["status"] = 0;
+        }
+        if (!("total" in $$source)) {
+            this["total"] = 0;
+        }
+        if (!("finished" in $$source)) {
+            this["finished"] = 0;
+        }
+        if (!("version" in $$source)) {
+            this["version"] = 0;
+        }
+        if (!("round" in $$source)) {
+            this["round"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionRecord instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionRecord {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionRecord($$parsedSource as Partial<TaskSubscriptionRecord>);
+    }
+}
+
+/**
+ * TaskSubscriptionRegisterRequest 登记订阅（窗口身份 + 会话代次；SubscriptionID 可空由后端生成）
+ */
+export class TaskSubscriptionRegisterRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionId"?: string;
+    "scope": TaskSubscriptionScope;
+
+    /**
+     * TaskIDs 非空时立即按稳定任务 ID 收窄；为空且 TrackAll=false 时先按查询范围等待收窄
+     */
+    "taskIds"?: number[];
+    "trackAll"?: boolean;
+
+    /** Creates a new TaskSubscriptionRegisterRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionRegisterRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("scope" in $$source)) {
+            this["scope"] = (new TaskSubscriptionScope());
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionRegisterRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionRegisterRequest {
+        const $$createField3_0 = $$createType11;
+        const $$createField4_0 = $$createType10;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("scope" in $$parsedSource) {
+            $$parsedSource["scope"] = $$createField3_0($$parsedSource["scope"]);
+        }
+        if ("taskIds" in $$parsedSource) {
+            $$parsedSource["taskIds"] = $$createField4_0($$parsedSource["taskIds"]);
+        }
+        return new TaskSubscriptionRegisterRequest($$parsedSource as Partial<TaskSubscriptionRegisterRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionRegisterResult 登记结果；CatchUp 为收窄 ID 的当前运行态补发记录（带版本），
+ * 不属于序号批次。MembershipVersion 是登记时捕获的全局失效纪元，供调用方排查/对照。
+ */
+export class TaskSubscriptionRegisterResult {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionId": string;
+    "scope": TaskSubscriptionScope;
+    "seq": number;
+    "membershipVersion": number;
+    "trackedIds"?: number[];
+    "catchUp"?: TaskSubscriptionRecord[];
+    "pageInvalidated"?: boolean;
+
+    /** Creates a new TaskSubscriptionRegisterResult instance. */
+    constructor($$source: Partial<TaskSubscriptionRegisterResult> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("subscriptionId" in $$source)) {
+            this["subscriptionId"] = "";
+        }
+        if (!("scope" in $$source)) {
+            this["scope"] = (new TaskSubscriptionScope());
+        }
+        if (!("seq" in $$source)) {
+            this["seq"] = 0;
+        }
+        if (!("membershipVersion" in $$source)) {
+            this["membershipVersion"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionRegisterResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionRegisterResult {
+        const $$createField3_0 = $$createType11;
+        const $$createField6_0 = $$createType10;
+        const $$createField7_0 = $$createType4;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("scope" in $$parsedSource) {
+            $$parsedSource["scope"] = $$createField3_0($$parsedSource["scope"]);
+        }
+        if ("trackedIds" in $$parsedSource) {
+            $$parsedSource["trackedIds"] = $$createField6_0($$parsedSource["trackedIds"]);
+        }
+        if ("catchUp" in $$parsedSource) {
+            $$parsedSource["catchUp"] = $$createField7_0($$parsedSource["catchUp"]);
+        }
+        return new TaskSubscriptionRegisterResult($$parsedSource as Partial<TaskSubscriptionRegisterResult>);
+    }
+}
+
+/**
+ * TaskSubscriptionRenewRequest 批量续期当前持有的订阅；过期订阅不因续期复活
+ */
+export class TaskSubscriptionRenewRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionIds": string[];
+
+    /** Creates a new TaskSubscriptionRenewRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionRenewRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("subscriptionIds" in $$source)) {
+            this["subscriptionIds"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionRenewRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionRenewRequest {
+        const $$createField2_0 = $$createType0;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("subscriptionIds" in $$parsedSource) {
+            $$parsedSource["subscriptionIds"] = $$createField2_0($$parsedSource["subscriptionIds"]);
+        }
+        return new TaskSubscriptionRenewRequest($$parsedSource as Partial<TaskSubscriptionRenewRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionRenewResult Renewed=续期成功；Expired=已失效/不存在（需重新登记并读取基线）；
+ * ResyncSubscriptionIDs=本应续期但触发恢复（未确认批次超时/待发送溢出），调用方需重新读取该范围
+ */
+export class TaskSubscriptionRenewResult {
+    "windowId": string;
+    "sessionGeneration": number;
+    "renewed"?: string[];
+    "expired"?: string[];
+    "resyncSubscriptionIds"?: string[];
+    "sequences"?: { [_ in string]?: number };
+
+    /** Creates a new TaskSubscriptionRenewResult instance. */
+    constructor($$source: Partial<TaskSubscriptionRenewResult> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionRenewResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionRenewResult {
+        const $$createField2_0 = $$createType0;
+        const $$createField3_0 = $$createType0;
+        const $$createField4_0 = $$createType0;
+        const $$createField5_0 = $$createType12;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("renewed" in $$parsedSource) {
+            $$parsedSource["renewed"] = $$createField2_0($$parsedSource["renewed"]);
+        }
+        if ("expired" in $$parsedSource) {
+            $$parsedSource["expired"] = $$createField3_0($$parsedSource["expired"]);
+        }
+        if ("resyncSubscriptionIds" in $$parsedSource) {
+            $$parsedSource["resyncSubscriptionIds"] = $$createField4_0($$parsedSource["resyncSubscriptionIds"]);
+        }
+        if ("sequences" in $$parsedSource) {
+            $$parsedSource["sequences"] = $$createField5_0($$parsedSource["sequences"]);
+        }
+        return new TaskSubscriptionRenewResult($$parsedSource as Partial<TaskSubscriptionRenewResult>);
+    }
+}
+
+/**
+ * TaskSubscriptionResyncRequest 申请开始/放弃一次范围恢复查询（同一范围同时只允许一次）
+ */
+export class TaskSubscriptionResyncRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionId": string;
+
+    /** Creates a new TaskSubscriptionResyncRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionResyncRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("subscriptionId" in $$source)) {
+            this["subscriptionId"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionResyncRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionResyncRequest {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionResyncRequest($$parsedSource as Partial<TaskSubscriptionResyncRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionResyncResult Started=false 表示该订阅已有恢复查询在进行，不要重复发起
+ */
+export class TaskSubscriptionResyncResult {
+    "started": boolean;
+    "seq": number;
+    "membershipVersion": number;
+
+    /** Creates a new TaskSubscriptionResyncResult instance. */
+    constructor($$source: Partial<TaskSubscriptionResyncResult> = {}) {
+        if (!("started" in $$source)) {
+            this["started"] = false;
+        }
+        if (!("seq" in $$source)) {
+            this["seq"] = 0;
+        }
+        if (!("membershipVersion" in $$source)) {
+            this["membershipVersion"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionResyncResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionResyncResult {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionResyncResult($$parsedSource as Partial<TaskSubscriptionResyncResult>);
+    }
+}
+
+/**
+ * TaskSubscriptionScope 订阅范围：子任务页（父任务 ID + 查询条件 + 页码）或父任务根页/
+ * 通知中心范围。QueryKey 是发送方对筛选/排序条件序列化后的不透明键，用于页面失效匹配。
+ */
+export class TaskSubscriptionScope {
+    "kind": TaskSubscriptionScopeKind;
+    "parentId"?: number;
+    "queryKey"?: string;
+    "pageNumber"?: number;
+    "pageSize"?: number;
+
+    /**
+     * StatusFiltered 查询条件包含任务状态筛选：运行态状态迁移会改变该页成员，
+     * 发布点只对这些订阅声明页面失效（不筛状态的页继续按任务 ID 增量更新）
+     */
+    "statusFiltered"?: boolean;
+
+    /** Creates a new TaskSubscriptionScope instance. */
+    constructor($$source: Partial<TaskSubscriptionScope> = {}) {
+        if (!("kind" in $$source)) {
+            this["kind"] = TaskSubscriptionScopeKind.$zero;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionScope instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionScope {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionScope($$parsedSource as Partial<TaskSubscriptionScope>);
+    }
+}
+
+/**
+ * TaskSubscriptionScopeKind 订阅范围种类
+ */
+export enum TaskSubscriptionScopeKind {
+    /**
+     * The Go zero value for the underlying type of the enum.
+     */
+    $zero = "",
+
+    TaskSubscriptionScopeChildrenPage = "children-page",
+    TaskSubscriptionScopeParentSummaries = "parent-summaries",
+    TaskSubscriptionScopeNotification = "notification",
+};
+
+/**
+ * TaskSubscriptionStats 每窗口观测值（前端应用耗时由前端上报，后端阶段先留零）
+ */
+export class TaskSubscriptionStats {
+    "windowId": string;
+    "sessionGeneration": number;
+    "eventCount": number;
+    "serializedBytes": number;
+    "unackedAgeMs": number;
+    "normalPendingHighWater": number;
+    "normalPendingBytesHighWater": number;
+    "priorityPendingHighWater": number;
+    "priorityPendingBytesHighWater": number;
+    "resyncCount": number;
+    "pageInvalidationCount": number;
+    "parentSummaryRebuilds": number;
+    "frontendApplyMs": number;
+
+    /**
+     * Subscriptions 当前会话持有的订阅数（运行期核对页面订阅回收）
+     */
+    "subscriptions": number;
+
+    /** Creates a new TaskSubscriptionStats instance. */
+    constructor($$source: Partial<TaskSubscriptionStats> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+        if (!("eventCount" in $$source)) {
+            this["eventCount"] = 0;
+        }
+        if (!("serializedBytes" in $$source)) {
+            this["serializedBytes"] = 0;
+        }
+        if (!("unackedAgeMs" in $$source)) {
+            this["unackedAgeMs"] = 0;
+        }
+        if (!("normalPendingHighWater" in $$source)) {
+            this["normalPendingHighWater"] = 0;
+        }
+        if (!("normalPendingBytesHighWater" in $$source)) {
+            this["normalPendingBytesHighWater"] = 0;
+        }
+        if (!("priorityPendingHighWater" in $$source)) {
+            this["priorityPendingHighWater"] = 0;
+        }
+        if (!("priorityPendingBytesHighWater" in $$source)) {
+            this["priorityPendingBytesHighWater"] = 0;
+        }
+        if (!("resyncCount" in $$source)) {
+            this["resyncCount"] = 0;
+        }
+        if (!("pageInvalidationCount" in $$source)) {
+            this["pageInvalidationCount"] = 0;
+        }
+        if (!("parentSummaryRebuilds" in $$source)) {
+            this["parentSummaryRebuilds"] = 0;
+        }
+        if (!("frontendApplyMs" in $$source)) {
+            this["frontendApplyMs"] = 0;
+        }
+        if (!("subscriptions" in $$source)) {
+            this["subscriptions"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionStats instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionStats {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskSubscriptionStats($$parsedSource as Partial<TaskSubscriptionStats>);
+    }
+}
+
+/**
+ * TaskSubscriptionUnregisterRequest 注销订阅；SubscriptionIDs 为空表示注销该会话全部订阅
+ */
+export class TaskSubscriptionUnregisterRequest {
+    "windowId": string;
+    "sessionGeneration": number;
+    "subscriptionIds"?: string[];
+
+    /** Creates a new TaskSubscriptionUnregisterRequest instance. */
+    constructor($$source: Partial<TaskSubscriptionUnregisterRequest> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("sessionGeneration" in $$source)) {
+            this["sessionGeneration"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionUnregisterRequest instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionUnregisterRequest {
+        const $$createField2_0 = $$createType0;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("subscriptionIds" in $$parsedSource) {
+            $$parsedSource["subscriptionIds"] = $$createField2_0($$parsedSource["subscriptionIds"]);
+        }
+        return new TaskSubscriptionUnregisterRequest($$parsedSource as Partial<TaskSubscriptionUnregisterRequest>);
+    }
+}
+
+/**
+ * TaskSubscriptionUnregisterResult 注销结果
+ */
+export class TaskSubscriptionUnregisterResult {
+    "unregistered"?: string[];
+
+    /** Creates a new TaskSubscriptionUnregisterResult instance. */
+    constructor($$source: Partial<TaskSubscriptionUnregisterResult> = {}) {
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskSubscriptionUnregisterResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskSubscriptionUnregisterResult {
+        const $$createField0_0 = $$createType0;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("unregistered" in $$parsedSource) {
+            $$parsedSource["unregistered"] = $$createField0_0($$parsedSource["unregistered"]);
+        }
+        return new TaskSubscriptionUnregisterResult($$parsedSource as Partial<TaskSubscriptionUnregisterResult>);
+    }
+}
+
+/**
+ * TaskTerminalRecord 最近任务终态摘要（供 WebView 重载/通知恢复；按窗口身份保留）
+ */
+export class TaskTerminalRecord {
+    "taskId": number;
+    "parent": boolean;
+    "parentId"?: number;
+    "taskName": string;
+    "taskType"?: string;
+    "status": number;
+    "total": number;
+    "finished": number;
+    "version": number;
+    "round": number;
+    "terminalAtMillis": number;
+    "reminderAcknowledged"?: boolean;
+
+    /** Creates a new TaskTerminalRecord instance. */
+    constructor($$source: Partial<TaskTerminalRecord> = {}) {
+        if (!("taskId" in $$source)) {
+            this["taskId"] = 0;
+        }
+        if (!("parent" in $$source)) {
+            this["parent"] = false;
+        }
+        if (!("taskName" in $$source)) {
+            this["taskName"] = "";
+        }
+        if (!("status" in $$source)) {
+            this["status"] = 0;
+        }
+        if (!("total" in $$source)) {
+            this["total"] = 0;
+        }
+        if (!("finished" in $$source)) {
+            this["finished"] = 0;
+        }
+        if (!("version" in $$source)) {
+            this["version"] = 0;
+        }
+        if (!("round" in $$source)) {
+            this["round"] = 0;
+        }
+        if (!("terminalAtMillis" in $$source)) {
+            this["terminalAtMillis"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskTerminalRecord instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskTerminalRecord {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new TaskTerminalRecord($$parsedSource as Partial<TaskTerminalRecord>);
+    }
+}
+
+/**
+ * TaskTerminalRecoveryResult 终态补取结果（不消耗记录）
+ */
+export class TaskTerminalRecoveryResult {
+    "windowId": string;
+    "records": TaskTerminalRecord[];
+
+    /** Creates a new TaskTerminalRecoveryResult instance. */
+    constructor($$source: Partial<TaskTerminalRecoveryResult> = {}) {
+        if (!("windowId" in $$source)) {
+            this["windowId"] = "";
+        }
+        if (!("records" in $$source)) {
+            this["records"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new TaskTerminalRecoveryResult instance from a string or object.
+     */
+    static createFrom($$source: any = {}): TaskTerminalRecoveryResult {
+        const $$createField1_0 = $$createType6;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("records" in $$parsedSource) {
+            $$parsedSource["records"] = $$createField1_0($$parsedSource["records"]);
+        }
+        return new TaskTerminalRecoveryResult($$parsedSource as Partial<TaskTerminalRecoveryResult>);
+    }
+}
+
 // Private type creation functions
-const $$createType0 = TaskSnapshotItem.createFrom;
-const $$createType1 = $Create.Nullable($$createType0);
+const $$createType0 = $Create.Array($Create.Any);
+const $$createType1 = TaskConfirmRequestItem.createFrom;
 const $$createType2 = $Create.Array($$createType1);
+const $$createType3 = TaskSubscriptionRecord.createFrom;
+const $$createType4 = $Create.Array($$createType3);
+const $$createType5 = TaskTerminalRecord.createFrom;
+const $$createType6 = $Create.Array($$createType5);
+const $$createType7 = TaskSnapshotItem.createFrom;
+const $$createType8 = $Create.Nullable($$createType7);
+const $$createType9 = $Create.Array($$createType8);
+const $$createType10 = $Create.Array($Create.Any);
+const $$createType11 = TaskSubscriptionScope.createFrom;
+const $$createType12 = $Create.Map($Create.Any, $Create.Any);

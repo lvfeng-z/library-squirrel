@@ -7,7 +7,30 @@ export {
 };
 
 export {
+    TaskConfirmRequestItem,
+    TaskConfirmRequestPage,
     TaskControlConfigDTO,
+    TaskNotificationRecoveryResult,
+    TaskNotificationReminderAckRequest,
+    TaskNotificationRemovalRequest,
     TaskSnapshotDTO,
-    TaskSnapshotItem
+    TaskSnapshotItem,
+    TaskSubscriptionAckRequest,
+    TaskSubscriptionAckResult,
+    TaskSubscriptionNarrowRequest,
+    TaskSubscriptionNarrowResult,
+    TaskSubscriptionRecord,
+    TaskSubscriptionRegisterRequest,
+    TaskSubscriptionRegisterResult,
+    TaskSubscriptionRenewRequest,
+    TaskSubscriptionRenewResult,
+    TaskSubscriptionResyncRequest,
+    TaskSubscriptionResyncResult,
+    TaskSubscriptionScope,
+    TaskSubscriptionScopeKind,
+    TaskSubscriptionStats,
+    TaskSubscriptionUnregisterRequest,
+    TaskSubscriptionUnregisterResult,
+    TaskTerminalRecord,
+    TaskTerminalRecoveryResult
 } from "./models.js";

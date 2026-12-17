@@ -43,7 +43,7 @@ func (p *skipPusher) PushParentTaskRemove(ids []int64) {
 	defer p.mu.Unlock()
 	p.parentRemoved = append(p.parentRemoved, ids...)
 }
-func (p *skipPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string) {
+func (p *skipPusher) PushDuplicateDetected(taskId int64, taskName string, existingWorkId int64, existingWorkName string, conflictRoles []string, confirmRequestID string, round uint64) {
 }
 
 func (p *skipPusher) removedCount() int {

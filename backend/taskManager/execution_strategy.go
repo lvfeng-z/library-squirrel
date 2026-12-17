@@ -68,6 +68,19 @@ type replaceConfirmResult struct {
 	decision ReplaceDecision
 }
 
+// cloneConflictInfos 复制冲突明细，避免等待确认记录受调用方后续修改影响
+func cloneConflictInfos(conflicts []ConflictInfo) []ConflictInfo {
+	out := make([]ConflictInfo, 0, len(conflicts))
+	for _, c := range conflicts {
+		out = append(out, ConflictInfo{
+			WorkID:        c.WorkID,
+			WorkName:      c.WorkName,
+			ConflictRoles: append([]string(nil), c.ConflictRoles...),
+		})
+	}
+	return out
+}
+
 // conflictWorkIds 提取冲突作品 ID 集合（保序去重）
 func conflictWorkIds(conflicts []ConflictInfo) []int64 {
 	ids := make([]int64, 0, len(conflicts))
@@ -217,17 +230,21 @@ func (h *strategyHandle) ReportProgress(total, finished int64) {
 // 由 handleRunCmd 释放路径按 slotHeld 守卫防重复释放）。
 func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDecision, bool) {
 	m := h.m
+	requestID := m.manager.nextConfirmRequestID()
+	m.confirmRequestID = requestID
+	m.confirmConflicts = cloneConflictInfos(conflicts)
 	m.setState(TaskStateWaitingForInput)
-	if m.deps.Pusher != nil {
-		for _, c := range conflicts {
-			m.deps.Pusher.PushDuplicateDetected(m.taskId, m.task.TaskName.String, c.WorkID, c.WorkName, c.ConflictRoles)
-		}
-	}
 	// 记录本次等待涉及的冲突作品集合：替换答复投递前 Manager 同步预检作品锁用
 	// （确认替换的执行会软删这些已有作品的活行 store 文件）
 	m.confirmConflictWorkIds = conflictWorkIds(conflicts)
-	// 注册进等待确认表：供 Manager.ConfirmReplace 投递答复、前端状态展示
+	// 注册进等待确认表：供 Manager.ConfirmReplace 投递答复、当前待确认列表分页读取
 	m.manager.enqueueWaitingForInput(m)
+	if m.deps.Pusher != nil {
+		for _, c := range conflicts {
+			m.deps.Pusher.PushDuplicateDetected(
+				m.taskId, m.task.TaskName.String, c.WorkID, c.WorkName, c.ConflictRoles, requestID, m.runRound)
+		}
+	}
 	// 释放信号量槽位：挂起等待期间不挤占并发额度
 	if m.slotHeld {
 		m.slotHeld = false

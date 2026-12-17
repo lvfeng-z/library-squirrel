@@ -212,6 +212,16 @@ type RunningStopper interface {
 	StopAndWaitTerminal(ctx context.Context, taskIds []int64, timeout time.Duration) error
 }
 
+// PageSubscriptionInvalidator 任务页面订阅失效端口（taskManager 订阅中心提供）。
+// 任务行增删或筛选相关字段变化可能改变页成员时，由任务模块声明对应范围失效，
+// 订阅中心据此合并发送一次页面失效通知。
+type PageSubscriptionInvalidator interface {
+	// InvalidateChildrenPage 声明指定父任务的子任务页成员可能变化
+	InvalidateChildrenPage(parentID int64)
+	// InvalidateParentSummaries 声明根任务页（父任务与独立任务）的成员可能变化
+	InvalidateParentSummaries()
+}
+
 // DisambiguationMemory 交互冲突面显选的粘性记忆读写接口（stickymemory.Service 实现）：
 // 多候选冲突时先查记忆，命中即免问直路由；显选且路由成功后按「记住此选择」落记忆。
 // 仅交互入口触达，程序化入口不查不写
@@ -238,6 +248,8 @@ type Service struct {
 	runningStopper   RunningStopper
 	workDirGetter    func() string
 	disambigMemory   DisambiguationMemory
+	// pageInvalidator 页面订阅失效端口（延迟注入：taskManager 订阅中心就绪后回填）
+	pageInvalidator PageSubscriptionInvalidator
 	// cleanupOnce/cleanupRunner 后台分批清理的单例启动面：首次登记放弃树时惰性创建
 	// 处理循环（进程生命周期常驻，队列排空后挂起等待下一次登记）
 	cleanupOnce   sync.Once
@@ -271,6 +283,52 @@ func (s *Service) SetTaskTypeRegistry(reg TaskTypeRegistry) {
 // SetRunningStopper 设置运行态任务停止器（延迟注入：TaskManager 创建后回填）
 func (s *Service) SetRunningStopper(stopper RunningStopper) {
 	s.runningStopper = stopper
+}
+
+// SetPageSubscriptionInvalidator 设置页面订阅失效端口（延迟注入：taskManager 创建后回填）
+func (s *Service) SetPageSubscriptionInvalidator(invalidator PageSubscriptionInvalidator) {
+	s.pageInvalidator = invalidator
+}
+
+// notifyPageMembershipChanged 任务行增删或可能改变页成员的状态/字段变化发生时，声明受影响页范围失效：
+// 根级任务（pid 为空）影响根任务页，子任务影响所属父任务的子页，有子行的任务自身也影响其子页。
+// 同一批任务按范围去重，避免集中创建时逐行重复声明失效。
+func (s *Service) notifyPageMembershipChanged(tasks ...*entity.Task) {
+	if s.pageInvalidator == nil {
+		return
+	}
+	parentPages := false
+	childrenPages := make(map[int64]struct{})
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		if task.Pid.Valid && task.Pid.Int64 > 0 {
+			childrenPages[task.Pid.Int64] = struct{}{}
+		} else {
+			parentPages = true
+		}
+		if task.HasChild.Valid && task.HasChild.Bool {
+			if id := task.GetID(); id > 0 {
+				childrenPages[id] = struct{}{}
+			}
+		}
+	}
+	if parentPages {
+		s.pageInvalidator.InvalidateParentSummaries()
+	}
+	for parentID := range childrenPages {
+		s.pageInvalidator.InvalidateChildrenPage(parentID)
+	}
+}
+
+// notifyTreeStatusMembership 任务树状态批量更新可能改变按状态筛选的页成员：
+// 按更新前的任务行解析所属父任务后声明对应页范围失效。
+func (s *Service) notifyTreeStatusMembership(rows []*entity.Task) {
+	if len(rows) == 0 {
+		return
+	}
+	s.notifyPageMembershipChanged(rows...)
 }
 
 // buildPageOptionWithMemory 构建 PageOption，综合内存中的任务状态调整查询条件
@@ -389,7 +447,7 @@ func (s *Service) GetById(ctx context.Context, id int64) (*entity.Task, *entity.
 
 // Save 保存任务：核心行与作品任务领域行成对创建（workTask 为 nil 时仅建核心行）
 func (s *Service) Save(ctx context.Context, task *entity.Task, workTask *entity.WorkTask) error {
-	return s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
+	if err := s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
 		if err := s.repo.Create(txCtx, task); err != nil {
 			return err
 		}
@@ -397,12 +455,20 @@ func (s *Service) Save(ctx context.Context, task *entity.Task, workTask *entity.
 			return nil
 		}
 		return s.repo.CreateWorkTaskForTask(txCtx, task.GetID(), workTask)
-	})
+	}); err != nil {
+		return err
+	}
+	s.notifyPageMembershipChanged(task)
+	return nil
 }
 
 // SaveBatch 批量保存任务核心行
 func (s *Service) SaveBatch(ctx context.Context, tasks []*entity.Task) error {
-	return s.repo.CreateBatch(ctx, tasks)
+	if err := s.repo.CreateBatch(ctx, tasks); err != nil {
+		return err
+	}
+	s.notifyPageMembershipChanged(tasks...)
+	return nil
 }
 
 // Update 更新任务：核心行走部分更新；作品任务领域行全字段 UPSERT（为 nil 时仅更新核心行）
@@ -410,10 +476,13 @@ func (s *Service) Update(ctx context.Context, task *entity.Task, workTask *entit
 	if err := s.repo.Updates(ctx, task); err != nil {
 		return err
 	}
-	if workTask == nil {
-		return nil
+	if workTask != nil {
+		if err := s.repo.SaveWorkTaskForTask(ctx, task.GetID(), workTask); err != nil {
+			return err
+		}
 	}
-	return s.repo.SaveWorkTaskForTask(ctx, task.GetID(), workTask)
+	s.notifyPageMembershipChanged(task)
+	return nil
 }
 
 // Delete 删除任务
@@ -491,7 +560,13 @@ func (s *Service) ListParentSummaries(ctx context.Context, ids []int64) ([]Paren
 
 // SetTreeStatus 设置任务树状态
 func (s *Service) SetTreeStatus(ctx context.Context, taskIds []int64, status TaskStatusEnum, includeStatus ...TaskStatusEnum) (int64, error) {
-	return s.repo.SetTaskTreeStatus(ctx, taskIds, status, includeStatus...)
+	rows, _ := s.repo.ListStatus(ctx, taskIds)
+	affected, err := s.repo.SetTaskTreeStatus(ctx, taskIds, status, includeStatus...)
+	if err != nil {
+		return 0, err
+	}
+	s.notifyTreeStatusMembership(rows)
+	return affected, nil
 }
 
 // ListTaskTree 获取任务树列表（核心行 + 领域行双查组装）
@@ -551,6 +626,7 @@ func (s *Service) CreateTask(ctx context.Context, req *dto.CreateTaskRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	s.notifyPageMembershipChanged(task)
 	return task, nil
 }
 
@@ -592,6 +668,7 @@ func (s *Service) CreateBuiltinTask(ctx context.Context, taskType string, taskNa
 	if err := s.repo.CreateTask(ctx, task); err != nil {
 		return nil, err
 	}
+	s.notifyPageMembershipChanged(task)
 	return task, nil
 }
 
@@ -661,6 +738,7 @@ func (s *Service) CreateBuiltinTaskTree(ctx context.Context, taskType string, pa
 	if err != nil {
 		return nil, err
 	}
+	s.notifyPageMembershipChanged(parent)
 	return parent, nil
 }
 
@@ -676,6 +754,7 @@ func (s *Service) CreateBuiltinTaskParent(ctx context.Context, taskType string, 
 	if err := s.repo.CreateTask(ctx, parent); err != nil {
 		return nil, err
 	}
+	s.notifyPageMembershipChanged(parent)
 	return parent, nil
 }
 
@@ -701,6 +780,7 @@ func (s *Service) CreateBuiltinTaskChildren(ctx context.Context, taskType string
 		}
 		created = append(created, child)
 	}
+	s.notifyPageMembershipChanged(created...)
 	return created, nil
 }
 
@@ -725,6 +805,12 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 		}
 	}
 	var deletedIds []int64
+	var membershipRows []*entity.Task
+	if rows, rowErr := s.repo.ListCreationGuardRows(ctx, ids); rowErr != nil {
+		logger.Log.Warnf("删除任务前读取页成员范围失败: %v", rowErr)
+	} else {
+		membershipRows = rows
+	}
 	if err := s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
 		if err := s.refuseUnfinishedTrees(txCtx, ids); err != nil {
 			return err
@@ -747,6 +833,19 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 		if cerr := CleanupStagingByTaskIds(s.workDirGetter(), deletedIds); cerr != nil {
 			logger.Log.Warnf("清理被删任务下载暂存目录失败: %v", cerr)
 		}
+	}
+	if len(membershipRows) > 0 {
+		deletedSet := make(map[int64]struct{}, len(deletedIds))
+		for _, id := range deletedIds {
+			deletedSet[id] = struct{}{}
+		}
+		affected := make([]*entity.Task, 0, len(membershipRows))
+		for _, row := range membershipRows {
+			if _, ok := deletedSet[row.GetID()]; ok {
+				affected = append(affected, row)
+			}
+		}
+		s.notifyPageMembershipChanged(affected...)
 	}
 	return nil
 }
@@ -1489,12 +1588,16 @@ func auditCrossSiteChild(parentSiteKey string, childResp *sdkdto.TaskCreateChild
 
 // persistPlanPair 事务内成对落库一个计划成员：核心行拿 id → 领域行绑定同值共享主键
 func (s *Service) persistPlanPair(ctx context.Context, pair *TaskWithWorkTask) error {
-	return s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
+	if err := s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
 		if err := s.repo.CreateTask(txCtx, pair.Task); err != nil {
 			return err
 		}
 		return s.repo.CreateWorkTaskForTask(txCtx, pair.Task.GetID(), pair.WorkTask)
-	})
+	}); err != nil {
+		return err
+	}
+	s.notifyPageMembershipChanged(pair.Task)
+	return nil
 }
 
 // handleCreateTaskArray 处理插件返回的任务数组。
@@ -1555,6 +1658,12 @@ func (s *Service) handleCreateTaskArray(ctx context.Context, pluginResponses []*
 			failed += plan.count()
 			continue
 		}
+		created := make([]*entity.Task, 0, len(plan.children)+1)
+		created = append(created, plan.parent.Task)
+		for _, child := range plan.children {
+			created = append(created, child.Task)
+		}
+		s.notifyPageMembershipChanged(created...)
 		count += plan.count()
 	}
 
@@ -1851,6 +1960,13 @@ func (s *Service) handleCreateTaskStreamWithOutcome(ctx context.Context, itemCha
 				}
 				return s.repo.UpdateCreationStatus(txCtx, closeIds, int(entity.TaskCreationInProgress), int(entity.TaskCreationExecutable))
 			})
+			if err == nil {
+				created := make([]*entity.Task, 0, len(pending))
+				for _, row := range pending {
+					created = append(created, row.Task)
+				}
+				s.notifyPageMembershipChanged(created...)
+			}
 			for _, row := range pending {
 				if err != nil {
 					if row.state != nil {

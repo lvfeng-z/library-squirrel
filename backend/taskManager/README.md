@@ -21,10 +21,16 @@
 | `GetTaskState(taskId)` | 查询单任务状态（综合内存 + 数据库） |
 | `GetTaskControlConfig()` | 任务控制操作防重入配置（`config.yaml` `task.operationCooldownMs`，前端操作按钮冷却依据；0=不启用） |
 | `GetTaskTreeState(taskId)` | 查询任务状态：父任务返回聚合状态、叶子/独立任务返回自身状态 |
-| `GetTaskSnapshot()` | 获取所有活跃任务的完整状态快照 |
+| `GetTaskSnapshot()` | 获取所有活跃任务的完整状态快照（只读：含移除缓冲副本；不触发桌面推送，不消耗桌面订阅的移除缓冲与终态补取记录） |
 | `IsIdle()` | 是否空闲（无运行中任务） |
 | `GetActiveTaskCount(pluginPublicId)` | 统计插件名下运行中或排队中的任务数（运行中=进行中/暂停中/停止中/等待确认，排队中=等待中；返回两类合并数）——供插件停用/换版确认框代价明示；插件身份在作品任务领域行，经 `WorkTaskProjector` 窄投影批量读取后内存过滤，读库失败返回失败响应（拿不到如实数字不给数） |
 | `ConfirmReplace` / `ConfirmReplaceBatch` | 用户确认重复作品的替换 / 跳过。replace 答复投递前同步预检等待时记录的冲突作品集合的分享拉取锁，命中返回 `shareLock.ErrWorkLocked` 且不投递（单条不摘条目；批量整体不投递），前端强制解锁后重发即放行；skip 答复不查锁 |
+| `ListTaskConfirmRequests(pageNumber, pageSize)` | 分页读取当前等待确认的冲突作品项（子任务、确认请求标识、执行轮次与冲突明细）——待确认窗口在页面重载/订阅恢复后的数据来源 |
+| `RegisterTaskSubscription` / `NarrowTaskSubscription` / `RenewTaskSubscriptions` / `AckTaskSubscriptionBatch` / `UnregisterTaskSubscriptions` | 任务订阅协议：按窗口身份+会话代次登记页面/通知范围，页成员确定后按任务 ID 收窄；续期与确认回收；通知范围（`notification`）以 `TrackAll` 跟踪全部活跃父任务摘要与独立任务 |
+| `InvalidateTaskSubscriptions` / `BeginTaskSubscriptionResync` / `AbortTaskSubscriptionResync` | 页面成员变化声明（按查询范围/状态筛选范围失效）、同一范围至多一次恢复查询占位 |
+| `GetTaskTerminalRecovery` / `GetTaskNotificationRecovery` | 按窗口读取终态留档；通知恢复返回活动摘要、终态留档与前端提醒确认标识（只读不消耗） |
+| `AcknowledgeTaskReminder` / `RemoveTaskTerminalNotification` | 前端应用终态通知并完成提醒去重后的确认；终态通知删除同步到窗口恢复记录 |
+| `GetTaskSubscriptionStats` | 读取指定窗口的发送观测值（事件数、序列化字节、待发高水位、重同步次数等） |
 
 ## 控制语义
 
@@ -50,7 +56,7 @@
 - **ManagedTask / ParentTask**：内存中的运行任务与父任务聚合。ManagedTask 持任务核心行（加载时 DB 快照——跳过收口回执行前状态的回退基准）；运行态经 atomic state 字段承载，冷加载构造时按 DB 行 status 初始化（进程重启后任务不在内存，DB 行是上一会话落定的执行前稳态、仅稳定态落库——Paused 行带该状态进入执行即命中恢复信号，跨重启续传分叉可达）。
 - **信号量**：`maxParallel` 控制全局并发数，超出则进 FIFO 等待队列。
 - **板块执行模式**：`{workInfo, storeScope}` 三态——持久化在作品任务领域行（`StoreRoles`/`IncludeWorkInfo`，板块模式唯一源），执行面（download）每次执行查行派生；重下载入口（Handler.Redownload）负责写行后启动；终态不清空（重试按原板块再来一次，后续重下/开始覆盖）。
-- **事件推送器**（TaskEventPusher）：三种实现——Wails 事件直推（WailsTaskEventPusher）、快照模式（SnapshotPusher）、空实现（NoopEventPusher，emitter 未就绪/测试用）。
+- **事件推送器**（TaskEventPusher）：四种实现——旧增量直推（WailsTaskEventPusher，当前桌面配置不选用，保留实现与兜底/测试路径）、旧整份快照（SnapshotPusher）、有界订阅发送（BoundedTaskEventPusher，内部为 TaskSubscriptionHub，批次经 `task-subscription-events` 事件 topic 下发）、空实现（NoopEventPusher，emitter 未就绪/测试用）。桌面装配由 `config.yaml` 的 `task.pushMode` 选择：默认 `subscription` 使用有界订阅；显式 `snapshot` 回退旧整份快照，重启生效。旧配置的 `task.useSnapshotMode` 加载时迁移为新默认并记录，一次启动只应用一种桌面推送来源。订阅中心按窗口身份保留活跃父任务/独立任务通知摘要、最近 500 条/10 分钟终态留档与前端提醒确认标识；`AcknowledgeTaskReminder` 在提醒去重后标记确认，`RemoveTaskTerminalNotification` 同步终态通知删除。
 - **状态落盘**：终态（Finished/Failed/PartlyFinished）即时同步写库，进程崩溃也不丢失；非终态（Paused）状态与进度攒在内存，由 `flushLoop` 每 200ms 批量刷库，避免高频写放大。终态即时写与 `doFlush` 的批量 status 写都在 `pendingMu` 临界区内，互斥执行，杜绝批量通道的过时快照回写覆盖终态。
 
 ## 依赖关系
@@ -65,4 +71,5 @@
 - **per-task actor 模型**：每个 `ManagedTask` 持一条常驻 goroutine(`actorLoop`) + 命令通道(`cmdCh`),任务级可变状态只在 actor goroutine 内修改。外部操作(`Pause`/`Resume`/`Stop`/`ConfirmReplace`/`dispatch`)退化为向 `cmdCh` 非阻塞投递命令(`postCmd`,投递路径不持 `m.mu` 防死锁),actor 串行处理(`handleRunCmd`/`handlePauseCmd`/`handleStopCmd`)。带应答命令(`Pause`/`Stop`)的等待有界：队列满丢弃即回写错误、actor 已退出立返错误、应答超时(默认 35s,覆盖中断通知 30s 上界,即 SDK liveness.BusinessWaitTimeout)返回错误——控制操作不无限阻塞。actor 退出时取消任务 ctx 并以善后消费接管 `cmdCh`(消费残留命令后随 ctx 取消退出,不随任务对象常驻)。命令队列天然记忆(无丢失唤醒)且保证时序——pause 排在 resume 之后最终生效,从结构上消除滞后 goroutine 按陈旧标志重派发。创建层 `claimTask`/`claimParent`(`m.mu` 下 insert-or-get)保证同一 taskId 只有一个对象;`actorStarted` CAS 保证一任务一 actor。策略主体执行期间 `cmdWatcher` 并发监听 `cmdCh`,收到 pause/stop 按阶段分流（可排空阶段〔`drainPhase`，执行面经 MarkDrainPhase 上报〕走软暂停广播 + 2 秒排空超时兜底强制取消 vs 其余阶段立即 `runCancel` 中断在途）；`runCtx.Done` 统一中断执行面。每轮执行以监听退出交接收束：执行主体返回后 actor 先关本轮停止通知、等监听退出完成，才接手监听暂存的待处理命令并停用排空定时器、清理本轮取消函数——暂停/停止命令的应答与状态更新均发生在交接完成之后（监听已取走的命令按序交 actor 处理，未取走的留在 `cmdCh` 由 actor 按既有命令生命周期接管）；排空超时回调按值捕获本轮取消函数与任务 ID，挂起的旧轮回调晚触发时至多重复取消旧轮上下文，不触及恢复后新轮的执行。
 - **执行入口与信号量**:`startTaskTrees`(开始/重试)与`resumeTaskTrees`(恢复)从 DB 加载任务树（只查核心行）后调 `dispatch`;`ResumeTaskTrees`(批量恢复:内存命中直接 postCmd,未命中收集走 `resumeTaskTrees` 从 DB 加载)与`ConfirmReplace`(向执行内挂起等待的确认通道投递答复)。`dispatch` 是首启入口(`actorStarted` CAS + 投 `cmdStart`/`cmdResume`)。信号量槽位获取移入 actor 内部(`handleRunCmd` 中 `select semaphore`,取不到则 `enqueueSelf` 入 `waitingQueue`);槽位释放后 `dispatchFromQueue` 向队首投 `cmdResume` 唤醒。策略任务确认挂起期间 `WaitReplaceConfirm` 自行释放槽位、答复后重新取槽(`releaseSlot` 按 slotHeld 守卫防重复释放)。`PauseTaskTrees`/`StopTaskTrees` 批量循环 `resolveTargets` 后对目标并行投命令(各 actor 独立处理,Stop 带 ack 有界等待收口后对去重 parent `cleanupStoppedTree`——子任务经停止命令自清理可能已连带清树,该清理幂等跳过已清树防重复推送)。优雅关闭(`GracefulShutdown`)的暂停阶段同样按任务并行发起——单任务的中断通知等待时长不叠加进整体关闭耗时(经 `ShutdownGate` 作程序退出阻断项,见关键设计)。
 - **依赖全部接口注入**：策略表、仓储、窄投影、事件推送器均通过构造函数注入，`Manager` 不直接持有具体 Service。
+- **通知中心任务来源**：`notification` 范围订阅只接收活跃父任务摘要与独立任务（子任务由任务页按页订阅更新）；父任务聚合一条通知，独立任务按自身状态更新。执行轮次（`round`）与版本（`version`）随记录下发用于重新执行区分和终态保护；同轮次重复/迟到进度不改变已留档终态，终态与移除按同一轮次关联。待确认事项走独立事件 `taskStatus-duplicateDetected`（`confirmRequestId` + `round`），不进入父任务聚合通知；当前待确认列表可从 `ListTaskConfirmRequests` 分页重新取得。
 - **替换链终态回滚单点**：执行面替换软删成功后经 `SetTerminalRollback` 登记受害者清单（多次软删合并去重）；执行面在 store 行创建事务提交后登记新建行清单（跨执行轮次并集——停止/暂停恢复后失败等中断路径不经会话收口，台账须在控制面存活；当前两载荷登记方为 share-receive——plugin-download 替换链坍缩到提交窗口，只登记受害者、提交事务原子性兜底建行段）。任务失败/停止（含暂停态直接 Stop）统一经 `setFailed` 单点触发 `triggerTerminalRollback`：先按登记丢弃新建行（行+文件+关联，释放旧代 file_path）、再按受害者清单复活；受害者为空即未发生替换，新建行清单随登记作废（非替换失败保留已下载成果）。Finish 清空登记——重试从空态重新登记，不复活历史软删行。软删/复活/丢弃的能力实现见 resource 模块 README 替换链能力节。

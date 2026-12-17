@@ -7,7 +7,8 @@ import { requireResponse, type ApiResult } from '../types'
 import { Handler as TaskHandler } from '@bindings/github.com/library-squirrel/backend/task'
 import { Handler as TaskManagerHandler } from '@bindings/github.com/library-squirrel/backend/taskManager'
 import { TaskQueryDTO, CreateTaskByURLRequest, CreateTaskByURLResponse, ParentTaskSummary } from '@bindings/github.com/library-squirrel/backend/task/models'
-import { TaskControlConfigDTO } from '@bindings/github.com/library-squirrel/backend/taskManager/models'
+import { TaskControlConfigDTO, TaskNotificationReminderAckRequest, TaskNotificationRemovalRequest } from '@bindings/github.com/library-squirrel/backend/taskManager/models'
+import type { TaskNotificationRecoveryResult, TaskConfirmRequestPage } from '@bindings/github.com/library-squirrel/backend/taskManager/models'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto/models'
 import { TaskProgressDTO, TaskProgressTreeDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
 import { Page } from '@bindings/github.com/library-squirrel/backend/base/model/models'
@@ -140,4 +141,26 @@ export async function taskManagerConfirmReplace(taskId: number, action: string):
 
 export async function taskManagerConfirmReplaceBatch(taskIds: number[], action: string): Promise<ApiResult<void>> {
   return requireResponse(await TaskManagerHandler.ConfirmReplaceBatch(taskIds, action), '批量确认替换', false)
+}
+
+// ========== 应用级任务通知恢复 ==========
+
+/** 读取指定窗口保留的活动任务摘要、终态留档与提醒确认标识 */
+export async function taskGetNotificationRecovery(windowId: string): Promise<ApiResult<TaskNotificationRecoveryResult>> {
+  return requireResponse(await TaskManagerHandler.GetTaskNotificationRecovery(windowId), '获取任务通知恢复数据')
+}
+
+/** 通知状态已应用且提醒已去重后确认主程序该轮次终态提醒 */
+export async function taskAcknowledgeTerminalReminder(req: TaskNotificationReminderAckRequest): Promise<ApiResult<boolean>> {
+  return requireResponse(await TaskManagerHandler.AcknowledgeTaskReminder(req), '确认任务终态提醒', false)
+}
+
+/** 同步终态通知删除到主程序恢复记录 */
+export async function taskRemoveTerminalNotification(req: TaskNotificationRemovalRequest): Promise<ApiResult<boolean>> {
+  return requireResponse(await TaskManagerHandler.RemoveTaskTerminalNotification(req), '同步终态通知删除', false)
+}
+
+/** 分页读取当前等待用户确认的冲突作品项（含子任务与确认请求标识） */
+export async function taskListTaskConfirmRequests(pageNumber: number, pageSize: number): Promise<ApiResult<TaskConfirmRequestPage>> {
+  return requireResponse(await TaskManagerHandler.ListTaskConfirmRequests(pageNumber, pageSize), '读取当前待确认列表')
 }

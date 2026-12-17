@@ -150,6 +150,9 @@ type ManagedTask struct {
 	// 等待确认涉及的冲突作品集合（策略任务 WaitReplaceConfirm 进入等待时记录；替换答复投递前的
 	// 作品锁预检用，答复投递后清空）
 	confirmConflictWorkIds []int64
+	// 本轮等待确认请求标识与冲突明细（当前待确认列表可从主程序按分页重新读取）
+	confirmRequestID string
+	confirmConflicts []ConflictInfo
 
 	// 用户在覆盖确认选择跳过：本会话视为终态参与父聚合（AllChildrenTerminal），不持久化、崩溃重启当作未跳过；仅对本次 Start/Retry 执行有效，Resume 不读
 	skipped bool
@@ -167,6 +170,13 @@ type ManagedTask struct {
 	// atomic 进度快照字段，供 BuildSnapshot 并发安全读取
 	progressTotal    atomic.Int64 // 资源总大小
 	progressFinished atomic.Int64 // 已下载字节数
+	// stateVersion 任务状态/进度每次被确认后的单调版本（同一执行轮次内递增），
+	// 订阅交接与迟到更新判定使用。与 runRound 一起构成前端判断新旧记录的依据
+	stateVersion atomic.Uint64
+	// runRound 本次执行轮次标识（新任务对象/重新执行分配新值），暂停恢复不改变
+	runRound uint64
+	// parentRef 所属父任务（AddChild 建立），used by setState 增量维护父任务状态计数
+	parentRef atomic.Pointer[ParentTask]
 
 	// 回调函数
 	onStateChange func(taskId int64, oldState, newState TaskState, errMsg string)
@@ -681,6 +691,12 @@ func (m *ManagedTask) setState(state TaskState) {
 	if old == state {
 		return
 	}
+	m.stateVersion.Add(1)
+	// 父任务计数按子任务从旧状态到新状态的迁移增量维护；在状态回调（父任务刷新/推送）
+	// 之前落定，保证回调读取到的汇总与当前子任务状态一致
+	if p := m.parentRef.Load(); p != nil {
+		p.noteChildStateChange(m, old, state)
+	}
 	// 非 Failed 状态清除错误信息（重试后不应保留旧错误）
 	if state != TaskStateFailed {
 		m.errorMessage = ""
@@ -762,6 +778,16 @@ type ParentTask struct {
 	refreshMu sync.Mutex // 保护 RefreshState 的读取和写入原子性，防止并发 goroutine 推送过时状态
 	children  map[int64]*ManagedTask
 	mu        sync.RWMutex
+	// counts 依据子任务状态增量维护的子任务计数（mu 保护），
+	// 父任务汇总从计数直接读取，不随每次子任务变化重扫全部子任务
+	counts task.ChildTaskCounts
+	// summaryTotal/summaryFinished 最近一次 RefreshState 落定的汇总进度（供带版本的状态读取）
+	summaryTotal    atomic.Int64
+	summaryFinished atomic.Int64
+	// version 汇总状态/完成数/总数变化时递增的版本
+	version atomic.Uint64
+	// runRound 本轮父任务树执行标识（新树实例分配，重启或重新执行后变化）
+	runRound uint64
 }
 
 // NewParentTask 创建父任务
@@ -774,11 +800,47 @@ func NewParentTask(taskId int64, taskName string) *ParentTask {
 	}
 }
 
-// AddChild 添加子任务
+// AddChild 添加子任务并登记其当前状态计数；同一 ID 替换为新对象时先移出旧对象计数。
+// 子任务对象经 parentRef 在状态迁移时增量回写计数，因此无需重扫成员。
 func (p *ParentTask) AddChild(child *ManagedTask) {
+	if child == nil {
+		return
+	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if existing, ok := p.children[child.taskId]; ok {
+		if existing == child {
+			p.mu.Unlock()
+			return
+		}
+		// 旧对象可能仍有在途状态迁移：解除其父引用并移出已记入的状态计数
+		existing.parentRef.CompareAndSwap(p, nil)
+		p.counts.Remove(task.TaskStatusEnum(existing.GetState()), 1)
+	}
+	child.parentRef.Store(p)
 	p.children[child.taskId] = child
+	p.counts.Add(task.TaskStatusEnum(child.GetState()), 1)
+	p.mu.Unlock()
+}
+
+// noteChildStateChange 按子任务从旧状态到新状态的迁移更新计数。
+// 仅当该子任务仍是当前成员时生效：被替换出去的旧对象在途迁移不会污染计数。
+func (p *ParentTask) noteChildStateChange(child *ManagedTask, oldState, newState TaskState) {
+	p.mu.Lock()
+	if current, ok := p.children[child.taskId]; ok && current == child {
+		p.counts.Transition(task.TaskStatusEnum(oldState), task.TaskStatusEnum(newState), 1)
+	}
+	p.mu.Unlock()
+}
+
+// RebuildCounts 按当前子任务成员重建状态计数（成员集合或状态发生外部变更后的受控重建入口）。
+func (p *ParentTask) RebuildCounts() {
+	p.mu.Lock()
+	counts := task.ChildTaskCounts{}
+	for _, child := range p.children {
+		counts.Add(task.TaskStatusEnum(child.GetState()), 1)
+	}
+	p.counts = counts
+	p.mu.Unlock()
 }
 
 // GetChildren 获取所有子任务
@@ -800,27 +862,82 @@ func (p *ParentTask) GetChild(taskId int64) (*ManagedTask, bool) {
 	return child, ok
 }
 
-// RefreshState 根据子任务状态刷新父任务状态
+// RefreshState 根据已维护的子任务计数刷新父任务状态
 // 返回旧状态、新状态、已完成子任务数和子任务总数，供调用方判断是否需要持久化和推送进度
 func (p *ParentTask) RefreshState() (oldState, newState TaskState, finishedCount, total int) {
-	children := p.GetChildren()
-	if len(children) == 0 {
+	p.mu.RLock()
+	counts := p.counts
+	p.mu.RUnlock()
+	if counts.Summary(p.taskId).Total == 0 {
 		return p.GetState(), p.GetState(), 0, 0
 	}
 
-	var counts task.ChildTaskCounts
-	for _, child := range children {
-		counts.Add(task.TaskStatusEnum(child.GetState()), 1)
-	}
 	summary := counts.Summary(p.taskId)
 	newState = TaskState(summary.Status)
 	oldState = TaskState(p.state.Swap(int32(newState)))
-	return oldState, newState, int(summary.Finished), int(summary.Total)
+	total = int(summary.Total)
+	finishedCount = int(summary.Finished)
+	oldTotal := p.summaryTotal.Swap(int64(total))
+	oldFinished := p.summaryFinished.Swap(int64(finishedCount))
+	if oldState != newState || oldTotal != int64(total) || oldFinished != int64(finishedCount) {
+		p.version.Add(1)
+	}
+	return oldState, newState, finishedCount, total
 }
 
 // GetState 获取父任务状态
 func (p *ParentTask) GetState() TaskState {
 	return TaskState(p.state.Load())
+}
+
+// runtimeSnapshot 读取父任务当前汇总快照（版本与执行轮次用于订阅交接）
+func (p *ParentTask) runtimeSnapshot() TaskRuntime {
+	return TaskRuntime{
+		ID:       p.taskId,
+		IsParent: true,
+		TaskName: p.taskName,
+		State:    p.GetState(),
+		Total:    p.summaryTotal.Load(),
+		Finished: p.summaryFinished.Load(),
+		Version:  p.version.Load(),
+		Round:    p.runRound,
+	}
+}
+
+// runtimeSnapshot 读取子任务当前运行态快照（状态/进度与版本在同一执行轮次内一致）
+func (m *ManagedTask) runtimeSnapshot() TaskRuntime {
+	name := ""
+	taskType := ""
+	hasChild := false
+	if m.task != nil {
+		if m.task.TaskName.Valid {
+			name = m.task.TaskName.String
+		}
+		if m.task.TaskType.Valid {
+			taskType = m.task.TaskType.String
+		}
+		hasChild = m.task.HasChild.Valid && m.task.HasChild.Bool
+	}
+	for {
+		before := m.stateVersion.Load()
+		state := m.GetState()
+		total := m.progressTotal.Load()
+		finished := m.progressFinished.Load()
+		if before == m.stateVersion.Load() {
+			return TaskRuntime{
+				ID:       m.taskId,
+				ParentID: m.parentId,
+				TaskName: name,
+				TaskType: taskType,
+				HasChild: hasChild,
+				State:    state,
+				Total:    total,
+				Finished: finished,
+				Version:  before,
+				Round:    m.runRound,
+			}
+		}
+	}
 }
 
 // AllChildrenTerminal 检查所有子任务是否都已进入终态（含显式跳过）

@@ -1,4 +1,4 @@
-import { useTaskStore } from '@renderer/store/UseTaskStore.ts'
+import { useTaskNotificationStore, useTaskStore } from '@renderer/store/UseTaskStore.ts'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useParentTaskStore } from '@renderer/store/UseParentTaskStore.ts'
 import ConfirmConfig from '@renderer/model/util/ConfirmConfig.ts'
@@ -15,6 +15,14 @@ import { useWorkdirStatusStore } from '@renderer/store/UseWorkdirStatusStore.ts'
 import { shareConsumePendingLink } from '@renderer/apis/http/wrappers/share'
 import { Events } from '@wailsio/runtime'
 import { TaskSnapshotDTO } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
+import {
+  handleTaskSubscriptionBatch,
+  initTaskSubscriptionSession,
+  setTaskNotificationRecordHandler,
+  setTaskSubscriptionRecordHandler,
+  subscribeTaskNotifications
+} from '@renderer/store/TaskListUpdates'
+import { observeNotificationRemove } from '@renderer/store/UseNotificationStore.ts'
 
 // 自动修复聚合提示：短时间内多起自动处理合并为一条提示（避免弹窗刷屏；详见日志为单一真相源）
 let autoHandledCount = 0
@@ -35,6 +43,27 @@ function pushAutoHandledNotice() {
 }
 
 export function iniListener() {
+  // 任务订阅批次：记录按父/子路由到任务状态存储（按行版本应用），页面订阅由列表控制器持有
+  setTaskSubscriptionRecordHandler((records) => {
+    const childRecords = records.filter((record) => record.parent !== true)
+    const parentRecords = records.filter((record) => record.parent === true)
+    if (childRecords.length > 0) useTaskStore().applySubscriptionRecords(childRecords)
+    if (parentRecords.length > 0) useParentTaskStore().applySubscriptionRecords(parentRecords)
+  })
+  Events.On('task-subscription-events', (event: any) => {
+    handleTaskSubscriptionBatch(event.data)
+  })
+  setTaskNotificationRecordHandler((records) => {
+    useTaskNotificationStore().applySubscriptionRecords(records)
+  })
+  // 通知中心的数据源独立于任务管理页面：应用级订阅持续跟踪父任务摘要与独立任务，
+  // 页面重载/订阅重连时从主程序恢复活动任务、终态留档与当前待确认列表
+  observeNotificationRemove((id) => useTaskNotificationStore().handleNotificationRemoved(id))
+  initTaskSubscriptionSession()
+  void subscribeTaskNotifications(async () => {
+    await useTaskNotificationStore().restoreFromMain()
+  }).open()
+
   // 子任务事件（统一 topic，同 topic FIFO 保证事件顺序）
   Events.On('task-events', (event: any) => {
     const { type, data } = event.data as { type: string; data: any }
@@ -117,9 +146,10 @@ export function iniListener() {
     useParentTaskStore().setParentTask(taskList)
   })
 
-  // 任务状态快照（快照模式：后端防抖推送实时快照 + 移除缓冲区，消除 Wails Emit 乱序问题）
+  // 任务状态快照（旧快照推送回退路径：后端防抖推送实时快照 + 移除缓冲区）
   Events.On('task-snapshot', (event: any) => {
     const snapshot = TaskSnapshotDTO.createFrom(event.data)
+    useTaskNotificationStore().applySnapshot(snapshot)
     useTaskStore().loadSnapshot(snapshot.tasks, snapshot.removedTasks)
     useParentTaskStore().loadSnapshot(snapshot.parentTasks, snapshot.removedParentTasks)
   })
@@ -132,6 +162,8 @@ export function iniListener() {
       existingWorkId: number
       existingWorkName: string
       conflictRoles?: string[] | null
+      confirmRequestId?: string
+      round?: number
     }
     useReplaceConfirmStore().add(data)
   })

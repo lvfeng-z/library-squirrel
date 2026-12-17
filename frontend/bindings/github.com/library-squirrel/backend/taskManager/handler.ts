@@ -19,6 +19,42 @@ import * as model$0 from "../base/model/models.js";
 import * as $models from "./models.js";
 
 /**
+ * AbortTaskSubscriptionResync 放弃恢复查询占位（查询失败时释放）
+ */
+export function AbortTaskSubscriptionResync(req: $models.TaskSubscriptionResyncRequest | null): $CancellablePromise<model$0.ApiResponse<any> | null> {
+    return $Call.ByID(72519871, req).then(($result: any) => {
+        return $$createType1($result);
+    });
+}
+
+/**
+ * AckTaskSubscriptionBatch 确认已应用某发布批次，继续发送累计的下一批
+ */
+export function AckTaskSubscriptionBatch(req: $models.TaskSubscriptionAckRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionAckResult | null> | null> {
+    return $Call.ByID(2987407286, req).then(($result: any) => {
+        return $$createType5($result);
+    });
+}
+
+/**
+ * AcknowledgeTaskReminder 确认某终态通知的提醒已展示并完成去重（前端应用状态后调用）
+ */
+export function AcknowledgeTaskReminder(req: $models.TaskNotificationReminderAckRequest | null): $CancellablePromise<model$0.ApiResponse<boolean> | null> {
+    return $Call.ByID(1519094708, req).then(($result: any) => {
+        return $$createType7($result);
+    });
+}
+
+/**
+ * BeginTaskSubscriptionResync 申请开始一次范围恢复查询（同一订阅同时只允许一次）
+ */
+export function BeginTaskSubscriptionResync(req: $models.TaskSubscriptionResyncRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionResyncResult | null> | null> {
+    return $Call.ByID(2709749844, req).then(($result: any) => {
+        return $$createType11($result);
+    });
+}
+
+/**
  * ConfirmReplace 用户确认替换或跳过重复作品
  */
 export function ConfirmReplace(taskId: number, action: string): $CancellablePromise<model$0.ApiResponse<any> | null> {
@@ -44,7 +80,7 @@ export function ConfirmReplaceBatch(taskIds: number[], action: string): $Cancell
  */
 export function GetActiveTaskCount(pluginPublicId: string): $CancellablePromise<model$0.ApiResponse<number> | null> {
     return $Call.ByID(1894382447, pluginPublicId).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType13($result);
     });
 }
 
@@ -53,7 +89,17 @@ export function GetActiveTaskCount(pluginPublicId: string): $CancellablePromise<
  */
 export function GetTaskControlConfig(): $CancellablePromise<model$0.ApiResponse<$models.TaskControlConfigDTO | null> | null> {
     return $Call.ByID(1091418265).then(($result: any) => {
-        return $$createType7($result);
+        return $$createType17($result);
+    });
+}
+
+/**
+ * GetTaskNotificationRecovery 读取指定窗口的任务通知恢复数据：活动父任务/独立任务摘要、
+ * 终态留档及前端提醒确认标识（只读，不消耗记录）
+ */
+export function GetTaskNotificationRecovery(windowID: string): $CancellablePromise<model$0.ApiResponse<$models.TaskNotificationRecoveryResult | null> | null> {
+    return $Call.ByID(4243026798, windowID).then(($result: any) => {
+        return $$createType21($result);
     });
 }
 
@@ -62,7 +108,7 @@ export function GetTaskControlConfig(): $CancellablePromise<model$0.ApiResponse<
  */
 export function GetTaskSnapshot(): $CancellablePromise<model$0.ApiResponse<$models.TaskSnapshotDTO | null> | null> {
     return $Call.ByID(1922063002).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType25($result);
     });
 }
 
@@ -71,7 +117,25 @@ export function GetTaskSnapshot(): $CancellablePromise<model$0.ApiResponse<$mode
  */
 export function GetTaskState(taskId: number): $CancellablePromise<model$0.ApiResponse<number> | null> {
     return $Call.ByID(1655799451, taskId).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType13($result);
+    });
+}
+
+/**
+ * GetTaskSubscriptionStats 读取指定窗口的发送观测值（阶段 1 用于测定预算）
+ */
+export function GetTaskSubscriptionStats(windowID: string): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionStats | null> | null> {
+    return $Call.ByID(3951999462, windowID).then(($result: any) => {
+        return $$createType29($result);
+    });
+}
+
+/**
+ * GetTaskTerminalRecovery 读取指定窗口最近的终态摘要（只读，不消耗）
+ */
+export function GetTaskTerminalRecovery(windowID: string): $CancellablePromise<model$0.ApiResponse<$models.TaskTerminalRecoveryResult | null> | null> {
+    return $Call.ByID(2405834241, windowID).then(($result: any) => {
+        return $$createType33($result);
     });
 }
 
@@ -80,7 +144,16 @@ export function GetTaskState(taskId: number): $CancellablePromise<model$0.ApiRes
  */
 export function GetTaskTreeState(taskId: number): $CancellablePromise<model$0.ApiResponse<number> | null> {
     return $Call.ByID(1455726591, taskId).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType13($result);
+    });
+}
+
+/**
+ * InvalidateTaskSubscriptions 声明一个范围可能发生页成员变化（命中订阅收到一次页面失效通知）
+ */
+export function InvalidateTaskSubscriptions(scope: $models.TaskSubscriptionScope): $CancellablePromise<model$0.ApiResponse<number> | null> {
+    return $Call.ByID(2608874509, scope).then(($result: any) => {
+        return $$createType13($result);
     });
 }
 
@@ -89,7 +162,25 @@ export function GetTaskTreeState(taskId: number): $CancellablePromise<model$0.Ap
  */
 export function IsIdle(): $CancellablePromise<model$0.ApiResponse<boolean> | null> {
     return $Call.ByID(3320329243).then(($result: any) => {
-        return $$createType13($result);
+        return $$createType7($result);
+    });
+}
+
+/**
+ * ListTaskConfirmRequests 分页读取当前等待用户确认的冲突作品项（含子任务与确认请求标识）
+ */
+export function ListTaskConfirmRequests(pageNumber: number, pageSize: number): $CancellablePromise<model$0.ApiResponse<$models.TaskConfirmRequestPage | null> | null> {
+    return $Call.ByID(503657182, pageNumber, pageSize).then(($result: any) => {
+        return $$createType37($result);
+    });
+}
+
+/**
+ * NarrowTaskSubscription 页面数据返回后按稳定任务 ID 收窄订阅（返回带版本补发记录）
+ */
+export function NarrowTaskSubscription(req: $models.TaskSubscriptionNarrowRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionNarrowResult | null> | null> {
+    return $Call.ByID(3755170098, req).then(($result: any) => {
+        return $$createType41($result);
     });
 }
 
@@ -110,6 +201,33 @@ export function PauseTaskTrees(taskIds: number[]): $CancellablePromise<model$0.A
 export function Redownload(taskIds: number[], storeRoles: string[], includeWorkInfo: boolean): $CancellablePromise<model$0.ApiResponse<any> | null> {
     return $Call.ByID(1628478088, taskIds, storeRoles, includeWorkInfo).then(($result: any) => {
         return $$createType1($result);
+    });
+}
+
+/**
+ * RegisterTaskSubscription 登记任务订阅（窗口身份 + 会话代次；可携初始收窄 ID）
+ */
+export function RegisterTaskSubscription(req: $models.TaskSubscriptionRegisterRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionRegisterResult | null> | null> {
+    return $Call.ByID(4061136268, req).then(($result: any) => {
+        return $$createType45($result);
+    });
+}
+
+/**
+ * RemoveTaskTerminalNotification 同步终态通知删除到窗口恢复记录
+ */
+export function RemoveTaskTerminalNotification(req: $models.TaskNotificationRemovalRequest | null): $CancellablePromise<model$0.ApiResponse<boolean> | null> {
+    return $Call.ByID(2494627379, req).then(($result: any) => {
+        return $$createType7($result);
+    });
+}
+
+/**
+ * RenewTaskSubscriptions 批量续期当前持有的订阅
+ */
+export function RenewTaskSubscriptions(req: $models.TaskSubscriptionRenewRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionRenewResult | null> | null> {
+    return $Call.ByID(2833968231, req).then(($result: any) => {
+        return $$createType49($result);
     });
 }
 
@@ -155,18 +273,67 @@ export function StopTaskTrees(taskIds: number[]): $CancellablePromise<model$0.Ap
     });
 }
 
+/**
+ * UnregisterTaskSubscriptions 注销订阅（订阅 ID 为空表示注销该会话全部订阅）
+ */
+export function UnregisterTaskSubscriptions(req: $models.TaskSubscriptionUnregisterRequest | null): $CancellablePromise<model$0.ApiResponse<$models.TaskSubscriptionUnregisterResult | null> | null> {
+    return $Call.ByID(205891636, req).then(($result: any) => {
+        return $$createType53($result);
+    });
+}
+
 // Private type creation functions
 const $$createType0 = model$0.ApiResponse.createFrom($Create.Any);
 const $$createType1 = $Create.Nullable($$createType0);
-const $$createType2 = model$0.ApiResponse.createFrom($Create.Any);
+const $$createType2 = $models.TaskSubscriptionAckResult.createFrom;
 const $$createType3 = $Create.Nullable($$createType2);
-const $$createType4 = $models.TaskControlConfigDTO.createFrom;
+const $$createType4 = model$0.ApiResponse.createFrom($$createType3);
 const $$createType5 = $Create.Nullable($$createType4);
-const $$createType6 = model$0.ApiResponse.createFrom($$createType5);
+const $$createType6 = model$0.ApiResponse.createFrom($Create.Any);
 const $$createType7 = $Create.Nullable($$createType6);
-const $$createType8 = $models.TaskSnapshotDTO.createFrom;
+const $$createType8 = $models.TaskSubscriptionResyncResult.createFrom;
 const $$createType9 = $Create.Nullable($$createType8);
 const $$createType10 = model$0.ApiResponse.createFrom($$createType9);
 const $$createType11 = $Create.Nullable($$createType10);
 const $$createType12 = model$0.ApiResponse.createFrom($Create.Any);
 const $$createType13 = $Create.Nullable($$createType12);
+const $$createType14 = $models.TaskControlConfigDTO.createFrom;
+const $$createType15 = $Create.Nullable($$createType14);
+const $$createType16 = model$0.ApiResponse.createFrom($$createType15);
+const $$createType17 = $Create.Nullable($$createType16);
+const $$createType18 = $models.TaskNotificationRecoveryResult.createFrom;
+const $$createType19 = $Create.Nullable($$createType18);
+const $$createType20 = model$0.ApiResponse.createFrom($$createType19);
+const $$createType21 = $Create.Nullable($$createType20);
+const $$createType22 = $models.TaskSnapshotDTO.createFrom;
+const $$createType23 = $Create.Nullable($$createType22);
+const $$createType24 = model$0.ApiResponse.createFrom($$createType23);
+const $$createType25 = $Create.Nullable($$createType24);
+const $$createType26 = $models.TaskSubscriptionStats.createFrom;
+const $$createType27 = $Create.Nullable($$createType26);
+const $$createType28 = model$0.ApiResponse.createFrom($$createType27);
+const $$createType29 = $Create.Nullable($$createType28);
+const $$createType30 = $models.TaskTerminalRecoveryResult.createFrom;
+const $$createType31 = $Create.Nullable($$createType30);
+const $$createType32 = model$0.ApiResponse.createFrom($$createType31);
+const $$createType33 = $Create.Nullable($$createType32);
+const $$createType34 = $models.TaskConfirmRequestPage.createFrom;
+const $$createType35 = $Create.Nullable($$createType34);
+const $$createType36 = model$0.ApiResponse.createFrom($$createType35);
+const $$createType37 = $Create.Nullable($$createType36);
+const $$createType38 = $models.TaskSubscriptionNarrowResult.createFrom;
+const $$createType39 = $Create.Nullable($$createType38);
+const $$createType40 = model$0.ApiResponse.createFrom($$createType39);
+const $$createType41 = $Create.Nullable($$createType40);
+const $$createType42 = $models.TaskSubscriptionRegisterResult.createFrom;
+const $$createType43 = $Create.Nullable($$createType42);
+const $$createType44 = model$0.ApiResponse.createFrom($$createType43);
+const $$createType45 = $Create.Nullable($$createType44);
+const $$createType46 = $models.TaskSubscriptionRenewResult.createFrom;
+const $$createType47 = $Create.Nullable($$createType46);
+const $$createType48 = model$0.ApiResponse.createFrom($$createType47);
+const $$createType49 = $Create.Nullable($$createType48);
+const $$createType50 = $models.TaskSubscriptionUnregisterResult.createFrom;
+const $$createType51 = $Create.Nullable($$createType50);
+const $$createType52 = model$0.ApiResponse.createFrom($$createType51);
+const $$createType53 = $Create.Nullable($$createType52);

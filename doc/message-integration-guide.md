@@ -69,11 +69,22 @@ myState.notificationId = undefined // 终态脱离：放弃引用
 
 ### 终态脱离不变量（最重要的纪律）
 
-置 `terminal: true` 后**必须放弃持有的 id 引用**（置 undefined / 从跟踪表移除）。终态条目靠"无人引用"存活：任何全量重建/清理逻辑（如快照 `loadSnapshot`）只 remove 仍被引用的通知；终态后仍持引用并在清理路径 remove，会把用户的回看条目删掉。参考实现：`UseTaskStore` 的 `taskStoreObj.notificationId` 在终态 update 后立即置 undefined。
+置 `terminal: true` 后**必须放弃持有的活跃通知 id 引用**（置 undefined / 从活跃跟踪表移除）。终态条目靠"无人引用"存活：任何全量重建/清理逻辑只 remove 仍被引用的活跃通知；终态后仍在清理路径 remove，会把用户的回看条目删掉。任务通知中心的应用级消费方（见下节）会保留终态条目的归档引用但不做清理 remove；删除终态条目只能走 `notificationStore.remove` 原入口，并同步主程序恢复记录。
+
+### 任务通知中心的应用级消费方
+
+任务状态通知由 `useTaskNotificationStore`（`frontend/src/store/UseTaskStore.ts`）独立于任务管理页面跟踪，不再由任务页行 store 创建：
+
+- 订阅范围 `notification` 只接收活跃**父任务摘要与独立任务**；父任务聚合为一条常规进度通知（名称、执行中/已完成、进度），完成后更新这一条并留档。关闭通知面板、离开任务管理、切页都不释放该订阅。
+- 任务标识 + 执行轮次区分重新执行；同轮次的迟到/重复活跃进度不能把已留档终态转回活跃。终态与移除关联同一执行轮次，同轮次迟到的移除不撤销留档。
+- 通知留档与弹出提醒分别更新；已展示提醒按执行轮次去重。前端应用通知状态并完成提醒去重后才向主程序发送确认（`AcknowledgeTaskReminder`），主程序按窗口身份保留活动摘要、最近 500 条/10 分钟终态留档与提醒确认标识，页面重载时由 `GetTaskNotificationRecovery` 恢复；超过补取范围的终态不补弹提醒，任务页按持久任务状态显示。
+- 终态通知删除仍走 `notificationStore.remove` 原入口，并经 `RemoveTaskTerminalNotification` 同步到主程序恢复记录。
+- 待确认事项继续走独立事件 `taskStatus-duplicateDetected`（带子任务 `taskId`、`confirmRequestId`、`round`），确认窗口不变；当前待确认列表由 `ListTaskConfirmRequests` 从主程序当前等待记录分页重新取得。
+- 桌面推送模式由 `config.yaml` 的 `task.pushMode` 固定：默认 `subscription`；显式 `snapshot` 回退旧整份快照推送并重启生效。旧配置的 `task.useSnapshotMode` 在加载时迁移为新默认并记录，一次启动只应用一种桌面推送来源；回退路径的快照事件同样进入该应用级消费方。
 
 ### 行为边界
 
-- 会话级、不持久化：刷新即清空；无自动淘汰——低价值高频事件不要每条都 `add`。
+- 会话级、不持久化到磁盘：普通条目刷新即清空；任务通知由主程序按窗口保留活动摘要与终态留档，WebView 重载后经 `GetTaskNotificationRecovery` 恢复（见「任务通知中心的应用级消费方」）；无自动淘汰——低价值高频事件不要每条都 `add`。
 - `update` 顶层整体替换：`update(id, { progress: { current: 5 } })` 会丢 `total`，progress 必须传完整对象。
 - 角标 = 仅活跃（非终态）条目数；列表最新在前（分页第 1 页为最新条目），终态条目变暗。
 - `route` 只能跳路由页；对话框类入口（如作品详情）无法精确落点。
@@ -100,12 +111,13 @@ announce(input: ReminderInput): void
 
 ## 四、数据源是后端事件时的接入骨架
 
-消息源自后端（Wails Events）时，在 `MainIpcListener.ts` 注册监听并转译为上述两系统调用。两种形态：
+消息源自后端（Wails Events）时，在 `MainIpcListener.ts` 注册监听并转译为上述两系统调用。任务状态有三种到达形态：
 
-- **增量事件**（后端推状态变化）→ 直接映射 `add`/`update`/`announce`。
-- **全量快照**（后端防抖推完整状态）→ 消费端必须做**迁移检测**：对比替换前状态（prev），判据是「prev 是否已终态」——prev 非终态（活跃/待确认/暂停等）→终态即转终态 + `announce` + 脱离；prev 已终态则跳过（防重复）；prev 缺席按通道区分：快照的移除缓冲（removedItems）仅含本会话新近终止任务，缺席即瞬时任务（全生命周期落在后端防抖窗内），**要提醒**；live 列表可能携带从 DB 装载的历史终态条目（用户 Start 连历史终态子任务一起装载），**不提醒**。参考实现：`UseTaskStore.loadSnapshot`。
+- **旧增量事件**（`task-events`/`parent-events`，`WailsTaskEventPusher` 保留实现与兜底/测试调用，当前桌面配置不选用）→ 直接映射 `add`/`update`/`announce`。
+- **全量快照**（旧快照推送回退路径）→ 消费端必须做**迁移检测**：对比替换前状态（prev），判据是「prev 是否已终态」——prev 非终态（活跃/待确认/暂停等）→终态即转终态 + `announce` + 脱离；prev 已终态则跳过（防重复）；prev 缺席按通道区分：快照的移除缓冲（removedItems）仅含本会话新近终止任务，缺席即瞬时任务（全生命周期落在后端防抖窗内），**要提醒**；live 列表可能携带从 DB 装载的历史终态条目（用户 Start 连历史终态子任务一起装载），**不提醒**。任务通知实现为 `useTaskNotificationStore.applySnapshot`（只取父任务摘要与独立任务，子任务不建通知）。
+- **任务订阅批次**（默认推送，Wails 事件 `task-subscription-events`）→ 通知范围记录进入 `useTaskNotificationStore.applySubscriptionRecords`；活动摘要/终态留档由主程序按窗口恢复，详见「任务通知中心的应用级消费方」。
 
-教训：任务模块曾把终态逻辑只挂在增量事件上，而后端默认走快照通道（增量通道从不发射），终态提醒静默失效。接入前先确认后端实际发射的通道形态。
+教训：终端提醒不能只挂在单一通道上；接入前先确认 `task.pushMode` 当前实际发射的通道形态（默认订阅，`snapshot` 为显式回退），并验证切页、关闭通知面板、页面重载后的恢复。
 
 ## 五、禁忌速查
 

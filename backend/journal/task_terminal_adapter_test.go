@@ -214,7 +214,7 @@ func TestTaskTerminalPusherFanOutPassthroughAndTerminalOnly(t *testing.T) {
 	// 非状态类推送（移除/查重）：透传照旧、零落账
 	emitter.reset()
 	composite.PushTaskRemove([]int64{11})
-	composite.PushDuplicateDetected(11, "task-11", 7, "work-7", []string{"image"})
+	composite.PushDuplicateDetected(11, "task-11", 7, "work-7", []string{"image"}, "confirm-1", 3)
 	otherEvents := emitter.snapshot()
 	if len(otherEvents) != 2 {
 		t.Fatalf("移除/查重推送应各透传 1 条 Wails 事件，实际 %d", len(otherEvents))

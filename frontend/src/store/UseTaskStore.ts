@@ -3,14 +3,23 @@ import { toRaw } from 'vue'
 import { arrayNotEmpty, isNullish, notNullish } from '@renderer/utils/CommonUtil.ts'
 import { useNotificationStore } from '@renderer/store/UseNotificationStore.ts'
 import { useReminderStore } from '@renderer/store/UseReminderStore.ts'
+import { useReplaceConfirmStore } from '@renderer/store/UseReplaceConfirmStore.ts'
 import { type NewNotificationItem, type NotificationRoute } from '@renderer/model/util/NotificationItem.ts'
 import { TaskStatusEnum } from '@renderer/constants/TaskStatusEnum.ts'
 import TaskScheduleDTO from '@renderer/model/dto/TaskScheduleDTO.ts'
 import { copyIgnoreUndefined } from '@renderer/utils/ObjectUtil.ts'
 import { TaskSnapshotItem } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
+import type { TaskSubscriptionRecord } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
+import type { TaskTerminalRecord } from '@bindings/github.com/library-squirrel/backend/taskManager/models.js'
 import { TaskDTO } from '@bindings/github.com/lvfeng-z/library-squirrel-sdk/dto'
 import { TaskProgressDTO } from '@bindings/github.com/library-squirrel/backend/base/model/dto'
-import { hasTaskListChange, publishTaskListUpdates, updateTaskListProgress } from './TaskListUpdates'
+import {
+  taskAcknowledgeTerminalReminder,
+  taskGetNotificationRecovery,
+  taskRemoveTerminalNotification
+} from '@renderer/apis/http/wrappers/task'
+import { TaskNotificationReminderAckRequest, TaskNotificationRemovalRequest } from '@bindings/github.com/library-squirrel/backend/taskManager/models'
+import { getTaskSubscriptionWindowId, hasTaskListChange, publishTaskListUpdates, updateTaskListProgress } from './TaskListUpdates'
 
 /** 最近移除的任务 ID 缓存有效期（毫秒） */
 const RECENTLY_REMOVED_TTL = 2000
@@ -61,12 +70,15 @@ export const useTaskStore = defineStore('task', {
     recentlyRemovedIds: Set<number>
     /** 延迟移除的定时器，key 为任务 ID，收到该 ID 的 setTask 时取消定时器以防止误删 */
     pendingRemoveTimers: Map<number, ReturnType<typeof setTimeout>>
+    /** 订阅记录已应用到的任务版本（执行轮次、版本），用于基线/先到更新按行版本取较新值 */
+    subscriptionVersions: Map<number, { round: number; version: number }>
   } => {
     return {
       tasks: new Map<number, TaskStoreObj>(),
       taskTypes: new Map<number, string>(),
       recentlyRemovedIds: new Set<number>(),
-      pendingRemoveTimers: new Map<number, ReturnType<typeof setTimeout>>()
+      pendingRemoveTimers: new Map<number, ReturnType<typeof setTimeout>>(),
+      subscriptionVersions: new Map<number, { round: number; version: number }>()
     }
   },
   actions: {
@@ -90,13 +102,7 @@ export const useTaskStore = defineStore('task', {
         // 取消待执行的延迟移除，防止误删重新创建的任务
         this.cancelPendingRemove(id)
         this.recentlyRemovedIds.delete(id)
-        let notificationId: string | undefined
-        // 只有进行中、等待中两种状态才推送到通知Store中
-        if (TaskStatusEnum.PROCESSING === task.task.status || TaskStatusEnum.WAITING === task.task.status) {
-          const notificationItem = buildTaskNotification(task, this.taskTypes.get(id))
-          notificationId = useNotificationStore().add(notificationItem)
-        }
-        taskStatus.set(id, { task, notificationId })
+        taskStatus.set(id, { task })
       })
       publishTaskListUpdates(this, changed)
     },
@@ -119,38 +125,12 @@ export const useTaskStore = defineStore('task', {
           if (this.recentlyRemovedIds.has(id)) {
             return
           }
-          taskStoreObj = { task: createEmptyTaskProgressDTO(), notificationId: undefined }
+          taskStoreObj = { task: createEmptyTaskProgressDTO() }
           this.tasks.set(id, taskStoreObj)
           changed.add(id)
         }
         if (notNullish(task.task.status) && task.task.status !== taskStoreObj.task.task?.status) {
           changed.add(id)
-          // 任务进入终态：通知原地更新为终态并脱离任务 store（清空 notificationId），提醒经聚合通道弹出
-          if (notNullish(taskStoreObj.notificationId)) {
-            const notifyId = taskStoreObj.notificationId
-            const taskName = taskStoreObj.task.task?.taskName ?? taskStoreObj.task.task?.id
-            const outcome = terminalOutcome(task.task.status)
-            if (notNullish(outcome)) {
-              useNotificationStore().update(notifyId, { terminal: true, level: outcome.level, statusText: outcome.text })
-              useReminderStore().announce({
-                level: outcome.level,
-                title: `任务${outcome.text}`,
-                message: `任务【${taskName}】${outcome.text}`,
-                category: 'task'
-              })
-              taskStoreObj.notificationId = undefined
-            }
-          }
-          // 如果状态为进行中、等待中，就推送到通知Store中
-          if (
-            isNullish(taskStoreObj.notificationId) &&
-            (TaskStatusEnum.PROCESSING === task.task.status || TaskStatusEnum.WAITING === task.task.status)
-          ) {
-            copyIgnoreUndefined(taskStoreObj.task, task)
-            const notificationItem = buildTaskNotification(taskStoreObj.task, this.taskTypes.get(id))
-            taskStoreObj.notificationId = useNotificationStore().add(notificationItem)
-            return
-          }
           copyIgnoreUndefined(taskStoreObj.task, task)
         }
       })
@@ -167,15 +147,42 @@ export const useTaskStore = defineStore('task', {
         const task = taskStoreObj?.task
         if (notNullish(task)) {
           if (updateTaskListProgress(task, scheduleDTO)) changed.add(scheduleDTO.id)
-          // 同步通知中心的进度（仅活跃通知；终态通知已脱离、notificationId 为空故跳过）
-          if (notNullish(taskStoreObj?.notificationId)) {
-            useNotificationStore().update(taskStoreObj.notificationId, {
-              progress: { current: task.finished, total: task.total }
-            })
-          }
         }
       })
       publishTaskListUpdates(this, changed)
+    },
+    /**
+     * 应用任务订阅记录：按（执行轮次、版本）比较后只接受较新的记录。
+     * 页面初始查询期间先到的更新先落到本存储，随后到达的持久化基线不会覆盖较新的行值；
+     * 通知迁移沿用逐事件路径的状态变化处理，移除记录应用终态后走延迟移除。
+     */
+    applySubscriptionRecords(records: TaskSubscriptionRecord[]): void {
+      if (arrayNotEmpty(records)) {
+        const changed = new Set<number>()
+        records.forEach((record) => {
+          if (isNullish(record?.id) || record.id <= 0) return
+          const id = record.id
+          const previousVersion = this.subscriptionVersions.get(id)
+          const existing = this.tasks.get(id)
+          if (!isTaskSubscriptionRecordNewer(previousVersion, record, existing?.task)) return
+          this.subscriptionVersions.set(id, { round: record.round ?? 0, version: record.version ?? 0 })
+          this.cancelPendingRemove(id)
+          this.recentlyRemovedIds.delete(id)
+          let taskStoreObj = existing
+          if (isNullish(taskStoreObj)) {
+            taskStoreObj = { task: createEmptyTaskProgressDTO() }
+            this.tasks.set(id, taskStoreObj)
+            changed.add(id)
+          }
+          const task = taskStoreObj.task
+          const previousStatus = task.task?.status
+          const statusChanged = notNullish(record.status) && record.status !== previousStatus
+          const fieldsChanged = mergeSubscriptionRecord(task, record)
+          if (statusChanged || fieldsChanged) changed.add(id)
+          if (record.removed) this.scheduleRemove(id, false)
+        })
+        publishTaskListUpdates(this, changed)
+      }
     },
     removeTask(ids: number[]) {
       if (arrayNotEmpty(ids)) {
@@ -187,8 +194,6 @@ export const useTaskStore = defineStore('task', {
       if (this.pendingRemoveTimers.has(id) || this.recentlyRemovedIds.has(id)) return false
       const timer = setTimeout(() => {
         this.pendingRemoveTimers.delete(id)
-        const notificationId = this.tasks.get(id)?.notificationId
-        if (notNullish(notificationId)) useNotificationStore().remove(notificationId)
         const deleted = this.tasks.delete(id)
         if (deleteTaskType) this.taskTypes.delete(id)
         this.recentlyRemovedIds.add(id)
@@ -207,11 +212,8 @@ export const useTaskStore = defineStore('task', {
       }
     },
     /**
-     * 从快照加载任务状态（快照模式使用）。带迁移检测：对比替换前状态决定通知去留与终态提醒。
-     * 1. 记录替换前各任务状态与通知引用
-     * 2. 写入实时快照：活跃→活跃原地刷新进度；活跃→终态转终态保留并提醒
-     * 3. 补充移除缓冲区：同样检测活跃→终态迁移；设置延迟移除定时器
-     * 4. 收尾：撤下既未续用也未转终态保留的旧活跃通知（暂停/中间态/快照缺员）
+     * 从快照加载任务状态（旧快照推送回退路径的任务行数据）。通知中心由应用级消费方独立跟踪，
+     * 本方法只维护任务行数据与移除缓冲。
      */
     loadSnapshot(liveItems: (TaskSnapshotItem | null)[], removedItems: (TaskSnapshotItem | null)[]): void {
       const previous = toRaw(this.tasks)
@@ -219,88 +221,23 @@ export const useTaskStore = defineStore('task', {
       const changed = new Set<number>()
       const removedIds = new Set(removedItems.filter(notNullish).map((item) => item.id))
 
-      const notificationStore = useNotificationStore()
-      // 本轮转终态而保留的通知 id（收尾撤下判定时豁免）
-      const retainedIds = new Set<string>()
-      // 活跃→终态迁移：通知转终态保留（或漏建时补一条终态条目）+ 聚合提醒
-      const handleTerminalTransition = (
-        taskDTO: TaskProgressDTO,
-        prevNotificationId: string | undefined,
-        outcome: TerminalOutcome
-      ): void => {
-        const taskName = taskDTO.task?.taskName ?? taskDTO.task?.id
-        if (notNullish(prevNotificationId)) {
-          notificationStore.update(prevNotificationId, { terminal: true, level: outcome.level, statusText: outcome.text })
-          retainedIds.add(prevNotificationId)
-        } else {
-          notificationStore.add({
-            level: outcome.level,
-            category: 'task',
-            title: `任务【${taskName}】`,
-            statusText: outcome.text,
-            terminal: true,
-            progress: { current: taskDTO.finished, total: taskDTO.total },
-            route: taskNotificationRoute(taskDTO.task?.taskType ?? this.taskTypes.get(taskDTO.task?.id ?? 0))
-          })
-        }
-        useReminderStore().announce({
-          level: outcome.level,
-          title: `任务${outcome.text}`,
-          message: `任务【${taskName}】${outcome.text}`,
-          category: 'task'
-        })
-      }
-
-      // 2. 实时快照
       liveItems.filter(notNullish).forEach((item) => {
         if (removedIds.has(item.id)) return
         this.cancelPendingRemove(item.id)
         this.recentlyRemovedIds.delete(item.id)
         const taskDTO = buildTaskProgressDTO(item)
-        const prev = previous.get(item.id)
-        if (hasTaskListChange(prev?.task, taskDTO)) changed.add(item.id)
-        const outcome = terminalOutcome(taskDTO.task?.status)
-        let notificationId: string | undefined
-        if (isActiveStatus(taskDTO.task?.status)) {
-          if (notNullish(prev?.notificationId)) {
-            // 活跃→活跃：通知原地刷新进度，id 保持稳定
-            notificationStore.update(prev.notificationId, {
-              progress: { current: taskDTO.finished, total: taskDTO.total }
-            })
-            notificationId = prev.notificationId
-          } else {
-            // 新出现的活跃任务：建通知
-            notificationId = notificationStore.add(buildTaskNotification(taskDTO, this.taskTypes.get(item.id)))
-          }
-        } else if (notNullish(outcome) && notNullish(prev) && isNullish(terminalOutcome(prev.task.task?.status))) {
-          // 中间态（活跃/待确认/暂停等）→终态：转终态保留并脱离 + 提醒。
-          // prev 已终态 = 此前快照已处理过该迁移，跳过避免重复提醒；
-          // prev 缺席 = 跨会话装载的历史终态子任务（用户 Start 会连历史终态子任务一起载入 taskMap），不提醒
-          handleTerminalTransition(taskDTO, prev.notificationId, outcome)
-        }
-        // 其余（未见/已终态/暂停等中间态）：不新建通知，既有活跃通知由第 4 步收尾统一撤下
-        next.set(item.id, { task: taskDTO, notificationId })
+        if (hasTaskListChange(previous.get(item.id)?.task, taskDTO)) changed.add(item.id)
+        next.set(item.id, { task: taskDTO })
       })
 
-      // 3. 移除缓冲区
       removedItems.filter(notNullish).forEach((item) => {
         if (next.has(item.id) || this.recentlyRemovedIds.has(item.id)) return
         const taskDTO = buildTaskProgressDTO(item)
-        const prev = previous.get(item.id)
-        if (hasTaskListChange(prev?.task, taskDTO)) changed.add(item.id)
-        const outcome = terminalOutcome(taskDTO.task?.status)
-        // prev 缺席 = 任务活跃期整体落在后端快照防抖窗口内（前端从未见过活跃态，如确认替换后即刻失败）；
-        // prev 为中间态（待确认/暂停等）同理未处理过迁移。移除缓冲条目必为本会话新近终态
-        // （PushTaskRemove 仅由任务终止/停止清理触发，跨会话旧终态不进快照），故均提醒并补终态条目；
-        // prev 已终态 = 实时快照分支已处理过该迁移，跳过避免重复提醒
-        if (notNullish(outcome) && isNullish(terminalOutcome(prev?.task.task?.status))) {
-          handleTerminalTransition(taskDTO, prev?.notificationId, outcome)
-        }
-        next.set(item.id, { task: taskDTO, notificationId: undefined })
+        if (hasTaskListChange(previous.get(item.id)?.task, taskDTO)) changed.add(item.id)
+        next.set(item.id, { task: taskDTO })
         this.scheduleRemove(item.id, false)
       })
 
-      // 4. 收尾撤下：未被续用（活跃→活跃）也未转终态保留的旧活跃通知
       previous.forEach((prev, id) => {
         if (!next.has(id)) {
           if (this.pendingRemoveTimers.has(id)) {
@@ -308,13 +245,6 @@ export const useTaskStore = defineStore('task', {
           } else {
             changed.add(id)
           }
-        }
-        if (
-          notNullish(prev.notificationId) &&
-          !retainedIds.has(prev.notificationId) &&
-          next.get(id)?.notificationId !== prev.notificationId
-        ) {
-          notificationStore.remove(prev.notificationId)
         }
       })
       this.tasks = next
@@ -328,26 +258,6 @@ export type TaskStoreObj = {
    * 任务进度DTO
    */
   task: TaskProgressDTO
-  /**
-   * 通知id
-   */
-  notificationId: string | undefined
-}
-
-/** 任务通知条目跳转目标：导出任务去导出视图，其余（插件下载/收件等）去任务面板 */
-function taskNotificationRoute(taskType: string | null | undefined): NotificationRoute {
-  return { name: taskType === 'export' ? 'exportTaskManage' : 'taskManage' }
-}
-
-function buildTaskNotification(task: TaskProgressDTO, taskType?: string): NewNotificationItem {
-  return {
-    level: 'info',
-    category: 'task',
-    title: `任务【${task.task?.taskName ?? task.task?.id}】`,
-    statusText: '下载中',
-    progress: { current: task.finished, total: task.total },
-    route: taskNotificationRoute(taskType ?? task.task?.taskType)
-  }
 }
 
 /** 终态结局：严重度 + 状态文案 */
@@ -356,15 +266,10 @@ interface TerminalOutcome {
   text: string
 }
 
-/** 活跃态（进行中/等待中）判定 */
-function isActiveStatus(status: number | undefined): boolean {
-  return status === TaskStatusEnum.PROCESSING || status === TaskStatusEnum.WAITING
-}
-
 /** 终态结局映射；非终态返回 undefined */
 function terminalOutcome(status: number | undefined): TerminalOutcome | undefined {
   if (status === TaskStatusEnum.FINISHED) {
-    return { level: 'success', text: '完成' }
+    return { level: 'success', text: '已完成' }
   }
   if (status === TaskStatusEnum.FAILED) {
     return { level: 'error', text: '失败' }
@@ -373,4 +278,472 @@ function terminalOutcome(status: number | undefined): TerminalOutcome | undefine
     return { level: 'warning', text: '部分完成' }
   }
   return undefined
+}
+
+/** 提醒标题用的终态文案（与通知条目状态文案区分） */
+function reminderOutcomeText(status: number | undefined): string {
+  if (status === TaskStatusEnum.FINISHED) return '完成'
+  if (status === TaskStatusEnum.FAILED) return '失败'
+  if (status === TaskStatusEnum.PARTLY_FINISHED) return '部分完成'
+  return '结束'
+}
+
+/** 任务通知条目跳转目标：导出任务去导出视图，其余（插件下载/收件等）去任务面板 */
+function taskNotificationRoute(taskType: string | null | undefined): NotificationRoute {
+  return { name: taskType === 'export' ? 'exportTaskManage' : 'taskManage' }
+}
+
+function isTerminalTaskStatus(status: number | undefined): boolean {
+  return status === TaskStatusEnum.FINISHED ||
+    status === TaskStatusEnum.FAILED ||
+    status === TaskStatusEnum.PARTLY_FINISHED
+}
+
+/** 通知消费方跟踪的任务记录（订阅记录/终态摘要/快照的统一形态） */
+interface TaskNotificationRecord {
+  taskId: number
+  parent: boolean
+  taskName: string
+  taskType: string
+  status: number
+  total: number
+  finished: number
+  round: number
+  version: number
+  removed: boolean
+  reminderAcknowledged: boolean
+}
+
+interface TaskNotificationTrack {
+  key: string
+  taskId: number
+  parent: boolean
+  taskName: string
+  taskType: string
+  status: number
+  total: number
+  finished: number
+  round: number
+  version: number
+  notificationId: string | undefined
+  terminal: boolean
+  reminderAnnounced: boolean
+  ackSent: boolean
+  deleted: boolean
+}
+
+interface TaskNotificationRef {
+  trackKey: string
+  terminal: boolean
+}
+
+function taskNotificationTaskKey(parent: boolean, taskId: number): string {
+  return `${parent ? 'parent' : 'task'}:${taskId}`
+}
+
+function taskNotificationTrackKey(parent: boolean, taskId: number, round: number): string {
+  return `${taskNotificationTaskKey(parent, taskId)}:${round}`
+}
+
+function taskNotificationMessage(name: string): string {
+  return name !== '' ? name : '未命名任务'
+}
+
+/**
+ * 应用级任务通知消费方：独立于任务管理页面跟踪全部活跃父任务摘要与独立任务，
+ * 覆盖通知面板关闭、切出任务管理、切页与通知订阅重连/页面重载恢复。
+ * 同一任务按执行轮次区分重新执行；已留档终态不被同轮次的迟到/重复进度转回活跃。
+ */
+export const useTaskNotificationStore = defineStore('taskNotification', {
+  state: (): {
+    tracks: Map<string, TaskNotificationTrack>
+    latestRounds: Map<string, number>
+    reminderKeys: Set<string>
+    notificationRefs: Map<string, TaskNotificationRef>
+  } => {
+    return {
+      tracks: new Map<string, TaskNotificationTrack>(),
+      latestRounds: new Map<string, number>(),
+      reminderKeys: new Set<string>(),
+      notificationRefs: new Map<string, TaskNotificationRef>()
+    }
+  },
+  actions: {
+    /** 应用通知范围的任务订阅记录（父任务摘要与独立任务） */
+    applySubscriptionRecords(records: (TaskSubscriptionRecord | null)[] | null | undefined): void {
+      if (isNullish(records) || records.length === 0) return
+      for (const record of records) {
+        if (isNullish(record) || (record.id ?? 0) <= 0) continue
+        const parent = record.parent === true
+        const parentId = record.parentId ?? 0
+        if (!parent && parentId !== 0) continue
+        this.applyRecord(this.toRecordFromSubscription(record))
+      }
+    },
+    /** 应用主程序终态留档条目（恢复/重载路径） */
+    applyTerminalRecord(record: TaskTerminalRecord | null | undefined): void {
+      if (isNullish(record) || (record.taskId ?? 0) <= 0) return
+      if (record.parent !== true && (record.parentId ?? 0) !== 0) return // 子任务不建通知
+      const taskStore = useTaskStore()
+      const taskType = record.taskType ?? taskStore.taskTypes.get(record.taskId) ?? ''
+      this.applyRecord({
+        taskId: record.taskId,
+        parent: record.parent === true,
+        taskName: record.taskName ?? '',
+        taskType,
+        status: record.status ?? 0,
+        total: record.total ?? 0,
+        finished: record.finished ?? 0,
+        round: record.round ?? 0,
+        version: record.version ?? 0,
+        removed: false,
+        reminderAcknowledged: record.reminderAcknowledged === true
+      })
+    },
+    /** 页面重载/订阅恢复：从主程序读取活动摘要、终态留档与当前待确认列表 */
+    async restoreFromMain(): Promise<void> {
+      const windowId = getTaskSubscriptionWindowId()
+      if (notNullish(windowId)) {
+        try {
+          const response = await taskGetNotificationRecovery(windowId)
+          const data = response.data
+          if (notNullish(data)) {
+            for (const record of data.active ?? []) {
+              if (notNullish(record)) this.applySubscriptionRecords([record])
+            }
+            const terminals = [...(data.terminals ?? [])]
+              .filter(notNullish)
+              .sort((a, b) => (a.terminalAtMillis ?? 0) - (b.terminalAtMillis ?? 0))
+            for (const terminal of terminals) this.applyTerminalRecord(terminal)
+          }
+        } catch (error) {
+          console.warn('恢复任务通知失败', error)
+        }
+      }
+      try {
+        await useReplaceConfirmStore().restoreFromMain()
+      } catch (error) {
+        console.warn('恢复待确认列表失败', error)
+      }
+    },
+    /** 旧快照推送回退路径的快照通知消费（父任务摘要与独立任务；子任务不建通知） */
+    applySnapshot(snapshot: {
+      tasks?: (TaskSnapshotItem | null)[] | null
+      parentTasks?: (TaskSnapshotItem | null)[] | null
+      removedTasks?: (TaskSnapshotItem | null)[] | null
+      removedParentTasks?: (TaskSnapshotItem | null)[] | null
+    }): void {
+      const tasks = (snapshot.tasks ?? []).filter((item): item is TaskSnapshotItem => notNullish(item))
+      const parentTasks = (snapshot.parentTasks ?? []).filter((item): item is TaskSnapshotItem => notNullish(item))
+      const removedTasks = (snapshot.removedTasks ?? []).filter((item): item is TaskSnapshotItem => notNullish(item))
+      const removedParentTasks = (snapshot.removedParentTasks ?? []).filter((item): item is TaskSnapshotItem => notNullish(item))
+      const removedTaskIds = new Set(removedTasks.map((item) => item.id))
+      const removedParentIds = new Set(removedParentTasks.map((item) => item.id))
+      const present = new Set<string>()
+      for (const item of parentTasks) {
+        if (removedParentIds.has(item.id)) continue
+        this.applySnapshotItem(item, true, false, present)
+      }
+      for (const item of tasks) {
+        if (removedTaskIds.has(item.id)) continue
+        if ((item.parentId ?? 0) !== 0) continue // 子任务由任务页按父任务摘要展示，通知只跟踪独立任务
+        this.applySnapshotItem(item, false, false, present)
+      }
+      for (const item of removedParentTasks) this.applySnapshotItem(item, true, true, present)
+      for (const item of removedTasks) {
+        if ((item.parentId ?? 0) !== 0) continue
+        this.applySnapshotItem(item, false, true, present)
+      }
+      for (const track of [...this.tracks.values()]) {
+        if (!track.terminal && !present.has(track.key)) this.removeActiveTrack(track)
+      }
+    },
+    /** 通知被原 remove 入口删除时同步：终态留档通知删除同步到主程序恢复记录 */
+    handleNotificationRemoved(id: string): void {
+      const ref = this.notificationRefs.get(id)
+      if (isNullish(ref)) return
+      this.notificationRefs.delete(id)
+      const track = this.tracks.get(ref.trackKey)
+      if (isNullish(track)) return
+      if (ref.terminal) {
+        track.deleted = true
+        if (track.notificationId === id) track.notificationId = undefined
+        void this.sendTerminalRemoval(track)
+        return
+      }
+      if (track.notificationId === id) track.notificationId = undefined
+      if (!track.terminal) this.tracks.delete(track.key)
+    },
+    applySnapshotItem(
+      item: TaskSnapshotItem,
+      parent: boolean,
+      removed: boolean,
+      present: Set<string>
+    ): void {
+      const round = item.round ?? 0
+      present.add(taskNotificationTrackKey(parent, item.id, round))
+      this.applyRecord({
+        taskId: item.id,
+        parent,
+        taskName: item.taskName ?? '',
+        taskType: item.taskType ?? '',
+        status: item.status ?? 0,
+        total: item.total ?? 0,
+        finished: item.finished ?? 0,
+        round,
+        version: item.version ?? 0,
+        removed,
+        reminderAcknowledged: false
+      })
+    },
+    toRecordFromSubscription(record: TaskSubscriptionRecord): TaskNotificationRecord {
+      const taskStore = useTaskStore()
+      const parent = record.parent === true
+      const taskId = record.id ?? 0
+      const taskType = record.taskType ?? taskStore.taskTypes.get(taskId) ?? ''
+      return {
+        taskId,
+        parent,
+        taskName: record.taskName ?? '',
+        taskType,
+        status: record.status ?? 0,
+        total: record.total ?? 0,
+        finished: record.finished ?? 0,
+        round: record.round ?? 0,
+        version: record.version ?? 0,
+        removed: record.removed === true,
+        reminderAcknowledged: false
+      }
+    },
+    applyRecord(record: TaskNotificationRecord): void {
+      if (record.status === TaskStatusEnum.CREATED && !record.removed) return
+      const taskKey = taskNotificationTaskKey(record.parent, record.taskId)
+      const previousRound = this.latestRounds.get(taskKey)
+      if (notNullish(previousRound)) {
+        if (record.round < previousRound) return
+        if (record.round > previousRound) {
+          this.releaseActiveRoundsBefore(taskKey, record.round)
+          this.latestRounds.set(taskKey, record.round)
+        }
+      } else {
+        this.latestRounds.set(taskKey, record.round)
+      }
+      const key = taskNotificationTrackKey(record.parent, record.taskId, record.round)
+      let track = this.tracks.get(key)
+      const created = isNullish(track)
+      if (isNullish(track)) {
+        track = {
+          key,
+          taskId: record.taskId,
+          parent: record.parent,
+          taskName: record.taskName,
+          taskType: record.taskType,
+          status: record.status,
+          total: record.total,
+          finished: record.finished,
+          round: record.round,
+          version: record.version,
+          notificationId: undefined,
+          terminal: false,
+          reminderAnnounced: false,
+          ackSent: false,
+          deleted: false
+        }
+        this.tracks.set(key, track)
+      }
+      if (track.deleted) return
+      if (!created && !record.removed) {
+        if (record.version < track.version) return
+        if (record.version === track.version && !this.recordFieldsDiffer(track, record)) return
+      }
+      if (track.terminal) {
+        if (record.reminderAcknowledged) {
+          this.reminderKeys.add(key)
+          track.reminderAnnounced = true
+          track.ackSent = true
+        }
+        if (record.removed) return // 同轮次迟到的移除不撤销已留档终态
+        if (!isTerminalTaskStatus(record.status)) return // 迟到/重复的活跃进度不能把终态转回活跃
+        if (record.version > track.version) this.mergeTrackRecord(track, record)
+        return
+      }
+      if (record.removed) {
+        if (isTerminalTaskStatus(record.status)) {
+          this.finalizeTrack(track, record, record.reminderAcknowledged)
+        } else {
+          this.removeActiveTrack(track)
+        }
+        return
+      }
+      if (isTerminalTaskStatus(record.status)) {
+        this.finalizeTrack(track, record, record.reminderAcknowledged)
+        return
+      }
+      this.updateActiveTrack(track, record)
+    },
+    mergeTrackRecord(track: TaskNotificationTrack, record: TaskNotificationRecord): void {
+      track.taskName = record.taskName || track.taskName
+      track.taskType = record.taskType || track.taskType
+      track.status = record.status
+      track.total = record.total
+      track.finished = record.finished
+      track.version = record.version
+    },
+    updateActiveTrack(track: TaskNotificationTrack, record: TaskNotificationRecord): void {
+      const previousNotificationId = track.notificationId
+      this.mergeTrackRecord(track, record)
+      const notificationStore = useNotificationStore()
+      const item: NewNotificationItem = {
+        level: 'info',
+        category: 'task',
+        title: taskNotificationMessage(track.taskName),
+        statusText: '执行中',
+        progress: { current: track.finished, total: track.total },
+        route: taskNotificationRoute(track.taskType)
+      }
+      if (isNullish(previousNotificationId)) {
+        const id = notificationStore.add(item)
+        track.notificationId = id
+        this.notificationRefs.set(id, { trackKey: track.key, terminal: false })
+      } else {
+        notificationStore.update(previousNotificationId, item)
+        this.notificationRefs.set(previousNotificationId, { trackKey: track.key, terminal: false })
+      }
+    },
+    finalizeTrack(track: TaskNotificationTrack, record: TaskNotificationRecord, acknowledged: boolean): void {
+      this.mergeTrackRecord(track, record)
+      track.terminal = true
+      const outcome = terminalOutcome(track.status) ?? { level: 'success' as const, text: '已完成' }
+      const notificationStore = useNotificationStore()
+      const item: NewNotificationItem = {
+        level: outcome.level,
+        category: 'task',
+        title: taskNotificationMessage(track.taskName),
+        statusText: outcome.text,
+        progress: { current: track.finished, total: track.total },
+        route: taskNotificationRoute(track.taskType),
+        terminal: true
+      }
+      if (isNullish(track.notificationId)) {
+        const id = notificationStore.add(item)
+        track.notificationId = id
+        this.notificationRefs.set(id, { trackKey: track.key, terminal: true })
+      } else {
+        notificationStore.update(track.notificationId, item)
+        this.notificationRefs.set(track.notificationId, { trackKey: track.key, terminal: true })
+      }
+      if (acknowledged) {
+        this.reminderKeys.add(track.key)
+        track.reminderAnnounced = true
+        track.ackSent = true
+        return
+      }
+      if (!this.reminderKeys.has(track.key)) {
+        this.reminderKeys.add(track.key)
+        track.reminderAnnounced = true
+        const text = outcome.text
+        useReminderStore().announce({
+          level: outcome.level,
+          title: `任务${reminderOutcomeText(track.status)}`,
+          message: `任务【${taskNotificationMessage(track.taskName)}】${text}`,
+          category: 'task'
+        })
+      }
+      // 完成通知状态与提醒去重后再确认主程序，主程序据此释放该轮次的补取/重提醒义务
+      if (!track.ackSent) {
+        track.ackSent = true
+        void this.sendReminderAck(track)
+      }
+    },
+    removeActiveTrack(track: TaskNotificationTrack): void {
+      if (notNullish(track.notificationId)) {
+        useNotificationStore().remove(track.notificationId)
+        this.notificationRefs.delete(track.notificationId)
+      }
+      this.tracks.delete(track.key)
+    },
+    releaseActiveRoundsBefore(taskKey: string, round: number): void {
+      for (const track of [...this.tracks.values()]) {
+        if (track.key.startsWith(`${taskKey}:`) && track.round < round && !track.terminal) {
+          this.removeActiveTrack(track)
+        }
+      }
+    },
+    recordFieldsDiffer(track: TaskNotificationTrack, record: TaskNotificationRecord): boolean {
+      return track.status !== record.status ||
+        track.total !== record.total ||
+        track.finished !== record.finished ||
+        (record.taskName !== '' && track.taskName !== record.taskName) ||
+        (record.taskType !== '' && track.taskType !== record.taskType)
+    },
+    async sendReminderAck(track: TaskNotificationTrack): Promise<void> {
+      const windowId = getTaskSubscriptionWindowId()
+      if (isNullish(windowId)) return
+      try {
+        await taskAcknowledgeTerminalReminder(new TaskNotificationReminderAckRequest({
+          windowId,
+          taskId: track.taskId,
+          parent: track.parent,
+          round: track.round
+        }))
+      } catch (error) {
+        console.warn('确认任务终态提醒失败', error)
+      }
+    },
+    async sendTerminalRemoval(track: TaskNotificationTrack): Promise<void> {
+      const windowId = getTaskSubscriptionWindowId()
+      if (isNullish(windowId)) return
+      try {
+        await taskRemoveTerminalNotification(new TaskNotificationRemovalRequest({
+          windowId,
+          taskId: track.taskId,
+          parent: track.parent,
+          round: track.round
+        }))
+      } catch (error) {
+        console.warn('同步终态通知删除失败', error)
+      }
+    }
+  }
+})
+
+/** 订阅记录是否比已应用版本更新：先比较执行轮次，同轮次再比较版本。 */
+function isTaskSubscriptionRecordNewer(
+  previous: { round: number; version: number } | undefined,
+  record: TaskSubscriptionRecord,
+  current: TaskProgressDTO | undefined
+): boolean {
+  if (isNullish(previous)) return true
+  const round = record.round ?? 0
+  const version = record.version ?? 0
+  if (round !== previous.round) return round > previous.round
+  if (version !== previous.version) return version > previous.version
+  if (record.removed) return true
+  if (isNullish(current)) return true
+  return current.task?.status !== record.status ||
+    current.total !== record.total ||
+    current.finished !== record.finished ||
+    (typeof record.taskName === 'string' && record.taskName !== '' && current.task?.taskName !== record.taskName)
+}
+
+/** 把订阅记录合并进任务进度 DTO（缺省字段保留旧值），返回状态或进度是否变化。 */
+function mergeSubscriptionRecord(target: TaskProgressDTO, record: TaskSubscriptionRecord): boolean {
+  let changed = false
+  let task = target.task
+  if (isNullish(task)) {
+    task = new TaskDTO()
+    target.task = task
+  }
+  if (typeof record.taskName === 'string' && record.taskName !== '' && task.taskName !== record.taskName) {
+    task.taskName = record.taskName
+  }
+  if (typeof record.taskType === 'string' && record.taskType !== '' && task.taskType !== record.taskType) {
+    task.taskType = record.taskType
+  }
+  if (notNullish(record.status) && task.status !== record.status) {
+    task.status = record.status
+    changed = true
+  }
+  if (updateTaskListProgress(target, record)) changed = true
+  return changed
 }
