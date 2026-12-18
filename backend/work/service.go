@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -161,6 +164,15 @@ type ReWorkWorkSetWriter interface {
 	SaveBatchOnConflict(ctx context.Context, rels []*entity2.ReWorkWorkSet) error
 	// UpdateSiteSortOrders 批量更新原站排序（写 site_sort_order，不影响本地 sort_order）
 	UpdateSiteSortOrders(ctx context.Context, workSetId int64, sortOrders map[int64]int) error
+	// ListMemberSiteOrderState 读取作品集成员的排序现态投影行（原站序 diff 同步的读取基线；
+	// work 侧按同站 + 软删过滤，语义对齐 ListBySiteAndSiteWorkIDs）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	ListMemberSiteOrderState(ctx context.Context, siteId, workSetId int64) ([]*entity2.WorkSetMemberSiteOrderState, error)
+	// UpdateSiteSortOrdersChangedOnly 仅更新现态与目标不一致的成员行（原站序聚合 diff 的定向写回；
+	// SQL 层带变更守卫）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	UpdateSiteSortOrdersChangedOnly(ctx context.Context, workSetId int64, sortOrders map[int64]int) error
+	// ListWorkSetsWithMissingSiteOrder 枚举存在原站序缺失成员的 (站点, 作品集) 对（重启后
+	// 排序待办的库态重建扫描）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	ListWorkSetsWithMissingSiteOrder(ctx context.Context) ([]*entity2.WorkSetMissingSiteOrderPair, error)
 	// MaxSortOrderByWorkSetId 查询作品集下最大 sort_order（无作品返回 0），buildWorkSetLinks 续排用
 	MaxSortOrderByWorkSetId(ctx context.Context, workSetId int64) (int64, error)
 }
@@ -362,6 +374,9 @@ type Repository interface {
 	ListByIds(ctx context.Context, ids []int64) ([]*entity2.Work, error)
 	// UpdateLastViewBatch 批量更新最后查看时间
 	UpdateLastViewBatch(ctx context.Context, ids []int64, lastView int64) error
+	// GetSitePluginIdentity 取站点历史作品任务行携带的插件寻址身份（恢复扫描重建待办时按
+	// 站点寻址插件用；无历史身份行返回 nil,nil）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	GetSitePluginIdentity(ctx context.Context, siteId int64) (*SitePluginIdentity, error)
 }
 
 // Service 作品服务
@@ -431,6 +446,13 @@ type Service struct {
 	// 排序后台收尾测点的在途计数（LIBSQ_PROBE_DIR 门控启用时经 probeSortTrack 维护，
 	// 供基线轮次量化「排序待办从入队到归零」；纯观测值，不参与任何业务分支）
 	sortInflightProbe atomic.Int64
+
+	// 原站序聚合同步器（LIBSQ_SORT_AGG=1 候选启用）：按 (站点, 作品集) 键把同集多次导入
+	// 聚合为串行 diff 同步循环，见 siteOrderAggCell 与 enqueueSiteOrderSync。门控关闭时
+	// 全不触达；字段惰性初始化（sortAggCellLocked），零值 Service 亦安全
+	sortAggMu    sync.Mutex
+	sortAggCells map[string]*siteOrderAggCell
+	sortAggSwept bool // 恢复扫描一次性完成标记（失败则下次派发重试）
 }
 
 // NewService 创建作品服务
@@ -1143,6 +1165,12 @@ var (
 // siteOrderSyncTimeout 原站序拉取超时（网络调用，须事务外异步）
 const siteOrderSyncTimeout = 30 * time.Second
 
+// sortAggEnabled 原站序聚合同步候选门控（方案阶段3，减少重复全序同步与写回）：
+// 环境变量 LIBSQ_SORT_AGG=1 启用，进程启动时一次读取、运行期恒定。关闭（默认）时
+// 排序同步走 syncSiteSortOrders 基线路径，行为与 5972d5cb 逐字节一致——连接池四组
+// 对照需要两组共存（见 runs/20261217-大批量任务执行吞吐/stage3-sort-agg/design.md）
+var sortAggEnabled = os.Getenv("LIBSQ_SORT_AGG") == "1"
+
 // probeSortTrack 排序后台收尾测点：登记一条在途排序收尾（作品集排序待办入队），返回
 // 注销函数——收尾完成/失败/panic 均经调用方 defer 注销，计数归零发 sort_drained，
 // 供基线轮次量化「排序待办从入队到归零」。probe 未启用返回 nil、零开销
@@ -1175,9 +1203,15 @@ func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask
 	if err != nil {
 		return workId, err
 	}
-	// 事务提交后异步拉取原站序写 site_sort_order：网络调用须事务外（MaxOpenConns=1 死锁），异步不阻塞入库流程
+	// 事务提交后异步拉取原站序写 site_sort_order：网络调用须事务外（MaxOpenConns=1 死锁），异步不阻塞入库流程。
+	// LIBSQ_SORT_AGG=1 候选：按 (站点, 作品集) 聚合同集多次导入为串行 diff 同步循环（减少重复全序同步
+	// 与全树 CASE 写回）；关闭（默认）时保持 5972d5cb 基线路径逐字节不变
 	if s.workSetOrderFetcher != nil && len(workResp.WorkSets) > 0 {
-		go s.syncSiteSortOrders(workTask, workResp)
+		if sortAggEnabled {
+			s.enqueueSiteOrderSync(workTask, workResp)
+		} else {
+			go s.syncSiteSortOrders(workTask, workResp)
+		}
 	}
 	// 事务提交后异步拉取作品集父集关系，建立层级 + 写 site_sort_order（同上：网络调用须事务外异步）
 	if s.workSetRelationFetcher != nil && len(workResp.WorkSets) > 0 {
@@ -1249,6 +1283,312 @@ func (s *Service) applySiteSortOrders(ctx context.Context, siteId int64, siteWor
 		return nil
 	}
 	return s.reWorkWorkSetWriter.UpdateSiteSortOrders(ctx, workSet.ID, sortOrders)
+}
+
+// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG=1 启用；门控关闭时以下代码不触达） ==========
+// 机制：按 (站点, 作品集) 键把同集多次导入聚合为至多一个在途同步循环——循环进行中到达的
+// 变更置 dirty、收尾复查触发尾随重跑；每轮向插件拉取该集全序后仅与本集成员现态 diff，把
+// 差异行（稳态通常恰为本次新入库成员）经 UpdateSiteSortOrdersChangedOnly 定向更新，消除
+// 基线每次导入的 21k 键重复映射与全树 CASE 写回。正确性不变量与测试映射见
+// runs/20261217-大批量任务执行吞吐/stage3-sort-agg/design.md
+
+const (
+	// siteOrderAggAttempts 单轮 fetch+apply 重试上限（尝试共享该轮 siteOrderSyncTimeout 预算，
+	// 与基线单次同步 30s 口径一致）
+	siteOrderAggAttempts = 3
+	// siteOrderAggAttemptDelay 轮内尝试间隔
+	siteOrderAggAttemptDelay = 200 * time.Millisecond
+	// siteOrderAggRetryCycles 弃单前的轮间重派上限（首轮失败后再派 ≤3 轮）
+	siteOrderAggRetryCycles = 3
+	// siteOrderAggRetryDelay 轮间重派间隔
+	siteOrderAggRetryDelay = 1 * time.Second
+)
+
+// siteOrderAggCell 同一 (站点, 作品集) 的聚合同步单元。running/dirty/retryPending 均由
+// sortAggMu 保护：mark 与循环收尾的 dirty 复查同锁，无丢失更新窗；同集循环串行化，
+// 旧序写回不可能尾随新序
+type siteOrderAggCell struct {
+	siteId            int64
+	siteWorkSetId     string
+	pluginPublicId    string // 插件寻址身份：导入派发在 mark 时携带；恢复扫描单元按站点解析
+	pluginExtensionId string
+	running           bool
+	dirty             bool
+	retryPending      bool    // 弃单前重派定时器在途（sortAggWaitIdle 须等待）
+	retryLeft         int     // 本失败链剩余轮间重派预算（成功轮归零）
+	taskIds           []int64 // 本轮待处理任务 id（首个作 probe task_id；恢复扫描来源为 0）
+}
+
+// enqueueSiteOrderSync 候选派发入口：按 workResp 声明的各作品集置 dirty 并惰性启动同步循环，
+// 随后触发一次性库态恢复扫描（重启丢窗后的排序待办从库态重建，不变量5）
+func (s *Service) enqueueSiteOrderSync(workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) {
+	siteId := workTask.SiteID.Int64
+	for _, ws := range workResp.WorkSets {
+		if ws.SiteWorkSetId == "" || !workTask.PluginPublicID.Valid {
+			continue // 与 syncSiteSortOrders 的逐集过滤一致
+		}
+		s.markSiteOrderDirty(siteId, ws.SiteWorkSetId, workTask)
+	}
+	s.recoverPendingSiteOrders()
+}
+
+// markSiteOrderDirty 置 dirty 并在无在途循环且无重派定时器时启动同步 goroutine。
+// 与循环收尾的 dirty 复查同锁——mark 与收尾竞态时二者必见同一 dirty，变更不丢失
+func (s *Service) markSiteOrderDirty(siteId int64, siteWorkSetId string, workTask *entity2.WorkTask) {
+	s.sortAggMu.Lock()
+	defer s.sortAggMu.Unlock()
+	cell := s.sortAggCellLocked(siteId, siteWorkSetId)
+	cell.dirty = true
+	cell.taskIds = append(cell.taskIds, workTask.GetID())
+	if cell.pluginPublicId == "" && workTask.PluginPublicID.Valid {
+		// 首个派发任务的插件身份即该集的寻址身份（同集声明只会来自同一插件）
+		cell.pluginPublicId = workTask.PluginPublicID.String
+		cell.pluginExtensionId = workTask.PluginExtensionID.String
+	}
+	if !cell.running && !cell.retryPending {
+		cell.running = true
+		go s.runSiteOrderCycle(cell)
+	}
+}
+
+// sortAggCellLocked 取（惰性建）聚合单元，须持 sortAggMu
+func (s *Service) sortAggCellLocked(siteId int64, siteWorkSetId string) *siteOrderAggCell {
+	if s.sortAggCells == nil {
+		s.sortAggCells = make(map[string]*siteOrderAggCell)
+	}
+	key := strconv.FormatInt(siteId, 10) + ":" + siteWorkSetId
+	cell, ok := s.sortAggCells[key]
+	if !ok {
+		cell = &siteOrderAggCell{siteId: siteId, siteWorkSetId: siteWorkSetId}
+		s.sortAggCells[key] = cell
+	}
+	return cell
+}
+
+// runSiteOrderCycle 聚合同步循环主体。一轮计一次 sort_enqueue/sort_done（probeSortTrack
+// 口径与基线一致，inflight 归零发 sort_drained——聚合后 per-event 语义按 probes.md 允许
+// 的方式适配为「每轮一个待办」）。收尾在锁内复查 dirty：聚合期间到达的变更触发尾随重跑，
+// 保证最后一次变更之后必有一轮后启动的同步（终态与逐次同步一致）
+func (s *Service) runSiteOrderCycle(cell *siteOrderAggCell) {
+	for {
+		s.sortAggMu.Lock()
+		taskId := int64(0)
+		if len(cell.taskIds) > 0 {
+			taskId = cell.taskIds[0]
+		}
+		cell.taskIds = nil
+		cell.dirty = false
+		s.sortAggMu.Unlock()
+
+		untrack := s.probeSortTrack("site_order", taskId)
+		err := s.runSiteOrderCycleOnce(cell)
+		if untrack != nil {
+			untrack()
+		}
+
+		s.sortAggMu.Lock()
+		if err == nil {
+			cell.retryLeft = 0 // 成功轮重置失败链预算
+			if cell.dirty {
+				s.sortAggMu.Unlock()
+				continue
+			}
+			cell.running = false
+			s.sortAggMu.Unlock()
+			return
+		}
+		// 本轮失败：快照已消费 dirty，此处恢复待办并释放 running（重派定时器到点后按
+		// dirty 重启循环）；有限重派，预算耗尽弃单——排序留待后续导入的 diff 补齐或下次
+		// 进程恢复扫描重建（恢复能力不劣于基线的失败即弃）
+		if cell.retryLeft <= 0 {
+			cell.retryLeft = siteOrderAggRetryCycles
+		} else {
+			cell.retryLeft--
+		}
+		cell.running = false
+		if cell.retryLeft == 0 {
+			cell.dirty = false
+			cell.taskIds = nil
+			s.sortAggMu.Unlock()
+			logger.Log.Warnf("原站序聚合同步重试耗尽弃单 site=%d siteWorkSetId=%s: %v", cell.siteId, cell.siteWorkSetId, err)
+			return
+		}
+		cell.dirty = true
+		cell.retryPending = true
+		s.sortAggMu.Unlock()
+		time.AfterFunc(siteOrderAggRetryDelay, func() {
+			s.sortAggRetryDispatch(cell)
+		})
+		return
+	}
+}
+
+// sortAggRetryDispatch 轮间重派定时器回调：仍有待办且无在途循环时重启同步循环
+func (s *Service) sortAggRetryDispatch(cell *siteOrderAggCell) {
+	s.sortAggMu.Lock()
+	cell.retryPending = false
+	launch := cell.dirty && !cell.running
+	if launch {
+		cell.running = true
+	}
+	s.sortAggMu.Unlock()
+	if launch {
+		go s.runSiteOrderCycle(cell)
+	}
+}
+
+// runSiteOrderCycleOnce 单轮同步：解析插件身份 → 拉全序 → diff 写回；轮内重试至多
+// siteOrderAggAttempts 次（尝试共享该轮 siteOrderSyncTimeout 预算）
+func (s *Service) runSiteOrderCycleOnce(cell *siteOrderAggCell) error {
+	ctx, cancel := context.WithTimeout(context.Background(), siteOrderSyncTimeout)
+	defer cancel()
+	// 插件寻址身份：导入派发的单元在 mark 时携带；恢复扫描的单元按站点从历史作品任务行解析
+	// （同一站点的作品集由同一插件提供）。无法解析时本轮收敛跳过，等该站下次导入以正确身份重建
+	if cell.pluginPublicId == "" {
+		ident, err := s.repo.GetSitePluginIdentity(ctx, cell.siteId)
+		if err != nil {
+			return fmt.Errorf("解析站点插件身份失败 site=%d: %w", cell.siteId, err)
+		}
+		if ident == nil || !ident.PluginPublicID.Valid {
+			logger.Log.Warnf("站点 %d 无插件身份可寻址，原站序同步跳过 siteWorkSetId=%s", cell.siteId, cell.siteWorkSetId)
+			return nil
+		}
+		cell.pluginPublicId = ident.PluginPublicID.String
+		if ident.PluginExtensionID.Valid {
+			cell.pluginExtensionId = ident.PluginExtensionID.String
+		}
+	}
+	var lastErr error
+	for attempt := 1; attempt <= siteOrderAggAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-time.After(siteOrderAggAttemptDelay):
+			}
+		}
+		entries, err := s.workSetOrderFetcher.QueryWorkSetOrder(ctx, cell.pluginPublicId, cell.pluginExtensionId, cell.siteId, cell.siteWorkSetId)
+		if err != nil {
+			lastErr = fmt.Errorf("拉取作品集原站序失败 siteWorkSetId=%s: %w", cell.siteWorkSetId, err)
+			continue
+		}
+		if len(entries) == 0 {
+			return nil // 插件不掌握该集全序：与基线一致不写，成员序保持原状
+		}
+		if _, err := s.applySiteSortOrdersDiff(ctx, cell.siteId, cell.siteWorkSetId, entries); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// applySiteSortOrdersDiff 候选核心：读本集成员现态，与插件全序 diff，仅写差异行（取代基线
+// applySiteSortOrders 的 21k 键分批映射 + 全树 CASE 写回）。返回写回行数。
+// 语义逐条对齐基线 applySiteSortOrders：仅本站活跃成员（仓储 join 过滤）、entries 未含的
+// 成员不写、重复 SiteWorkId 条目后值胜出（与基线 map 赋值一致）
+func (s *Service) applySiteSortOrdersDiff(ctx context.Context, siteId int64, siteWorkSetId string, entries []*sdkdto.WorkOrderEntry) (int, error) {
+	// 查询调用来源标识：随 ctx 传到仓储与 SQL 测点事件（与基线同一 caller 标）
+	ctx = probe.WithCaller(ctx, "work.applySiteSortOrders")
+	workSet, err := s.workSetWriter.GetBySiteAndSiteWorkSetID(ctx, siteId, siteWorkSetId)
+	if err != nil {
+		return 0, fmt.Errorf("查询作品集失败: %w", err)
+	}
+	if workSet == nil {
+		return 0, fmt.Errorf("查询作品集失败: 作品集不存在 siteWorkSetId=%s", siteWorkSetId)
+	}
+	members, err := s.reWorkWorkSetWriter.ListMemberSiteOrderState(ctx, siteId, workSet.GetID())
+	if err != nil {
+		return 0, fmt.Errorf("查询成员排序现态失败: %w", err)
+	}
+	target := make(map[string]int64, len(entries))
+	for _, e := range entries {
+		target[e.SiteWorkId] = e.SortOrder
+	}
+	diff := make(map[int64]int)
+	for _, m := range members {
+		if !m.SiteWorkID.Valid {
+			continue // 无站点身份键的成员不可能命中任何条目（与基线映射一致）
+		}
+		t, ok := target[m.SiteWorkID.String]
+		if !ok {
+			continue // 原站全序不含该成员（已移除/未声明）：与基线一致不写
+		}
+		if m.SiteSortOrder.Valid && int64(m.SiteSortOrder.Int64) == t {
+			continue // 现态已等于目标：零写放大（候选收益的主体）
+		}
+		diff[m.WorkID] = int(t)
+	}
+	if len(diff) == 0 {
+		return 0, nil
+	}
+	if err := s.reWorkWorkSetWriter.UpdateSiteSortOrdersChangedOnly(ctx, workSet.GetID(), diff); err != nil {
+		return 0, fmt.Errorf("写回原站序差异行失败: %w", err)
+	}
+	return len(diff), nil
+}
+
+// recoverPendingSiteOrders 库态恢复扫描（一次性，失败下次派发重试）：枚举存在原站序缺失
+// 成员的 (站点, 作品集) 对并全部置 dirty——重启丢窗后的聚合待办从库态重建，无需持久化队列。
+// 插件不掌握的集合空转一轮即收敛，不产生写放大；无插件身份的集合按站点解析，解析失败跳过
+func (s *Service) recoverPendingSiteOrders() {
+	s.sortAggMu.Lock()
+	if s.sortAggSwept {
+		s.sortAggMu.Unlock()
+		return
+	}
+	s.sortAggSwept = true // 先置位防并发派发重复扫描；失败在下方复位
+	s.sortAggMu.Unlock()
+
+	pairs, err := s.reWorkWorkSetWriter.ListWorkSetsWithMissingSiteOrder(context.Background())
+	if err != nil {
+		s.sortAggMu.Lock()
+		s.sortAggSwept = false
+		s.sortAggMu.Unlock()
+		logger.Log.Warnf("原站序恢复扫描失败（下次导入派发重试）: %v", err)
+		return
+	}
+	for _, p := range pairs {
+		s.sortAggMu.Lock()
+		cell := s.sortAggCellLocked(p.SiteID, p.SiteWorkSetID)
+		// 该集已有同步在途/待办（running/dirty/retryPending）时跳过：其现态 diff 读会一并
+		// 补齐缺失序成员，重复入队只会多出空转尾随轮
+		if !cell.running && !cell.dirty && !cell.retryPending {
+			cell.dirty = true
+			cell.taskIds = append(cell.taskIds, 0) // 恢复扫描来源：task_id=0（probe 对账时区分）
+			cell.running = true
+			go s.runSiteOrderCycle(cell)
+		}
+		s.sortAggMu.Unlock()
+	}
+	if len(pairs) > 0 {
+		logger.Log.Infof("原站序恢复扫描完成，重建 %d 个作品集的排序同步待办", len(pairs))
+	}
+}
+
+// sortAggWaitIdle 等待聚合同步静默（无在途循环、无待处理变更、无重派定时器）——
+// 测试确定性收口用，生产代码不得调用；超时返回 false
+func (s *Service) sortAggWaitIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.sortAggMu.Lock()
+		quiet := true
+		for _, c := range s.sortAggCells {
+			if c.running || c.dirty || c.retryPending {
+				quiet = false
+				break
+			}
+		}
+		s.sortAggMu.Unlock()
+		if quiet {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // syncWorkSetRelations 作品入库后异步拉取其所属各 workSet 的父集关系，建立层级 + 写 site_sort_order（事务外、带超时）

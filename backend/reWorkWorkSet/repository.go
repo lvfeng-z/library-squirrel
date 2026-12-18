@@ -244,3 +244,59 @@ func (r *ReWorkWorkSetRepository) MaxSortOrderByWorkSetId(ctx context.Context, w
 	}
 	return 0, nil
 }
+
+// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG=1；门控关闭时以下方法不被调用，基线路径零改动） ==========
+
+// ListMemberSiteOrderState 读取作品集成员的排序现态投影行（原站序 diff 同步的读取基线，
+// 取代基线 applySiteSortOrders 的 21k 键分批映射）：成员关联行 JOIN 作品行取站点身份键，
+// work 侧按 site_id 与软删过滤——与 ListBySiteAndSiteWorkIDs 的「同站匹配 + 活跃行」语义
+// 逐条对齐（跨站挂联成员与软删作品成员天然排除，不进入 diff）
+func (r *ReWorkWorkSetRepository) ListMemberSiteOrderState(ctx context.Context, siteId, workSetId int64) ([]*domain.WorkSetMemberSiteOrderState, error) {
+	var rows []*domain.WorkSetMemberSiteOrderState
+	err := r.dbFromCtx(ctx).
+		WithContext(ctx).
+		Table("re_work_work_set AS r").
+		Select("r.work_id AS work_id, w.site_work_id AS site_work_id, r.site_sort_order AS site_sort_order").
+		Joins("JOIN work AS w ON w.id = r.work_id AND w.site_id = ? AND w.deleted_at = 0", siteId).
+		Where("r.work_set_id = ?", workSetId).
+		Scan(&rows).Error
+	return rows, err
+}
+
+// UpdateSiteSortOrdersChangedOnly 仅更新现态与目标不一致的成员行（原站序聚合 diff 的定向
+// 写回）：SQL 层再加变更守卫——并发/重复同步下已被写到目标值的行不再产生写放大（WAL/慢日志
+// 面与基线全树 CASE 写回的差异来源）。写到的行刷新 update_time，未达行完全不动
+func (r *ReWorkWorkSetRepository) UpdateSiteSortOrdersChangedOnly(ctx context.Context, workSetId int64, sortOrders map[int64]int) error {
+	if len(sortOrders) == 0 {
+		return nil
+	}
+	return r.dbFromCtx(ctx).
+		WithContext(ctx).
+		Model(new(domain.ReWorkWorkSet)).
+		Where("work_set_id = ?", workSetId).
+		Where("work_id IN ?", getMapKeys(sortOrders)).
+		// 变更守卫自包一层括号：OR 优先级不得外溢到与 work_set_id/work_id 条件的 AND 连接
+		Where("(site_sort_order IS NULL OR site_sort_order <> " + buildCaseExpression(sortOrders) + ")").
+		Updates(map[string]any{
+			"site_sort_order": gorm.Expr(buildCaseExpression(sortOrders)),
+			"update_time":     util.GetCurrentTimestamp(),
+		}).Error
+}
+
+// ListWorkSetsWithMissingSiteOrder 枚举存在原站序缺失成员的 (站点, 作品集) 对（重启后
+// 排序待办的库态重建入口，无需持久化队列）：只计本站活跃作品成员（跨站挂联成员的 NULL
+// 属不可填充终态、软删作品成员不可达，均不产生待办），work_set 侧限定未删集——
+// 无法寻址的集不进待办（免重试风暴）。site_sort_order 有索引（idx_re_work_work_set_site_sort_order），
+// NULL 扫描走索引
+func (r *ReWorkWorkSetRepository) ListWorkSetsWithMissingSiteOrder(ctx context.Context) ([]*domain.WorkSetMissingSiteOrderPair, error) {
+	var pairs []*domain.WorkSetMissingSiteOrderPair
+	err := r.dbFromCtx(ctx).
+		WithContext(ctx).
+		Table("re_work_work_set AS r").
+		Select("DISTINCT ws.site_id AS site_id, ws.site_work_set_id AS site_work_set_id").
+		Joins("JOIN work_set AS ws ON ws.id = r.work_set_id AND ws.deleted_at = 0").
+		Joins("JOIN work AS w ON w.id = r.work_id AND w.site_id = ws.site_id AND w.deleted_at = 0").
+		Where("r.site_sort_order IS NULL").
+		Scan(&pairs).Error
+	return pairs, err
+}

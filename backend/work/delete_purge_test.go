@@ -107,6 +107,15 @@ func (purgeReWorkWorkSetWriter) SaveBatchOnConflict(ctx context.Context, rels []
 func (purgeReWorkWorkSetWriter) UpdateSiteSortOrders(ctx context.Context, workSetId int64, sortOrders map[int64]int) error {
 	return nil
 }
+func (purgeReWorkWorkSetWriter) ListMemberSiteOrderState(ctx context.Context, siteId, workSetId int64) ([]*domain.WorkSetMemberSiteOrderState, error) {
+	return nil, nil
+}
+func (purgeReWorkWorkSetWriter) UpdateSiteSortOrdersChangedOnly(ctx context.Context, workSetId int64, sortOrders map[int64]int) error {
+	return nil
+}
+func (purgeReWorkWorkSetWriter) ListWorkSetsWithMissingSiteOrder(ctx context.Context) ([]*domain.WorkSetMissingSiteOrderPair, error) {
+	return nil, nil
+}
 func (purgeReWorkWorkSetWriter) MaxSortOrderByWorkSetId(ctx context.Context, workSetId int64) (int64, error) {
 	return 0, nil
 }

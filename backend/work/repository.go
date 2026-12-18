@@ -2,6 +2,8 @@ package work
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/library-squirrel/backend/base/model"
@@ -109,6 +111,32 @@ func (r *WorkRepository) ListDeletedBefore(ctx context.Context, expireBefore int
 		},
 		IncludeDeleted: true,
 	})
+}
+
+// SitePluginIdentity 站点的插件寻址身份（历史作品任务行携带的 plugin_public_id/plugin_extension_id；
+// 原站序聚合同步候选的恢复扫描按站点重建待办时寻址插件用——同一站点的作品集由同一插件提供）
+type SitePluginIdentity struct {
+	PluginPublicID    sql.NullString `gorm:"column:plugin_public_id"`
+	PluginExtensionID sql.NullString `gorm:"column:plugin_extension_id"`
+}
+
+// GetSitePluginIdentity 取该站点任一历史作品任务行的插件身份。无携带身份的历史任务行
+// 返回 nil,nil（非错误——恢复扫描的对应集合本轮收敛跳过，等该站下次导入以正确身份重建）
+func (r *WorkRepository) GetSitePluginIdentity(ctx context.Context, siteId int64) (*SitePluginIdentity, error) {
+	var row SitePluginIdentity
+	err := r.GORM().
+		WithContext(ctx).
+		Table("work_task").
+		Select("plugin_public_id", "plugin_extension_id").
+		Where("site_id = ? AND plugin_public_id IS NOT NULL AND plugin_public_id != ''", siteId).
+		First(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
 }
 
 // batchSizeOfSiteWorkQuery 批量查重每批的 (site_id, site_work_id) 对数量上限
