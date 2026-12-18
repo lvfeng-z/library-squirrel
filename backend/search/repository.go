@@ -11,6 +11,7 @@ import (
 
 	dto2 "github.com/library-squirrel/backend/base/model/dto"
 	entity2 "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/database"
 
 	"gorm.io/gorm"
 )
@@ -23,6 +24,16 @@ type SearchRepository struct {
 // NewRepository 创建搜索仓储
 func NewRepository(db *gorm.DB) *SearchRepository {
 	return &SearchRepository{db: db}
+}
+
+// readDb 只读路由（连接池读写分流候选）：ctx 带事务时原样返回事务 DB——事务内读
+// 保持读己之写，绝不改道只读池；无事务且分流启用（LIBSQ_POOL_RW=1）时改道只读池
+// 承接页面查询；分流关闭时回退 r.db 原调用面（行为与基线一致）。
+// 本仓储仅分配清单内的页面查询方法走此路由；TTL 圈定与复原置换链的决策读
+// （ListRecycleStoreIdsDeletedBefore / GetRecycleStoreMount / GetAliveStoreIdByKey）
+// 固定走 r.db 写池，不参与分流（design.md 排除清单）
+func (r *SearchRepository) readDb(ctx context.Context) *gorm.DB {
+	return database.ReadDBFromContext(ctx, r.db)
 }
 
 // QuerySearchConditionPage 查询搜索条件分页
@@ -124,7 +135,7 @@ func (r *SearchRepository) QuerySearchConditionPage(ctx context.Context, page, p
 	// 计算总数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM (SELECT * FROM (%s)) AS total", unionStatement)
-	err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error
+	err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -133,7 +144,7 @@ func (r *SearchRepository) QuerySearchConditionPage(ctx context.Context, page, p
 	offset := (page - 1) * pageSize
 	query := fmt.Sprintf("SELECT value, label, extraData FROM (%s ORDER BY lastUse DESC LIMIT %d OFFSET %d)", unionStatement, pageSize, offset)
 
-	rows, err := r.db.WithContext(ctx).Raw(query, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -206,7 +217,7 @@ func (r *SearchRepository) QueryWorkIdPage(ctx context.Context, page, pageSize i
 	// 计算总数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(DISTINCT t1.id) FROM work t1 %s", whereClause)
-	if err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -221,7 +232,7 @@ func (r *SearchRepository) QueryWorkIdPage(ctx context.Context, page, pageSize i
 	`, whereClause, pageSize, offset)
 
 	var ids []int64
-	if err := r.db.WithContext(ctx).Raw(query, params...).Scan(&ids).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Scan(&ids).Error; err != nil {
 		return nil, 0, err
 	}
 	return ids, total, nil
@@ -432,7 +443,7 @@ func (r *SearchRepository) QueryWorkSetPageByConditions(ctx context.Context, pag
 	// 计算总数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM work_set %s", whereClause)
-	if err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -447,7 +458,7 @@ func (r *SearchRepository) QueryWorkSetPageByConditions(ctx context.Context, pag
 		whereClause + " " +
 		"ORDER BY work_set.update_time DESC " +
 		fmt.Sprintf("LIMIT %d OFFSET %d", pageSize, offset)
-	rows, err := r.db.WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -542,7 +553,7 @@ func (r *SearchRepository) QueryRecycleStorePage(ctx context.Context, page, page
 	// 计数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM persistent_store ps %s", whereClause)
-	if err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -555,7 +566,7 @@ func (r *SearchRepository) QueryRecycleStorePage(ctx context.Context, page, page
 		LIMIT %d OFFSET %d
 	`, whereClause, orderBy, pageSize, offset)
 
-	rows, err := r.db.WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -636,7 +647,7 @@ func (r *SearchRepository) queryStoreMountContext(ctx context.Context, storeIds 
 		LEFT JOIN site s ON w.site_id = s.id
 		WHERE rs.store_id IN (%s)
 	`, strings.Join(placeholders, ","))
-	rows, err := r.db.WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
 	if err != nil {
 		return result
 	}
@@ -745,7 +756,7 @@ func (r *SearchRepository) QueryRecycleWorkSetPage(ctx context.Context, page, pa
 	// 计数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM work_set ws %s", whereClause)
-	if err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -764,7 +775,7 @@ func (r *SearchRepository) QueryRecycleWorkSetPage(ctx context.Context, page, pa
 		LIMIT %d OFFSET %d
 	`, whereClause, orderBy, pageSize, offset)
 
-	rows, err := r.db.WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -824,7 +835,7 @@ func (r *SearchRepository) QueryRecycleWorkPage(ctx context.Context, page, pageS
 	// 计算总数
 	var total int64
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM work t1 %s", whereClause)
-	if err := r.db.WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(countQuery, params...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -854,7 +865,7 @@ func (r *SearchRepository) QueryRecycleWorkPage(ctx context.Context, page, pageS
 		LIMIT %d OFFSET %d
 	`, whereClause, orderBy, pageSize, offset)
 
-	rows, err := r.db.WithContext(ctx).Raw(query, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}

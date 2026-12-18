@@ -17,46 +17,92 @@ import (
 	"github.com/library-squirrel/backend/base/probe"
 )
 
-// probeStatsSource 连接池统计源：Init 启用测点时装入 *sql.DB，包装层每次进入
-// 驱动操作前读取统计增量。原子指针承载——Init 先于任何业务查询写入，读侧无阻塞
+// probeStatsSource 连接池统计源：Init 启用测点时装入写池 *sql.DB，包装层每次进入
+// 驱动操作前读取统计增量。原子指针承载——Init 先于任何业务查询写入，读侧无阻塞。
+// 分流启用时另装只读池源（probeReadStatsSource），两池分别输出 db_pool_stats
 var probeStatsSource atomic.Pointer[sql.DB]
+
+// probeReadStatsSource 只读池统计源：分流启用且测点开启时由 Init 装入；nil=分流关闭
+var probeReadStatsSource atomic.Pointer[sql.DB]
+
+// probeSplitOn 分流标注开关：Init 装入只读池统计源时置位——写池事件带 pool:"w"，
+// 只读池事件带 pool:"r"；关闭时（分流未启用）不置位且读池源为 nil，事件形态与
+// 既有基线（5972d5cb）逐字段一致
+var probeSplitOn atomic.Bool
+
+// 物理池标识（分流启用时进入 db_pool_stats/db_conn_open/sql_exec/tx_* 事件）
+const (
+	poolWrite = "w"
+	poolRead  = "r"
+)
 
 var (
 	probeLastWaitCount atomic.Int64 // 上次快照的累计排队次数（差分出增量）
 	probeLastWaitNanos atomic.Int64 // 上次快照的累计排队时长（纳秒，差分出增量）
+
+	probeLastRoWaitCount atomic.Int64 // 只读池同口径增量锚点（分流启用时使用）
+	probeLastRoWaitNanos atomic.Int64
 )
 
-// probeSetStatsSource 装入连接池统计源（Init 在测点启用时调用一次）
+// probeSetStatsSource 装入写池连接池统计源（Init 在测点启用时调用一次）
 func probeSetStatsSource(db *sql.DB) {
 	probeStatsSource.Store(db)
 }
 
-// probeEmitPoolStats 输出自上一次驱动操作以来的连接池排队增量。WaitDuration 是
-// database/sql 层全部取连接等待的权威累计（含 MaxOpenConns(1) 下所有并发排队方），
-// 单语句的排队段由 sql_trace 与 sql_exec 事件的耗时差推导，本事件供窗口级归因
+// probeSetReadStatsSource 装入只读池统计源并置位分流标注（Init 分流启用时调用一次）
+func probeSetReadStatsSource(db *sql.DB) {
+	probeReadStatsSource.Store(db)
+	probeSplitOn.Store(true)
+}
+
+// probeEmitPoolStats 输出自上一次驱动操作以来各物理池的连接池排队增量。WaitDuration
+// 是 database/sql 层全部取连接等待的权威累计（含 MaxOpenConns(1) 下所有并发排队方），
+// 单语句的排队段由 sql_trace 与 sql_exec 事件的耗时差推导，本事件供窗口级归因；
+// 分流启用时写池/只读池各输出一条（分别带 pool:"w"/pool:"r"），等待与执行时间按池
+// 独立可归因（方案 :110 口径）
 func probeEmitPoolStats() {
-	db := probeStatsSource.Load()
-	if db == nil || !probe.On() {
+	if !probe.On() {
 		return
 	}
+	if db := probeStatsSource.Load(); db != nil {
+		label := ""
+		if probeSplitOn.Load() {
+			label = poolWrite
+		}
+		probeEmitPoolStatsFor(db, label, &probeLastWaitCount, &probeLastWaitNanos)
+	}
+	if db := probeReadStatsSource.Load(); db != nil {
+		probeEmitPoolStatsFor(db, poolRead, &probeLastRoWaitCount, &probeLastRoWaitNanos)
+	}
+}
+
+// probeEmitPoolStatsFor 单池排队增量输出：poolLabel 非空时附 pool 字段（分流关闭时
+// 写池事件无该字段，保持既有证据可比性）
+func probeEmitPoolStatsFor(db *sql.DB, poolLabel string, lastCount, lastNanos *atomic.Int64) {
 	st := db.Stats()
 	wcTotal := int64(st.WaitCount)
 	wdTotal := int64(st.WaitDuration)
 	fields := map[string]any{
-		"wait_count_delta": wcTotal - probeLastWaitCount.Swap(wcTotal),
-		"wait_ms_delta":    probe.Ms(time.Duration(wdTotal - probeLastWaitNanos.Swap(wdTotal))),
+		"wait_count_delta": wcTotal - lastCount.Swap(wcTotal),
+		"wait_ms_delta":    probe.Ms(time.Duration(wdTotal - lastNanos.Swap(wdTotal))),
 		"wait_count_total": wcTotal,
 		"wait_ms_total":    probe.Ms(time.Duration(wdTotal)),
 		"open":             st.OpenConnections,
 		"in_use":           st.InUse,
 		"idle":             st.Idle,
 	}
+	if poolLabel != "" {
+		fields["pool"] = poolLabel
+	}
 	probe.Emit("db_pool_stats", fields)
 }
 
-// probeDriver 包装默认 SQLite 驱动：Open 时计时并按需挂接包装连接
+// probeDriver 包装默认 SQLite 驱动：Open 时计时并按需挂接包装连接。pool 为物理池
+// 标识（分流启用时写池 "w"/只读池 "r"，随 db_conn_open/sql_exec/tx_* 事件输出）；
+// 空串=分流关闭，不输出 pool 字段（事件形态与既有基线一致）
 type probeDriver struct {
 	inner driver.Driver
+	pool  string
 }
 
 // Open 建立物理连接（含连接钩子），计时输出 db_conn_open 并返回包装连接。
@@ -67,6 +113,9 @@ func (d *probeDriver) Open(dsn string) (driver.Conn, error) {
 	start := time.Now()
 	conn, err := d.inner.Open(dsn)
 	fields := map[string]any{"conn": probe.NextConnSeq(), "err": err != nil, "dur_ms": probe.Ms(time.Since(start))}
+	if d.pool != "" {
+		fields["pool"] = d.pool
+	}
 	if err != nil {
 		fields["err_msg"] = err.Error()
 	}
@@ -74,7 +123,7 @@ func (d *probeDriver) Open(dsn string) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &probeConn{Conn: conn, seq: fields["conn"].(int64)}, nil
+	return &probeConn{Conn: conn, seq: fields["conn"].(int64), pool: d.pool}, nil
 }
 
 // probeConn 包装物理连接：显式透传 database/sql 会按接口断言的全部能力
@@ -82,6 +131,7 @@ func (d *probeDriver) Open(dsn string) (driver.Conn, error) {
 type probeConn struct {
 	driver.Conn // Prepare/Close 等基础方法随内嵌接口透传（无观测必要）
 	seq         int64
+	pool        string // 非空时随 sql_exec/tx_* 事件输出物理池标识
 }
 
 var (
@@ -112,6 +162,9 @@ func (c *probeConn) ExecContext(ctx context.Context, query string, args []driver
 		"err":    err != nil,
 		"sql":    probe.Snip(query, 200),
 	}
+	if c.pool != "" {
+		fields["pool"] = c.pool
+	}
 	if err != nil {
 		fields["err_msg"] = err.Error()
 	} else if res != nil {
@@ -133,6 +186,9 @@ func (c *probeConn) QueryContext(ctx context.Context, query string, args []drive
 		"dur_ms": probe.Ms(time.Since(start)),
 		"err":    err != nil,
 		"sql":    probe.Snip(query, 200),
+	}
+	if c.pool != "" {
+		fields["pool"] = c.pool
 	}
 	if err != nil {
 		fields["err_msg"] = err.Error()
@@ -232,6 +288,9 @@ func (c *probeConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.
 		tx, err = c.Conn.Begin()
 	}
 	fields := map[string]any{"conn": c.seq, "err": err != nil, "dur_ms": probe.Ms(time.Since(start))}
+	if c.pool != "" {
+		fields["pool"] = c.pool
+	}
 	if err != nil {
 		fields["err_msg"] = err.Error()
 	}
@@ -239,13 +298,14 @@ func (c *probeConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.
 	if err != nil {
 		return nil, err
 	}
-	return &probeTx{inner: tx, conn: c.seq, start: time.Now()}, nil
+	return &probeTx{inner: tx, conn: c.seq, pool: c.pool, start: time.Now()}, nil
 }
 
 // probeTx 事务句柄包装：Commit/Rollback 收口输出占用时长（自 BEGIN 成功起算）
 type probeTx struct {
 	inner driver.Tx
 	conn  int64
+	pool  string // 非空时随 tx_end 事件输出物理池标识
 	start time.Time
 }
 
@@ -269,6 +329,9 @@ func txEndFields(t *probeTx, commit bool, err error) map[string]any {
 		"commit": commit,
 		"dur_ms": probe.Ms(time.Since(t.start)),
 		"err":    err != nil,
+	}
+	if t.pool != "" {
+		fields["pool"] = t.pool
 	}
 	if err != nil {
 		fields["err_msg"] = err.Error()
