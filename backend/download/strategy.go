@@ -10,6 +10,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/dto"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/taskManager"
 
 	sdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
@@ -36,14 +37,22 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 	if task != nil {
 		taskId = task.GetID()
 	}
+	// 测点：单任务执行面全程分段（outcome 区分续传/全新组合/领域行缺失各路径）
+	probeOutcome := "combo"
+	probeSpan := probe.Start("task_exec", nil)
+	if probeSpan != nil {
+		defer func() { probeSpan.End(map[string]any{"task_id": taskId, "outcome": probeOutcome}) }()
+	}
 	wt, err := s.deps.WorkTasks.GetById(handle.RunCtx(), taskId)
 	if err != nil || wt == nil {
 		// 领域行缺失（建树链异常窗口遗留）：按领域数据缺失显式失败
+		probeOutcome = "fail_no_domain_row"
 		handle.Fail("任务缺少作品领域数据")
 		return
 	}
 	exec, execErr := s.deps.PluginExecFactory.Executor(wt.PluginPublicID.String)
 	if execErr != nil {
+		probeOutcome = "fail_no_executor"
 		handle.Fail(fmt.Sprintf("获取插件执行器失败: %v", execErr))
 		return
 	}
@@ -51,6 +60,7 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 	sess.pluginExec = exec
 	sess.mode = runModeFromTask(wt)
 	if handle.ResumeRequested() && sess.stagingHasFiles() {
+		probeOutcome = "resume"
 		sess.resumeFromPersistedState()
 		return
 	}

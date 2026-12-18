@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	pkglogger "github.com/library-squirrel/backend/base/logger"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/base/tempdir"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/sqlite"
@@ -25,9 +26,17 @@ var (
 // 临时存储设置
 const sqliteMemoryTempDriverName = "sqlite3-memory-temp"
 
+// probeDriverName 诊断测点包装驱动注册名：LIBSQ_PROBE_DIR 门控启用时由 Init 选用，
+// 逐语句/事务/连接事件经包装层输出；未启用时业务路径不经此驱动
+const probeDriverName = "sqlite3-probe-instrumented"
+
 func init() {
 	sql.Register(sqliteMemoryTempDriverName, &sqlite3.SQLiteDriver{
 		ConnectHook: applyMemoryTempStore,
+	})
+	// 测点包装驱动：内层与默认注册同构（同一连接钩子），仅在启用时被选用
+	sql.Register(probeDriverName, &probeDriver{
+		inner: &sqlite3.SQLiteDriver{ConnectHook: applyMemoryTempStore},
 	})
 }
 
@@ -83,10 +92,15 @@ func Init(path string) error {
 
 	var err error
 	once.Do(func() {
-		// 打开 SQLite 连接（驱动换成挂了临时存储连接钩子的自定义注册名，经
-		// sqlite.Config.Conn 注入 GORM）。
+		// 打开 SQLite 连接。驱动名按测点门控选择：默认走挂临时存储连接钩子的
+		// 原注册名（行为与未加测点时逐字节一致）；启用时走包装驱动（同钩子 +
+		// 逐语句/事务/连接观测），经 sqlite.Config.Conn 注入 GORM。
 		// _foreign_keys=on：外键强制执行（SQLite 按连接生效，单连接一处覆盖全部操作）
-		sqlDB, openErr := sql.Open(sqliteMemoryTempDriverName, path+"?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=on")
+		driverName := sqliteMemoryTempDriverName
+		if probe.On() {
+			driverName = probeDriverName
+		}
+		sqlDB, openErr := sql.Open(driverName, path+"?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=on")
 		if openErr != nil {
 			err = fmt.Errorf("failed to open database: %w", openErr)
 			return
@@ -103,6 +117,17 @@ func Init(path string) error {
 		// 设置连接池参数
 		sqlDB.SetMaxOpenConns(1) // SQLite 单文件数据库仅支持单写者，MaxOpenConns=1 让 Go 连接池做排队
 		sqlDB.SetMaxIdleConns(1)
+
+		// 测点启用时装入连接池统计源并记录初始化事件（连接等待段的权威口径来自
+		// database/sql 的 WaitCount/WaitDuration 累计；记录的是池参数观测值，非配置）
+		if probe.On() {
+			probeSetStatsSource(sqlDB)
+			probe.Emit("db_init", map[string]any{
+				"db_path":        path,
+				"driver":         driverName,
+				"max_open_conns": 1,
+			})
+		}
 
 		// 启动读回验证：首条物理连接在 gorm.Open 内建出（连接钩子已逐连接验证并
 		// fail-fast），此处经连接池整体读回一次，把临时存储的生效状态写进启动日志

@@ -2,9 +2,11 @@ package work
 
 import (
 	"context"
+	"strings"
 
 	"github.com/library-squirrel/backend/base/model"
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/database"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -110,35 +112,86 @@ func (r *WorkRepository) ListDeletedBefore(ctx context.Context, expireBefore int
 }
 
 // batchSizeOfSiteWorkQuery 批量查重每批的 (site_id, site_work_id) 对数量上限
-// 控制单条 SQL 的 OR 子句数与绑定参数数，避免 SQLite 规划器对超大 OR 查询的组合爆炸
+// 控制单条 SQL 的键数与绑定参数数，避免超大批查询的规划与绑定开销；批内 WHERE 形态见 ListBySiteAndSiteWorkIDs
 const batchSizeOfSiteWorkQuery = 200
 
 // ListBySiteAndSiteWorkIDs 批量根据站点和站点作品ID查询
 // siteIds[i] 与 siteWorkIds[i] 一一对应
-// 按 batchSizeOfSiteWorkQuery 分批查询并合并结果，避免单条超大 OR 查询导致 SQLite 规划器卡死
+// 按 batchSizeOfSiteWorkQuery 分批查询并合并结果；批内 WHERE 由逐对 OR 改写为按站点
+// 分组的等值 IN（site_id = ? AND site_work_id IN (...)，跨站批分支间 OR 连接，见
+// siteWorkBatchCond）——行集与行多重性和原逐对 OR 逐字节等价（WHERE 逐行求值，重复
+// 请求键、跨站同键各只命中一次；软删过滤仍由同一 scope 附加 deleted_at = 0），且等值
+// 前缀可复用复合部分唯一身份索引 idx_work_site_site_work_active，查询成本与活跃库
+// 规模解耦。等价元组 IN 形态 (site_id, site_work_id) IN ((?,?)…) 在应用同版本驱动上
+// 实测不命中该索引（走 idx_work_deleted_at + LIST SUBQUERY + Bloom 过滤），故不采用
+// （阶段2候选证据：runs/20261217-大批量任务执行吞吐/stage2-candidate/）。
+// 测点启用时逐批发 dup_batch、汇总发 dup_query（每批尺寸、来源标识、分段耗时）
 func (r *WorkRepository) ListBySiteAndSiteWorkIDs(ctx context.Context, siteIds []int64, siteWorkIds []string) ([]*domain.Work, error) {
 	if len(siteIds) == 0 {
 		return []*domain.Work{}, nil
 	}
+	caller := probe.CallerOf(ctx)
+	span := probe.Start("dup_query", map[string]any{"caller": caller, "pairs": len(siteIds)})
+	batches := 0
 	var all []*domain.Work
 	for start := 0; start < len(siteIds); start += batchSizeOfSiteWorkQuery {
 		end := min(start+batchSizeOfSiteWorkQuery, len(siteIds))
-		conds := make([]clause.Expression, 0, end-start)
-		for i := start; i < end; i++ {
-			conds = append(conds, clause.And(
-				clause.Eq{Column: "site_id", Value: siteIds[i]},
-				clause.Eq{Column: "site_work_id", Value: siteWorkIds[i]},
-			))
-		}
+		condSQL, vars := siteWorkBatchCond(siteIds[start:end], siteWorkIds[start:end])
+		batches++
+		batchSpan := probe.Start("dup_batch", map[string]any{
+			"caller": caller, "batch_index": batches, "batch_size": end - start,
+		})
 		batch, err := r.List(ctx, &database.QueryOption{
-			Conditions: []clause.Expression{clause.Or(conds...)},
+			Conditions: []clause.Expression{clause.Expr{SQL: condSQL, Vars: vars}},
 		})
 		if err != nil {
+			batchSpan.End(map[string]any{"err": true, "err_msg": err.Error()})
+			span.End(map[string]any{"err": true, "batches": batches})
 			return nil, err
 		}
+		batchSpan.End(map[string]any{"returned": len(batch)})
 		all = append(all, batch...)
 	}
+	span.End(map[string]any{"batches": batches, "returned": len(all)})
 	return all, nil
+}
+
+// siteWorkBatchCond 把一批 (site_id, site_work_id) 对构造成按站点分组的等值 IN 条件
+// （SQL 片段 + 顺序绑定的参数）：同站键合并为一条 site_id = ? AND site_work_id IN (...)，
+// 站点按批内首现顺序排布，跨站分支之间 OR 连接，多站时整段再包一层括号——保证与软删
+// 过滤条件 AND 连接时的括号优先级由本函数自身决定、不依赖 GORM 对含 OR 文本的重包裹。
+// 与逐对 OR 的行集与行多重性等价：WHERE 对每行求值，任一分支命中即返回该行一次
+func siteWorkBatchCond(siteIds []int64, siteWorkIds []string) (string, []any) {
+	order := make([]int64, 0, len(siteIds))           // 站点首现顺序
+	grouped := make(map[int64][]string, len(siteIds)) // 站点 → 该站键（保持对序）
+	for i, sid := range siteIds {
+		if _, seen := grouped[sid]; !seen {
+			order = append(order, sid)
+		}
+		grouped[sid] = append(grouped[sid], siteWorkIds[i])
+	}
+	vars := make([]any, 0, len(siteIds)+len(order))
+	var b strings.Builder
+	for gi, sid := range order {
+		if gi > 0 {
+			b.WriteString(" OR ")
+		}
+		b.WriteString("(site_id = ? AND site_work_id IN (")
+		vars = append(vars, sid)
+		for j, wid := range grouped[sid] {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			vars = append(vars, wid)
+		}
+		b.WriteString("))")
+	}
+	cond := b.String()
+	if len(order) > 1 {
+		cond = "(" + cond + ")"
+	}
+	return cond, vars
 }
 
 // WorkQueryFilter 作品过滤查询条件（名称/作者名/标签名/时间范围的过滤语义单一落点；

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/library-squirrel/backend/base/constant"
@@ -12,6 +13,7 @@ import (
 	"github.com/library-squirrel/backend/base/model"
 	dto2 "github.com/library-squirrel/backend/base/model/dto"
 	entity2 "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	querypkg "github.com/library-squirrel/backend/base/query"
 	"github.com/library-squirrel/backend/database"
 	pkgerr "github.com/library-squirrel/backend/error"
@@ -425,6 +427,10 @@ type Service struct {
 
 	// 封面引用清理（彻底删除链首步，workSet 仓储实现）
 	coverReferenceClearer CoverReferenceClearer
+
+	// 排序后台收尾测点的在途计数（LIBSQ_PROBE_DIR 门控启用时经 probeSortTrack 维护，
+	// 供基线轮次量化「排序待办从入队到归零」；纯观测值，不参与任何业务分支）
+	sortInflightProbe atomic.Int64
 }
 
 // NewService 创建作品服务
@@ -1137,6 +1143,26 @@ var (
 // siteOrderSyncTimeout 原站序拉取超时（网络调用，须事务外异步）
 const siteOrderSyncTimeout = 30 * time.Second
 
+// probeSortTrack 排序后台收尾测点：登记一条在途排序收尾（作品集排序待办入队），返回
+// 注销函数——收尾完成/失败/panic 均经调用方 defer 注销，计数归零发 sort_drained，
+// 供基线轮次量化「排序待办从入队到归零」。probe 未启用返回 nil、零开销
+func (s *Service) probeSortTrack(kind string, taskId int64) func() {
+	if !probe.On() {
+		return nil
+	}
+	n := s.sortInflightProbe.Add(1)
+	probe.Emit("sort_enqueue", map[string]any{"kind": kind, "task_id": taskId, "inflight": n})
+	start := time.Now()
+	return func() {
+		n := s.sortInflightProbe.Add(-1)
+		fields := map[string]any{"kind": kind, "task_id": taskId, "dur_ms": probe.Ms(time.Since(start)), "inflight": n}
+		probe.Emit("sort_done", fields)
+		if n == 0 {
+			probe.Emit("sort_drained", map[string]any{"kind": kind})
+		}
+	}
+}
+
 // SaveWorkInfo 保存作品及全部周边数据，返回作品内部 DB ID。
 // 任务领域字段（站点归属/插件身份）在作品任务领域行 workTask
 func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) (int64, error) {
@@ -1162,6 +1188,10 @@ func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask
 
 // syncSiteSortOrders 作品入库后异步拉取其所属各 workSet 的原站全序，映射并写 site_sort_order（事务外、带超时）
 func (s *Service) syncSiteSortOrders(workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) {
+	untrack := s.probeSortTrack("site_order", workTask.GetID())
+	if untrack != nil {
+		defer untrack()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), siteOrderSyncTimeout)
 	defer cancel()
 	siteId := workTask.SiteID.Int64
@@ -1185,6 +1215,8 @@ func (s *Service) syncSiteSortOrders(workTask *entity2.WorkTask, workResp *sdkdt
 
 // applySiteSortOrders 映射 siteWorkId→work.id，写该 workSet 的 site_sort_order（仅本站已入库成员）
 func (s *Service) applySiteSortOrders(ctx context.Context, siteId int64, siteWorkSetId string, entries []*sdkdto.WorkOrderEntry) error {
+	// 查询调用来源标识：随 ctx 传到仓储与 SQL 测点事件，标注本批查询的发起路径
+	ctx = probe.WithCaller(ctx, "work.applySiteSortOrders")
 	workSet, err := s.workSetWriter.GetBySiteAndSiteWorkSetID(ctx, siteId, siteWorkSetId)
 	if err != nil {
 		return fmt.Errorf("查询作品集失败: %w", err)
@@ -1222,6 +1254,10 @@ func (s *Service) applySiteSortOrders(ctx context.Context, siteId int64, siteWor
 // syncWorkSetRelations 作品入库后异步拉取其所属各 workSet 的父集关系，建立层级 + 写 site_sort_order（事务外、带超时）
 // 对齐 syncSiteSortOrders 的拉取范式（主程序→插件 pull），遍历 workResp.WorkSets 逐集拉取其父集关系
 func (s *Service) syncWorkSetRelations(workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) {
+	untrack := s.probeSortTrack("ws_relation", workTask.GetID())
+	if untrack != nil {
+		defer untrack()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), siteOrderSyncTimeout)
 	defer cancel()
 	siteId := workTask.SiteID.Int64

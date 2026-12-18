@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/library-squirrel/backend/base/probe"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -50,31 +52,68 @@ func (l *GormLogger) Error(_ context.Context, msg string, args ...any) {
 	}
 }
 
-// Trace 输出 SQL 执行日志
-func (l *GormLogger) Trace(_ context.Context, begin time.Time, fc func() (sql string, rowsAffected int64), err error) {
+// Trace 输出 SQL 执行日志。测点启用时补发 sql_trace 事件：dur_ms 为 GORM 记的
+// 语句总耗时（自执行起点起算，含取得连接前的排队段）、fmt_ms 为 SQL 文本格式化段
+// （fc()）、write_ms 为日志输出段（switch 内各分支落 zap 的耗时）——关闭时除一次
+// 门控原子读外零新增开销，日志输出内容与触发条件逐字节不变
+func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (sql string, rowsAffected int64), err error) {
 	if Log == nil {
 		return
 	}
 
+	probeOn := probe.On()
 	elapsed := time.Since(begin)
+	var fmtStart time.Time
+	if probeOn {
+		fmtStart = time.Now()
+	}
 	sql, rows := fc()
+	var fmtMs float64
+	if probeOn {
+		fmtMs = probe.Ms(time.Since(fmtStart))
+	}
 
+	var writeStart time.Time
+	if probeOn {
+		writeStart = time.Now()
+	}
+	outLevel := ""
 	switch {
 	case err != nil:
 		// ErrRecordNotFound 是业务常态(查重未命中、GetById 不存在等),降级 Info 不刷 ERROR
 		// (Warn 级别下 Info 不输出,即静默;真错误仍走 Error)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			outLevel = "info_not_found"
 			if l.level >= logger.Info {
 				Log.Infof("[GORM] %s | %d rows | %s | %s", elapsed, rows, sql, err)
 			}
 		} else {
+			outLevel = "error"
 			Log.Errorf("[GORM] %s | %d rows | %s | %s", elapsed, rows, sql, err)
 			logCantOpenDiagnostics(sql, elapsed, err)
 		}
 	case elapsed > 200*time.Millisecond:
+		outLevel = "slow"
 		Log.Warnf("[GORM] slow sql >= 200ms | %s | %d rows | %s", elapsed, rows, sql)
 	case l.level >= logger.Info:
+		outLevel = "info"
 		Log.Infof("[GORM] %s | %d rows | %s", elapsed, rows, sql)
+	default:
+		outLevel = "none"
+	}
+	var writeMs float64
+	if probeOn {
+		writeMs = probe.Ms(time.Since(writeStart))
+		probe.Emit("sql_trace", map[string]any{
+			"dur_ms":   probe.Ms(elapsed),
+			"fmt_ms":   fmtMs,
+			"write_ms": writeMs,
+			"level":    outLevel,
+			"rows":     rows,
+			"err":      err != nil,
+			"sql":      probe.Snip(sql, 200),
+			"caller":   probe.CallerOf(ctx),
+		})
 	}
 }
 

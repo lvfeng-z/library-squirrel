@@ -13,6 +13,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/taskManager"
@@ -180,9 +181,16 @@ func (sess *execSession) checkDuplicate() (skipTask bool, interrupted bool) {
 	if !ok {
 		return false, false
 	}
+	// 测点：单任务查重判定的批次尺寸与来源标识（调用链已核：download/combo.go checkDuplicate
+	// → duplicate.Service.Check → 站点/作品定位查询；比在 duplicate 内落点更贴切——批次
+	// 语义属调用方编排，且本包在验证命令覆盖面内）
+	dupSpan := probe.Start("dup_check", map[string]any{
+		"caller": "download.checkDuplicate", "task_id": sess.taskId, "items": 1,
+	})
 	results, err := sess.deps.DuplicateChecker.Check(sess.runCtx(), []duplicate.DuplicateCheckItem{{
 		SiteKey: siteKey, SiteWorkID: sess.workTask.SiteWorkID.String, Roles: sess.mode.storeScope.roles,
 	}})
+	dupSpan.End(map[string]any{"err": err != nil})
 	if err != nil || len(results) != 1 {
 		return false, false
 	}

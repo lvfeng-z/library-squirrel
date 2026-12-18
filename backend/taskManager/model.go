@@ -16,6 +16,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/resource"
 	"github.com/library-squirrel/backend/task"
 )
@@ -187,6 +188,10 @@ type ManagedTask struct {
 	// 回调函数
 	onStateChange func(taskId int64, oldState, newState TaskState, errMsg string)
 	onProgress    func(taskId int64, total int64, finished int64)
+
+	// 最近一次进入等待队列的墙钟时刻（unix 纳秒，0=不在队列；测点记录用，行为无关，
+	// 供 queue_dequeue 事件换算排队等待时长）
+	probeEnqueuedAt atomic.Int64
 }
 
 // NewManagedTask 创建托管任务并启动 actor goroutine(一生一灭,任务级可变状态只在其内修改)。
@@ -674,7 +679,15 @@ func (m *ManagedTask) enqueueSelf() {
 	}
 	m.queueToken.Store(m.manager.nextQueueToken())
 	m.manager.waitingQueue = append(m.manager.waitingQueue, m)
+	queueLen := len(m.manager.waitingQueue)
 	m.manager.mu.Unlock()
+	// 测点：子任务进入信号量等待队列（排队等待段的起点，与 queue_dequeue 配对出等待时长）
+	if probe.On() {
+		m.probeEnqueuedAt.Store(time.Now().UnixNano())
+		probe.Emit("queue_enqueue", map[string]any{
+			"task_id": m.taskId, "queue_len": queueLen, "token": m.queueToken.Load(),
+		})
+	}
 	if enqueueStageHook != nil {
 		enqueueStageHook(enqueueStageAfterRegister)
 	}
@@ -697,6 +710,14 @@ func (m *ManagedTask) dequeueSelf() {
 		delete(m.manager.pendingWake, m.taskId)
 	}
 	m.manager.mu.Unlock()
+	// 测点：子任务离开等待队列（排队等待段的终点；含唤醒抢槽与控制命令摘队两路）
+	if probe.On() {
+		fields := map[string]any{"task_id": m.taskId}
+		if en := m.probeEnqueuedAt.Swap(0); en > 0 {
+			fields["wait_ms"] = probe.Ms(time.Since(time.Unix(0, en)))
+		}
+		probe.Emit("queue_dequeue", fields)
+	}
 }
 
 // wakeStillValid 内部唤醒有效性核对：任务仍处等待状态、命令携带当前排队标识、排队登记仍在
@@ -739,6 +760,10 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 	}
 	m.notifyInterrupt(false)
 	m.setState(TaskStatePaused)
+	// 测点：暂停链三时点之二（内存摘队，actor 侧 Paused 置位）
+	if probe.On() {
+		probe.Emit("pause_mem", map[string]any{"task_id": m.taskId, "at": "state_paused"})
+	}
 	if cmd.ack != nil {
 		cmd.ack <- nil
 	}
@@ -853,6 +878,13 @@ func (m *ManagedTask) setState(state TaskState) {
 	taskName := ""
 	if m.task != nil && m.task.TaskName.Valid {
 		taskName = m.task.TaskName.String
+	}
+	// 测点：状态机逐次迁移的时间戳事件流（重复配对窗口与暂停三时点的对齐骨架）
+	if probe.On() {
+		probe.Emit("state_change", map[string]any{
+			"task_id": m.taskId, "parent_id": m.parentId,
+			"from": taskStateName(old), "to": taskStateName(state), "round": m.runRound,
+		})
 	}
 	logger.Log.Infof("[TaskManager] 任务状态变更 [%s](%d): %s → %s", taskName, m.taskId, taskStateName(old), taskStateName(state))
 	if m.onStateChange != nil {

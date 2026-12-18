@@ -12,6 +12,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/task"
 )
@@ -206,13 +207,20 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 		return nil
 	}
 	logger.Log.Infof("loadAndStartTaskTrees: taskIds=%v, skipTerminal=%v", taskIds, skipTerminal)
+	// 测点：批量启动/恢复接口的进入时点与树装载分段（skipTerminal=true 即恢复入口）
+	probe.Emit("trees_load", map[string]any{
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50), "skip_terminal": skipTerminal,
+	})
 
 	// 1. 共享一次任务树核心行查询
+	treeSpan := probe.Start("tree_load", map[string]any{"ids": len(taskIds)})
 	tasks, err := m.repo.ListTaskTreeCore(ctx, taskIds)
 	if err != nil {
+		treeSpan.End(map[string]any{"err": true, "err_msg": err.Error()})
 		logger.Log.Errorf("loadAndStartTaskTrees: ListTaskTreeCore 失败: %v", err)
 		return err
 	}
+	treeSpan.End(map[string]any{"rows": len(tasks)})
 	logger.Log.Infof("loadAndStartTaskTrees: 查询到 %d 条任务记录", len(tasks))
 	if len(tasks) == 0 {
 		return ErrTaskTreeNotFound
@@ -316,6 +324,9 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 	for _, child := range allToCheck {
 		m.dispatch(child)
 	}
+
+	// 测点：本批派发完成时点（子任务批次尺寸的派发面口径，与 tree_load.rows 对照）
+	probe.Emit("trees_load", map[string]any{"phase": "return", "dispatched": len(allToCheck)})
 
 	return nil
 }
@@ -791,6 +802,12 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 		return nil
 	}
 	logger.Log.Infof("[TaskManager] 批量暂停任务: taskIds=%v", taskIds)
+	// 测点：暂停链三时点之一（接口入口）；返回时点在本函数收口处，与 pause_mem、
+	// task_flush（Paused 落库）按 task_id 关联出三段时序
+	probePauseStart := time.Now()
+	probe.Emit("pause_api", map[string]any{
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50),
+	})
 	// seen 去重:同一 child 可能被多个 taskId 的 resolveTargets 解析出(如父+其子),避免重复投命令
 	seen := make(map[int64]struct{})
 	// 并行投 cmdPause(各 actor 独立处理,可排空阶段走软暂停排空后置 Paused);wg.Wait 等全部应答
@@ -823,6 +840,8 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			// Waiting:先出队,避免 dispatchFromQueue 再投 cmdResume(命令队列仍保证 pause 覆盖,出队减少干扰)
 			if child.GetState() == TaskStateWaiting {
 				m.removeFromQueue(child.taskId)
+				// 测点：暂停链三时点之二（内存摘队，管理器侧摘等待队列）
+				probe.Emit("pause_mem", map[string]any{"task_id": child.taskId, "at": "queue_removed"})
 			}
 			// WaitingForInput:从确认 map 移除,避免 ConfirmReplace 再投答复
 			if child.GetState() == TaskStateWaitingForInput {
@@ -851,16 +870,24 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 		}
 	}
 	wg.Wait()
+	// 测点：暂停链三时点之一收口（接口返回时点与结果）
+	var pauseRetErr error
 	if posted == 0 {
 		if considered > 0 {
-			return ErrTaskNotProcessing
+			pauseRetErr = ErrTaskNotProcessing
 		}
-		return nil
+	} else if len(ackErrs) == posted {
+		pauseRetErr = errors.Join(ackErrs...)
 	}
-	if len(ackErrs) == posted {
-		return errors.Join(ackErrs...)
+	pauseFields := map[string]any{
+		"phase": "return", "dur_ms": probe.Ms(time.Since(probePauseStart)),
+		"posted": posted, "considered": considered, "err": pauseRetErr != nil,
 	}
-	return nil
+	if pauseRetErr != nil {
+		pauseFields["err_msg"] = pauseRetErr.Error()
+	}
+	probe.Emit("pause_api", pauseFields)
+	return pauseRetErr
 }
 
 // ResumeTaskTrees 批量恢复任务:内存命中(Paused/Pausing)投 cmdResume;不在内存的收集后走 resumeTaskTrees(DB 加载)。
@@ -870,6 +897,11 @@ func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 		return nil
 	}
 	logger.Log.Infof("[TaskManager] 批量恢复任务: taskIds=%v", taskIds)
+	// 测点：恢复接口进入时点（暂停/恢复配对轮次的窗口锚点之一）
+	probeResumeStart := time.Now()
+	probe.Emit("resume_api", map[string]any{
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50),
+	})
 	seen := make(map[int64]struct{})
 	var dbIds []int64
 	for _, taskId := range taskIds {
@@ -900,6 +932,10 @@ func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 		logger.Log.Infof("[TaskManager] 恢复任务: %v 不在内存中，从数据库加载", dbIds)
 		_ = m.resumeTaskTrees(ctx, dbIds)
 	}
+	// 测点：恢复接口返回时点（含不在内存目标走 DB 加载的分段）
+	probe.Emit("resume_api", map[string]any{
+		"phase": "return", "dur_ms": probe.Ms(time.Since(probeResumeStart)), "db_ids": len(dbIds),
+	})
 	return nil
 }
 
@@ -1959,8 +1995,34 @@ func (m *Manager) doFlush() {
 			}
 			logger.Log.Infof("[TaskManager] doFlush: taskId=%d, status=%d, errMsg=%s", id, u.Status, errMsg)
 		}
-		if err := m.repo.BatchSetStatus(context.Background(), pendingStatus); err != nil {
-			logger.Log.Errorf("[TaskManager] 批量写入任务状态失败: %v", err)
+		writeStart := time.Now()
+		writeErr := m.repo.BatchSetStatus(context.Background(), pendingStatus)
+		// 测点：暂停链三时点之三（状态落库）——本批写入的尺寸、写库占用与 Paused 行清单，
+		// paused_ids 与 pause_mem/state_change 按 task_id 关联出「摘队→落库」滞后
+		if probe.On() {
+			pausedIds := make([]int64, 0, 8)
+			for id, u := range pendingStatus {
+				if u.Status == task.TaskStatusPaused {
+					pausedIds = append(pausedIds, id)
+				}
+			}
+			flushFields := map[string]any{
+				"status_count":   len(pendingStatus),
+				"progress_count": len(m.pendingProgressUpdates),
+				"write_ms":       probe.Ms(time.Since(writeStart)),
+				"paused_count":   len(pausedIds),
+				"err":            writeErr != nil,
+			}
+			if len(pausedIds) > 0 {
+				flushFields["paused_ids"] = probe.CutIds(pausedIds, 50)
+			}
+			if writeErr != nil {
+				flushFields["err_msg"] = writeErr.Error()
+			}
+			probe.Emit("task_flush", flushFields)
+		}
+		if writeErr != nil {
+			logger.Log.Errorf("[TaskManager] 批量写入任务状态失败: %v", writeErr)
 		}
 	}
 	pendingProgress := m.pendingProgressUpdates
@@ -1985,11 +2047,16 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 		// 该任务可能在终态前已把 Paused 等非终态写进批量通道;终态即时写后,
 		// 残留的非终态快照会被随后的 doFlush 回写覆盖终态,故先从批量通道移除
 		delete(m.pendingStatusUpdates, taskId)
+		// 测点：终态即时写的落库时点与写占用（排序收尾与整轮墙钟对齐的终态锚）
+		terminalSpan := probe.Start("task_terminal", map[string]any{"task_id": taskId, "status": int(status)})
 		if err := m.repo.BatchSetStatus(context.Background(), map[int64]task.StatusUpdate{
 			taskId: {Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
 		}); err != nil {
+			terminalSpan.End(map[string]any{"err": true, "err_msg": err.Error()})
 			logger.Log.Errorf("[TaskManager] 即时写入任务 %d 终态 %d 失败: %v", taskId, status, err)
+			return
 		}
+		terminalSpan.End(nil)
 		m.pendingMu.Unlock()
 		return
 	}
