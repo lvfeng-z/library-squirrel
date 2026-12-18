@@ -6,6 +6,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/library-squirrel/backend/base/logger"
@@ -39,14 +40,26 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 	}
 	// 测点：单任务执行面全程分段（outcome 区分续传/全新组合/领域行缺失各路径）
 	probeOutcome := "combo"
+	// 测点补充：GetById 原始错误分类（ctx_canceled/other/none），分辨 fail_no_domain_row 的
+	// 真实归因（取消型查询失败 vs 业务行缺失）——仅观测字段，不参与任何业务分支
+	probeErrKind := "none"
 	probeSpan := probe.Start("task_exec", nil)
 	if probeSpan != nil {
-		defer func() { probeSpan.End(map[string]any{"task_id": taskId, "outcome": probeOutcome}) }()
+		defer func() {
+			probeSpan.End(map[string]any{"task_id": taskId, "outcome": probeOutcome, "err_kind": probeErrKind})
+		}()
 	}
 	wt, err := s.deps.WorkTasks.GetById(handle.RunCtx(), taskId)
 	if err != nil || wt == nil {
 		// 领域行缺失（建树链异常窗口遗留）：按领域数据缺失显式失败
 		probeOutcome = "fail_no_domain_row"
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				probeErrKind = "ctx_canceled"
+			} else {
+				probeErrKind = "other"
+			}
+		}
 		handle.Fail("任务缺少作品领域数据")
 		return
 	}
