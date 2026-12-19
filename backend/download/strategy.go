@@ -38,10 +38,14 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 	if task != nil {
 		taskId = task.GetID()
 	}
-	// 测点：单任务执行面全程分段（outcome 区分续传/全新组合/领域行缺失各路径）
+	// 测点：单任务执行面全程分段。outcome 路径取值：combo=全新组合执行、resume=跨重启续传、
+	// fail_no_domain_row=领域行缺失/非取消类查询错误收口、fail_no_executor=执行器获取失败、
+	// paused_interrupted=首查被 RunCtx 取消中断——未做业务判定、未上报终态，直接让位控制面按
+	// 暂停/停止语义收口（实机断言「取消型不再落 fail_no_domain_row」即以此值为据）
 	probeOutcome := "combo"
-	// 测点补充：GetById 原始错误分类（ctx_canceled/other/none），分辨 fail_no_domain_row 的
-	// 真实归因（取消型查询失败 vs 业务行缺失）——仅观测字段，不参与任何业务分支
+	// 测点补充：GetById 原始错误分类——ctx_canceled=err 包裹链含 context.Canceled（取消型
+	// 查询失败）、other=非取消类查询错误、none=查询成功（wt==nil 的行缺失也归 none）。仅观测
+	// 字段，不参与任何业务分支
 	probeErrKind := "none"
 	probeSpan := probe.Start("task_exec", nil)
 	if probeSpan != nil {
@@ -50,16 +54,36 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 		}()
 	}
 	wt, err := s.deps.WorkTasks.GetById(handle.RunCtx(), taskId)
-	if err != nil || wt == nil {
-		// 领域行缺失（建树链异常窗口遗留）：按领域数据缺失显式失败
-		probeOutcome = "fail_no_domain_row"
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				probeErrKind = "ctx_canceled"
-			} else {
-				probeErrKind = "other"
-			}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			// 取消型查询失败（err 包裹链含 context.Canceled）：暂停/停止命令的即时 runCancel
+			// 命中「入口 gate（model.go:535）→ 本首查」竞态窗口时，GetById 携带已取消的 RunCtx
+			// 返回 ctx 错误。按中断契约（RunCtx 取消→尽快返回且不上报终态，状态由控制面接管）
+			// 不做业务判定直接让位——不落 Failed、不报「缺少领域数据」。控制面对「未上报终态且
+			// RunCtx 已取消」按中断收口（runStrategy → runResultPaused），与 handlePauseCmd 既有
+			// 收尾合流：暂停→Pausing→Paused（恢复新轮重建 runCtx 重新首查，未完成工作正常推进、
+			// 不重复执行——中断先于执行器获取，无任何已产副作用），停止→handleStopCmd 置
+			// Failed("任务被用户停止")。
+			// 归类安全性：GetById 的 err 来自注入的 RunCtx（GORM WithContext 直通 database/sql），
+			// errors.Is 命中 context.Canceled 即 RunCtx 已取消且取消态粘滞，控制面复查 runCtx.Err()
+			// 必非空——本返回不会落入「未上报终态」契约违约防御分支。
+			probeOutcome = "paused_interrupted"
+			probeErrKind = "ctx_canceled"
+			logger.Log.Infof("[Download] 任务 %d 首查领域行被取消（暂停/停止中断），让位控制面收尾: %v", taskId, err)
+			return
 		}
+		// 非取消类查询错误（DB 真实错误）：维持现状语义——现状对一切 err 与行缺失同分支同文案
+		// 收口，本修复只分流取消型，此类不越界改动（含 context.DeadlineExceeded：RunCtx 由
+		// WithCancel 派生恒无 deadline，驱动自身超时包裹的错误属 DB 真实错误，按现状收口）。
+		probeOutcome = "fail_no_domain_row"
+		probeErrKind = "other"
+		logger.Log.Warnf("[Download] 任务 %d 查询作品任务领域行失败（按领域数据缺失收口）: %v", taskId, err)
+		handle.Fail("任务缺少作品领域数据")
+		return
+	}
+	if wt == nil {
+		// 领域行真实缺失（err==nil，建树链异常窗口遗留）：既有业务缺失语义逐字节保持
+		probeOutcome = "fail_no_domain_row"
 		handle.Fail("任务缺少作品领域数据")
 		return
 	}
