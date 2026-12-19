@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -165,13 +166,13 @@ type ReWorkWorkSetWriter interface {
 	// UpdateSiteSortOrders 批量更新原站排序（写 site_sort_order，不影响本地 sort_order）
 	UpdateSiteSortOrders(ctx context.Context, workSetId int64, sortOrders map[int64]int) error
 	// ListMemberSiteOrderState 读取作品集成员的排序现态投影行（原站序 diff 同步的读取基线；
-	// work 侧按同站 + 软删过滤，语义对齐 ListBySiteAndSiteWorkIDs）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	// work 侧按同站 + 软删过滤，语义对齐 ListBySiteAndSiteWorkIDs）——聚合同步候选（LIBSQ_SORT_AGG 默认启用）
 	ListMemberSiteOrderState(ctx context.Context, siteId, workSetId int64) ([]*entity2.WorkSetMemberSiteOrderState, error)
 	// UpdateSiteSortOrdersChangedOnly 仅更新现态与目标不一致的成员行（原站序聚合 diff 的定向写回；
-	// SQL 层带变更守卫）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	// SQL 层带变更守卫）——聚合同步候选（LIBSQ_SORT_AGG 默认启用）
 	UpdateSiteSortOrdersChangedOnly(ctx context.Context, workSetId int64, sortOrders map[int64]int) error
 	// ListWorkSetsWithMissingSiteOrder 枚举存在原站序缺失成员的 (站点, 作品集) 对（重启后
-	// 排序待办的库态重建扫描）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	// 排序待办的库态重建扫描）——聚合同步候选（LIBSQ_SORT_AGG 默认启用）
 	ListWorkSetsWithMissingSiteOrder(ctx context.Context) ([]*entity2.WorkSetMissingSiteOrderPair, error)
 	// MaxSortOrderByWorkSetId 查询作品集下最大 sort_order（无作品返回 0），buildWorkSetLinks 续排用
 	MaxSortOrderByWorkSetId(ctx context.Context, workSetId int64) (int64, error)
@@ -375,7 +376,7 @@ type Repository interface {
 	// UpdateLastViewBatch 批量更新最后查看时间
 	UpdateLastViewBatch(ctx context.Context, ids []int64, lastView int64) error
 	// GetSitePluginIdentity 取站点历史作品任务行携带的插件寻址身份（恢复扫描重建待办时按
-	// 站点寻址插件用；无历史身份行返回 nil,nil）——聚合同步候选（LIBSQ_SORT_AGG=1）
+	// 站点寻址插件用；无历史身份行返回 nil,nil）——聚合同步候选（LIBSQ_SORT_AGG 默认启用）
 	GetSitePluginIdentity(ctx context.Context, siteId int64) (*SitePluginIdentity, error)
 }
 
@@ -447,8 +448,8 @@ type Service struct {
 	// 供基线轮次量化「排序待办从入队到归零」；纯观测值，不参与任何业务分支）
 	sortInflightProbe atomic.Int64
 
-	// 原站序聚合同步器（LIBSQ_SORT_AGG=1 候选启用）：按 (站点, 作品集) 键把同集多次导入
-	// 聚合为串行 diff 同步循环，见 siteOrderAggCell 与 enqueueSiteOrderSync。门控关闭时
+	// 原站序聚合同步器（LIBSQ_SORT_AGG 门控默认启用）：按 (站点, 作品集) 键把同集多次导入
+	// 聚合为串行 diff 同步循环，见 siteOrderAggCell 与 enqueueSiteOrderSync。显式关闭时
 	// 全不触达；字段惰性初始化（sortAggCellLocked），零值 Service 亦安全
 	sortAggMu    sync.Mutex
 	sortAggCells map[string]*siteOrderAggCell
@@ -1165,11 +1166,25 @@ var (
 // siteOrderSyncTimeout 原站序拉取超时（网络调用，须事务外异步）
 const siteOrderSyncTimeout = 30 * time.Second
 
-// sortAggEnabled 原站序聚合同步候选门控（方案阶段3，减少重复全序同步与写回）：
-// 环境变量 LIBSQ_SORT_AGG=1 启用，进程启动时一次读取、运行期恒定。关闭（默认）时
-// 排序同步走 syncSiteSortOrders 基线路径，行为与 5972d5cb 逐字节一致——连接池四组
-// 对照需要两组共存（见 runs/20261217-大批量任务执行吞吐/stage3-sort-agg/design.md）
-var sortAggEnabled = os.Getenv("LIBSQ_SORT_AGG") == "1"
+// sortAggEnv 原站序聚合同步门控的环境变量名
+const sortAggEnv = "LIBSQ_SORT_AGG"
+
+// sortAggEnvEnabled 门控取值解析（进程启动时一次读取、运行期恒定；测试可直接以
+// t.Setenv 驱动）：默认启用——方案阶段4 终验通过并经用户批准转正（2026-12）；
+// LIBSQ_SORT_AGG 取明确「关」值（0/false/off/no，大小写不敏感）时显式关闭，排序
+// 同步回退 syncSiteSortOrders 基线路径，行为与 5972d5cb 逐字节一致。其余取值（含
+// 未设置与 1）均为启用——聚合只改同步编排不改数据语义，回退面收口在「显式关得掉」
+// （正确性不变量与测试映射见 runs/20261217-大批量任务执行吞吐/stage3-sort-agg/design.md）
+func sortAggEnvEnabled() bool {
+	switch strings.ToLower(os.Getenv(sortAggEnv)) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
+// sortAggEnabled 原站序聚合同步候选门控（方案阶段3 引入，减少重复全序同步与写回）
+var sortAggEnabled = sortAggEnvEnabled()
 
 // probeSortTrack 排序后台收尾测点：登记一条在途排序收尾（作品集排序待办入队），返回
 // 注销函数——收尾完成/失败/panic 均经调用方 defer 注销，计数归零发 sort_drained，
@@ -1204,8 +1219,8 @@ func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask
 		return workId, err
 	}
 	// 事务提交后异步拉取原站序写 site_sort_order：网络调用须事务外（MaxOpenConns=1 死锁），异步不阻塞入库流程。
-	// LIBSQ_SORT_AGG=1 候选：按 (站点, 作品集) 聚合同集多次导入为串行 diff 同步循环（减少重复全序同步
-	// 与全树 CASE 写回）；关闭（默认）时保持 5972d5cb 基线路径逐字节不变
+	// LIBSQ_SORT_AGG 门控（默认启用）：按 (站点, 作品集) 聚合同集多次导入为串行 diff 同步循环（减少重复
+	// 全序同步与全树 CASE 写回）；显式关闭（LIBSQ_SORT_AGG=0 等关值）时保持 5972d5cb 基线路径逐字节不变
 	if s.workSetOrderFetcher != nil && len(workResp.WorkSets) > 0 {
 		if sortAggEnabled {
 			s.enqueueSiteOrderSync(workTask, workResp)
@@ -1285,7 +1300,7 @@ func (s *Service) applySiteSortOrders(ctx context.Context, siteId int64, siteWor
 	return s.reWorkWorkSetWriter.UpdateSiteSortOrders(ctx, workSet.ID, sortOrders)
 }
 
-// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG=1 启用；门控关闭时以下代码不触达） ==========
+// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG 默认启用；显式关闭时以下代码不触达） ==========
 // 机制：按 (站点, 作品集) 键把同集多次导入聚合为至多一个在途同步循环——循环进行中到达的
 // 变更置 dirty、收尾复查触发尾随重跑；每轮向插件拉取该集全序后仅与本集成员现态 diff，把
 // 差异行（稳态通常恰为本次新入库成员）经 UpdateSiteSortOrdersChangedOnly 定向更新，消除

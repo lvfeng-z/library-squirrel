@@ -245,7 +245,7 @@ func (r *ReWorkWorkSetRepository) MaxSortOrderByWorkSetId(ctx context.Context, w
 	return 0, nil
 }
 
-// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG=1；门控关闭时以下方法不被调用，基线路径零改动） ==========
+// ========== 原站序聚合同步候选（LIBSQ_SORT_AGG 默认启用；显式关闭时以下方法不被调用，回退基线路径） ==========
 
 // ListMemberSiteOrderState 读取作品集成员的排序现态投影行（原站序 diff 同步的读取基线，
 // 取代基线 applySiteSortOrders 的 21k 键分批映射）：成员关联行 JOIN 作品行取站点身份键，

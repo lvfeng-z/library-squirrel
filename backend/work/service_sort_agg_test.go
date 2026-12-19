@@ -28,7 +28,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// 本文件单测原站序聚合同步候选（LIBSQ_SORT_AGG=1，方案阶段3：减少重复全序同步和写回）。
+// 本文件单测原站序聚合同步（LIBSQ_SORT_AGG 门控默认启用，方案阶段3：减少重复全序同步和写回）。
 // 正确性不变量 ↔ 测试映射（stage3-sort-agg/design.md 第三节）：
 //  1. 新入库成员正确入序            → TestSortAggInv1_NewMemberGetsSiteOrder
 //  2. 并发更新不丢失（聚合同步）    → TestSortAggInv2_CoalesceConcurrentChanges
@@ -46,6 +46,31 @@ func withSortAgg(t *testing.T, enabled bool) {
 	prev := sortAggEnabled
 	sortAggEnabled = enabled
 	t.Cleanup(func() { sortAggEnabled = prev })
+}
+
+// TestSortAggEnvResolution 门控取值解析：默认启用（未设置/非关值，含阶段4 转正后的
+// 默认启动形态），明确「关」值（0/false/off/no，大小写不敏感）显式关闭——与
+// LIBSQ_POOL_RW 同一口径
+func TestSortAggEnvResolution(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"", true}, // 未设置 → 默认启用
+		{"1", true},
+		{"true", true}, // 非关值一律启用
+		{"on", true},
+		{"0", false}, // 明确关值显式关闭
+		{"false", false},
+		{"OFF", false}, // 关值大小写不敏感
+		{"No", false},
+	}
+	for _, c := range cases {
+		t.Setenv(sortAggEnv, c.raw)
+		if got := sortAggEnvEnabled(); got != c.want {
+			t.Fatalf("LIBSQ_SORT_AGG=%q 门控应得 %v，实际 %v", c.raw, c.want, got)
+		}
+	}
 }
 
 // fakeFetchCall 记录一次插件全序拉取（plugin 寻址参数 + 站点/集键）
@@ -524,8 +549,9 @@ func TestSortAggInv6_SiteFilterSoftDeleteAndCrossSite(t *testing.T) {
 	}
 }
 
-// TestSaveWorkInfoGateOffKeepsBaselinePath 门控关（默认）冒烟：分派点翻转不得破坏基线路径——
-// 不设 LIBSQ_SORT_AGG 时 SaveWorkInfo 仍经 syncSiteSortOrders 基线全序同步入序
+// TestSaveWorkInfoGateOffKeepsBaselinePath 门控显式关冒烟：LIBSQ_SORT_AGG=0（关值口径，
+// 与 LIBSQ_POOL_RW 同一关值集合）关闭回退时，SaveWorkInfo 仍经 syncSiteSortOrders 基线
+// 全序同步入序——行为与 5972d5cb 逐字节一致
 func TestSaveWorkInfoGateOffKeepsBaselinePath(t *testing.T) {
 	withSortAgg(t, false)
 	db, svc := sortAggTestEnv(t)

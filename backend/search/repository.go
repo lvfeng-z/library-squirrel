@@ -26,9 +26,10 @@ func NewRepository(db *gorm.DB) *SearchRepository {
 	return &SearchRepository{db: db}
 }
 
-// readDb 只读路由（连接池读写分流候选）：ctx 带事务时原样返回事务 DB——事务内读
-// 保持读己之写，绝不改道只读池；无事务且分流启用（LIBSQ_POOL_RW=1）时改道只读池
-// 承接页面查询；分流关闭时回退 r.db 原调用面（行为与基线一致）。
+// readDb 只读路由（连接池读写分流）：ctx 带事务时原样返回事务 DB——事务内读
+// 保持读己之写，绝不改道只读池；无事务且分流启用（默认启用；LIBSQ_POOL_RW 取
+// 明确关值显式关闭）时改道只读池承接页面查询；显式关闭时回退 r.db 原调用面
+// （行为与基线一致）。
 // 本仓储仅分配清单内的页面查询方法走此路由；TTL 圈定与复原置换链的决策读
 // （ListRecycleStoreIdsDeletedBefore / GetRecycleStoreMount / GetAliveStoreIdByKey）
 // 固定走 r.db 写池，不参与分流（design.md 排除清单）

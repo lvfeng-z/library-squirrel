@@ -13,7 +13,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// 本文件单测原站序聚合同步候选（LIBSQ_SORT_AGG=1）的三个仓储新面：
+// 本文件单测原站序聚合同步候选（LIBSQ_SORT_AGG 门控默认启用）的三个仓储新面：
 //  1. ListMemberSiteOrderState 成员现态投影读：同站活跃成员、NULL 序/NULL 键扫描、软删与跨站排除；
 //  2. UpdateSiteSortOrdersChangedOnly 变更行定向写回：未变行不动（update_time 哨兵）、变更/NULL 行刷新；
 //  3. ListWorkSetsWithMissingSiteOrder 恢复扫描枚举：缺失序成员的 (站点, 作品集) 对，排除不可填充形态。

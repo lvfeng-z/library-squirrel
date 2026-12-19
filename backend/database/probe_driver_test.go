@@ -92,10 +92,10 @@ func TestProbeDriverInstrumentedPath(t *testing.T) {
 			t.Fatalf("seq 应单调递增: 行 %d seq=%v", i+1, rec["seq"])
 		}
 		lastSeq = rec["seq"].(float64)
-		// 分流关闭时任何事件不得携带 pool 字段（阶段1/2 证据可比性锚点：
+		// 非分流包装驱动的事件不得携带 pool 字段（阶段1/2 证据可比性锚点：
 		// 事件形态与基线 5972d5cb 逐字段一致）
 		if _, has := rec["pool"]; has {
-			t.Fatalf("分流关闭时事件不应携带 pool 字段: 行 %d", i+1)
+			t.Fatalf("非分流驱动事件不应携带 pool 字段: 行 %d", i+1)
 		}
 		if ev, ok := rec["event"].(string); ok {
 			seen[ev]++
@@ -111,18 +111,22 @@ func TestProbeDriverInstrumentedPath(t *testing.T) {
 	}
 }
 
-// TestPoolSplitEnvResolution 分流门控与只读池容量解析：LIBSQ_POOL_RW 严格 "1"
-// 门控（宽松取值一律关闭），LIBSQ_RO_CONNS 非法/非正回退默认、超上限截断
+// TestPoolSplitEnvResolution 分流门控与只读池容量解析：LIBSQ_POOL_RW 默认启用、
+// 明确「关」值（0/false/off/no，大小写不敏感）显式关闭（其余取值一律启用），
+// LIBSQ_RO_CONNS 非法/非正回退默认、超上限截断
 func TestPoolSplitEnvResolution(t *testing.T) {
 	cases := []struct {
 		rw   string
 		want bool
 	}{
+		{"", true}, // 未设置 → 默认启用
 		{"1", true},
-		{"0", false},
-		{"", false},
-		{"true", false},
-		{"yes", false},
+		{"true", true}, // 非关值一律启用
+		{"yes", true},
+		{"0", false}, // 明确关值显式关闭
+		{"false", false},
+		{"OFF", false}, // 关值大小写不敏感
+		{"No", false},
 	}
 	for _, c := range cases {
 		t.Setenv(EnvPoolRWSplit, c.rw)
@@ -150,7 +154,8 @@ func TestPoolSplitEnvResolution(t *testing.T) {
 	}
 }
 
-// TestPoolRWSplitSmoke 连接池读写分流启用链路冒烟（LIBSQ_POOL_RW=1 候选）：
+// TestPoolRWSplitSmoke 连接池读写分流启用链路冒烟（分流默认启用；不经 Init 门控，
+// 直接双池装配与生产启用态同形态）：
 // 写池单连接承接写入与事务、只读池承接读且物理只读（query_only 写入 fail-fast）、
 // ctx 带事务时读路由到事务连接（读己之写）、提交后读池可见、Close 先读后写双池
 // 关闭、事件按池标注。不经 Init——once 进程级一次性会与 temp_store_test 竞争；

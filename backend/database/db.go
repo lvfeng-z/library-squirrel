@@ -30,7 +30,8 @@ const sqliteMemoryTempDriverName = "sqlite3-memory-temp"
 // 逐语句/事务/连接事件经包装层输出；未启用时业务路径不经此驱动
 const probeDriverName = "sqlite3-probe-instrumented"
 
-// 连接池读写分流候选的驱动注册名（LIBSQ_POOL_RW=1 时由 Init 选用）：带 pool 标注的
+// 连接池读写分流的驱动注册名（分流启用时由 Init 选用——默认启用，LIBSQ_POOL_RW 取
+// 明确关值显式关闭时不选用）：带 pool 标注的
 // 测点包装驱动按写池/只读池分名注册（pool 字段进入 db_conn_open/sql_exec/tx_* 事件），
 // 只读池驱动挂 query_only 连接钩子（物理上禁止写入，见 applyReadOnlyMode）
 const (
@@ -48,7 +49,7 @@ func init() {
 		inner: &sqlite3.SQLiteDriver{ConnectHook: applyMemoryTempStore},
 	})
 	// 分流候选驱动：写池带 pool:"w" 标注（钩子同默认），只读池带 pool:"r" 标注且钩子
-	// 追加 query_only（未启用分流时两个名字都不被选用，事件形态与分流关闭逐字段一致）
+	// 追加 query_only（分流显式关闭时两个名字都不被选用，事件形态与基线逐字段一致）
 	sql.Register(probeDriverWName, &probeDriver{
 		inner: &sqlite3.SQLiteDriver{ConnectHook: applyMemoryTempStore},
 		pool:  poolWrite,
@@ -161,10 +162,11 @@ func Init(path string) error {
 
 	var err error
 	once.Do(func() {
-		// 连接池读写分流候选门控（方案阶段3实验二/三）：LIBSQ_POOL_RW=1 时写池保持
-		// 单连接（SetMaxOpenConns(1) 不变），另开有限只读池承接分配清单内的独立读
-		// 语义调用（路由见 ReadDBFromContext；只读连接数 LIBSQ_RO_CONNS，默认 4）。
-		// 未启用时下方逻辑与基线（5972d5cb）逐字节一致
+		// 连接池读写分流门控（方案阶段3实验二/三引入；阶段4 终验通过并经用户批准
+		// 默认启用）：写池保持单连接（SetMaxOpenConns(1) 不变），另开有限只读池承接
+		// 分配清单内的独立读语义调用（路由见 ReadDBFromContext；只读连接数
+		// LIBSQ_RO_CONNS，默认 4）。LIBSQ_POOL_RW 取明确关值（0/false/off/no）显式
+		// 关闭时，下方逻辑与基线（5972d5cb）逐字节一致
 		rwSplit := poolRWSplitEnabled()
 		roConns := resolveROConns()
 
@@ -208,7 +210,7 @@ func Init(path string) error {
 				"max_open_conns": 1,
 			}
 			if rwSplit {
-				// 分流启用时补充读池参数（关闭时事件无这两个字段，保持证据可比性）
+				// 分流启用时补充读池参数（显式关闭时事件无这两个字段，保持证据可比性）
 				initFields["pool_rw_split"] = true
 				initFields["ro_max_open_conns"] = roConns
 			}

@@ -76,7 +76,7 @@ func probeEmitPoolStats() {
 	}
 }
 
-// probeEmitPoolStatsFor 单池排队增量输出：poolLabel 非空时附 pool 字段（分流关闭时
+// probeEmitPoolStatsFor 单池排队增量输出：poolLabel 非空时附 pool 字段（分流显式关闭时
 // 写池事件无该字段，保持既有证据可比性）
 func probeEmitPoolStatsFor(db *sql.DB, poolLabel string, lastCount, lastNanos *atomic.Int64) {
 	st := db.Stats()
