@@ -1997,6 +1997,18 @@ func (m *Manager) doFlush() {
 		}
 		writeStart := time.Now()
 		writeErr := m.repo.BatchSetStatus(context.Background(), pendingStatus)
+		// 失败行清单：仓储按绑定参数预算切块、块为单语句整块提交，部分失败错误携带
+		// 未落库行；其他仓储实现整批失败无清单时按全批兜底——重试按行 id 幂等覆盖，
+		// 已落库行重写同值无害
+		var retryRows map[int64]task.StatusUpdate
+		if writeErr != nil {
+			var partial *task.PartialStatusWriteError
+			if errors.As(writeErr, &partial) && len(partial.Failed) > 0 {
+				retryRows = partial.Failed
+			} else {
+				retryRows = pendingStatus
+			}
+		}
 		// 测点：暂停链三时点之三（状态落库）——本批写入的尺寸、写库占用与 Paused 行清单，
 		// paused_ids 与 pause_mem/state_change 按 task_id 关联出「摘队→落库」滞后
 		if probe.On() {
@@ -2018,11 +2030,24 @@ func (m *Manager) doFlush() {
 			}
 			if writeErr != nil {
 				flushFields["err_msg"] = writeErr.Error()
+				flushFields["failed_rows"] = len(retryRows)
 			}
 			probe.Emit("task_flush", flushFields)
 		}
 		if writeErr != nil {
-			logger.Log.Errorf("[TaskManager] 批量写入任务状态失败: %v", writeErr)
+			// 失败行回灌批量通道，交由下一轮 flush 合并窗重试直至落库（不静默丢行）。
+			// 全程持 pendingMu：写库期间 addToPending 全部阻塞，回灌不与并发写入交错；
+			// 回灌后到达的新状态按同一 map 键覆盖以最新为准，终态即时写在解锁后先从
+			// 通道删除该行再落盘，同样盖过回灌的过期行
+			for id, u := range retryRows {
+				m.pendingStatusUpdates[id] = u
+			}
+			logger.Log.Errorf("[TaskManager] 批量写入任务状态未完全落库: %d/%d 行已回灌待重试: %v", len(retryRows), len(pendingStatus), writeErr)
+			// 重新点燃 flush 通道：失败行经 200ms 合并窗后的下一轮 flush 重试
+			select {
+			case m.flushCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 	pendingProgress := m.pendingProgressUpdates

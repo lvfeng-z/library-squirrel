@@ -57,7 +57,7 @@
 - **信号量**：`maxParallel` 控制全局并发数，超出则进 FIFO 等待队列。
 - **板块执行模式**：`{workInfo, storeScope}` 三态——持久化在作品任务领域行（`StoreRoles`/`IncludeWorkInfo`，板块模式唯一源），执行面（download）每次执行查行派生；重下载入口（Handler.Redownload）负责写行后启动；终态不清空（重试按原板块再来一次，后续重下/开始覆盖）。
 - **事件推送器**（TaskEventPusher）：四种实现——旧增量直推（WailsTaskEventPusher，当前桌面配置不选用，保留实现与兜底/测试路径）、旧整份快照（SnapshotPusher）、有界订阅发送（BoundedTaskEventPusher，内部为 TaskSubscriptionHub，批次经 `task-subscription-events` 事件 topic 下发）、空实现（NoopEventPusher，emitter 未就绪/测试用）。桌面装配由 `config.yaml` 的 `task.pushMode` 选择：默认 `subscription` 使用有界订阅；显式 `snapshot` 回退旧整份快照，重启生效。旧配置的 `task.useSnapshotMode` 加载时迁移为新默认并记录，一次启动只应用一种桌面推送来源。订阅中心按窗口身份保留活跃父任务/独立任务通知摘要、最近 500 条/10 分钟终态留档与前端提醒确认标识；`AcknowledgeTaskReminder` 在提醒去重后标记确认，`RemoveTaskTerminalNotification` 同步终态通知删除。
-- **状态落盘**：终态（Finished/Failed/PartlyFinished）即时同步写库，进程崩溃也不丢失；非终态（Paused）状态与进度攒在内存，由 `flushLoop` 每 200ms 批量刷库，避免高频写放大。终态即时写与 `doFlush` 的批量 status 写都在 `pendingMu` 临界区内，互斥执行，杜绝批量通道的过时快照回写覆盖终态。
+- **状态落盘**：终态（Finished/Failed/PartlyFinished）即时同步写库，进程崩溃也不丢失；非终态（Paused）状态与进度攒在内存，由 `flushLoop` 每 200ms 批量刷库，避免高频写放大。终态即时写与 `doFlush` 的批量 status 写都在 `pendingMu` 临界区内，互斥执行，杜绝批量通道的过时快照回写覆盖终态。批量 status 写按 SQLite 绑定变量预算切块顺序提交（切级行数上限由 `task.BatchSetStatusChunkRows` 推导），写失败时未落库行回灌批量通道、由后续 flush 重试直至落库（不静默丢行）。
 
 ## 依赖关系
 

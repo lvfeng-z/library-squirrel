@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/library-squirrel/backend/base/model"
@@ -267,20 +268,80 @@ func (r *TaskRepository) SetTaskTreeStatus(ctx context.Context, taskIds []int64,
 	return result.RowsAffected, nil
 }
 
-// BatchSetStatus 批量设置任务状态（同时更新 error_message）
+// 批量状态写入的绑定参数预算：单条 UPDATE 逐行拼 CASE 与 IN 子句，每行固定消耗
+// status CASE（id+status）2 个 + error_message CASE（id+errorMessage）2 个 +
+// IN（id）1 个 = 5 个绑定参数；SQLite 绑定变量上限为编译期 SQLITE_MAX_VARIABLE_NUMBER
+// （SQLite ≥ 3.32 编译默认 32766，go-sqlite3 捆绑运行时同值——单语句 32,770 个参数
+// 报 too many SQL variables）。预算在上限下留 64 个余量，语句模板小幅演进（新增
+// 公共参数）时不必贴线
+const (
+	batchSetStatusMaxBindVars    = 32766
+	batchSetStatusBindVarsPerRow = 5
+	batchSetStatusBindVarsMargin = 64
+)
+
+// BatchSetStatusChunkRows 批量状态写入的切级行数上限＝参数预算÷每行参数数向下取整
+// ＝ (32766−64)÷5 = 6,540 行（单语句峰值 32,700 个绑定参数）。任何调用方传入的批量
+// 都经此切块，单条语句不再触碰 SQLite 绑定变量上限
+const BatchSetStatusChunkRows = (batchSetStatusMaxBindVars - batchSetStatusBindVarsMargin) / batchSetStatusBindVarsPerRow
+
+// PartialStatusWriteError 批量状态写入的部分失败：切成的每块为单条 UPDATE 语句
+// （SQLite 语句级原子，失败块零行生效），块间顺序执行、单块失败不中断其余块。
+// Failed 携带未落库行供调用方原样重试（按行 id 幂等覆盖），Err 为首个失败块的底层错误
+type PartialStatusWriteError struct {
+	Failed map[int64]StatusUpdate
+	Err    error
+}
+
+func (e *PartialStatusWriteError) Error() string {
+	return fmt.Sprintf("批量状态写入 %d 行未落库: %v", len(e.Failed), e.Err)
+}
+
+func (e *PartialStatusWriteError) Unwrap() error { return e.Err }
+
+// BatchSetStatus 批量设置任务状态（同时更新 error_message）。整批按
+// BatchSetStatusChunkRows 切成单语句块顺序执行，存在失败块时返回
+// PartialStatusWriteError 携带全部未落库行（不静默丢行），已成功块保持已提交
 func (r *TaskRepository) BatchSetStatus(ctx context.Context, statuses map[int64]StatusUpdate) error {
 	if len(statuses) == 0 {
 		return nil
 	}
 
+	// id 升序切块：同输入得同块边界，失败块可原样重试
 	ids := make([]int64, 0, len(statuses))
-	var statusCases strings.Builder
-	errMsgCases := ""
-	args := make([]any, 0, len(statuses)*4+len(statuses))
 	for id := range statuses {
 		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var failed map[int64]StatusUpdate
+	var firstErr error
+	for start := 0; start < len(ids); start += BatchSetStatusChunkRows {
+		end := min(start+BatchSetStatusChunkRows, len(ids))
+		if err := r.execBatchSetStatusChunk(ctx, ids[start:end], statuses); err != nil {
+			if firstErr == nil {
+				failed = make(map[int64]StatusUpdate, len(ids)-start)
+				firstErr = err
+			}
+			for _, id := range ids[start:end] {
+				failed[id] = statuses[id]
+			}
+		}
+	}
+	if firstErr != nil {
+		return &PartialStatusWriteError{Failed: failed, Err: firstErr}
+	}
+	return nil
+}
+
+// execBatchSetStatusChunk 写入一个块：单条 UPDATE 逐行拼 CASE 同时携带 status 与
+// error_message，语句级原子——要么整块提交、要么整块零行生效
+func (r *TaskRepository) execBatchSetStatusChunk(ctx context.Context, ids []int64, statuses map[int64]StatusUpdate) error {
+	var statusCases, errMsgCases strings.Builder
+	args := make([]any, 0, len(ids)*batchSetStatusBindVarsPerRow)
+	for range ids {
 		statusCases.WriteString("WHEN id = ? THEN ? ")
-		errMsgCases += "WHEN id = ? THEN ? "
+		errMsgCases.WriteString("WHEN id = ? THEN ? ")
 	}
 	// status CASE 参数
 	for _, id := range ids {
@@ -295,10 +356,8 @@ func (r *TaskRepository) BatchSetStatus(ctx context.Context, statuses map[int64]
 		args = append(args, id)
 	}
 
-	statement := "UPDATE task SET status = CASE " + statusCases.String() + "END, error_message = CASE " + errMsgCases + "END WHERE id IN (" + strings.Repeat("?,", len(ids)-1) + "?)"
-	result := r.GORM().WithContext(ctx).Exec(statement, args...)
-
-	return result.Error
+	statement := "UPDATE task SET status = CASE " + statusCases.String() + "END, error_message = CASE " + errMsgCases.String() + "END WHERE id IN (" + strings.Repeat("?,", len(ids)-1) + "?)"
+	return r.GORM().WithContext(ctx).Exec(statement, args...).Error
 }
 
 // ListTaskTree 获取任务树列表：核心行圈定（id/pid/has_child/status 条件不变）后按 id 集批量
