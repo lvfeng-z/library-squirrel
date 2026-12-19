@@ -17,6 +17,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/winfs"
 	"github.com/library-squirrel/backend/database"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/storeRegistry"
@@ -104,7 +105,10 @@ func (s *Service) PlaceIngest(ctx context.Context, intentIds []int64) error {
 		if err := os.MkdirAll(filepath.Dir(finalAbs), 0o755); err != nil {
 			return fmt.Errorf("创建最终目录失败(%s): %w", row.FilePath, err)
 		}
-		if err := os.Rename(filepath.Join(workDir, row.StagingPath), finalAbs); err != nil {
+		// 提交序列不可中断（「序列一旦进入须走完」）：重试等待不挂执行 ctx（Background）；
+		// 覆盖语义保持 os.Rename 原状（同路径活行复用的重下覆写）。重试期间抑制登记保持生效
+		// （方法级 defer 统一释放，语义不变）
+		if err := winfs.RenameAtomic(context.Background(), filepath.Join(workDir, row.StagingPath), finalAbs, winfs.RenameOptions{}); err != nil {
 			return fmt.Errorf("暂存移入最终路径失败(%s): %w", row.FilePath, err)
 		}
 	}
@@ -281,7 +285,8 @@ func returnFileToStaging(finalAbs, workDir, stagingRel string) error {
 	if err := os.Remove(stagingAbs); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("清理暂存目标失败: %w", err)
 	}
-	if err := os.Rename(finalAbs, stagingAbs); err != nil {
+	// 撤回/恢复链同提交序列：不可中断，重试等待不挂执行 ctx；覆盖语义保持原状
+	if err := winfs.RenameAtomic(context.Background(), finalAbs, stagingAbs, winfs.RenameOptions{}); err != nil {
 		return fmt.Errorf("退回暂存失败: %w", err)
 	}
 	return nil

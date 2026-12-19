@@ -3,11 +3,14 @@ package staging
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/library-squirrel/backend/base/winfs"
 )
 
 // TestMintScopeKeyUnique 铸造键唯一性：多次铸造不撞键，且形态过键校验（hex、32 字符）——
@@ -197,4 +200,72 @@ func TestRemoveScope(t *testing.T) {
 	if err := RemoveScope(ctx, "", OwnerMerge, "m1"); err != nil {
 		t.Fatalf("空 workDir 应无操作: %v", err)
 	}
+}
+
+// withRenameScopeDir 测试期替换作用域定名缝（故障注入），测试结束恢复原实现。
+func withRenameScopeDir(t *testing.T, fake func(ctx context.Context, tempDir, finalDir string) error) {
+	t.Helper()
+	orig := renameScopeDir
+	renameScopeDir = fake
+	t.Cleanup(func() { renameScopeDir = orig })
+}
+
+// assertNoTempResidue 属主根内无 .tmp-* 临时目录残留（定名失败的清理契约）。
+func assertNoTempResidue(t *testing.T, workDir string, owner Owner) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(workDir, "staging", string(owner)))
+	if err != nil {
+		t.Fatalf("读属主根失败: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), tempScopeDirPrefix) {
+			t.Fatalf("定名失败后存在临时目录残留: %s", e.Name())
+		}
+	}
+}
+
+// TestCreateScopeRenameFailureCleanupContract 定名失败清理契约：重试耗尽形态错误（生产
+// ErrTransientExhausted 包装链形态）经「作用域目录定名失败」包装原样可辨（三级包装透传
+// 分类语义），且临时目录回收、正式目录不产生。
+func TestCreateScopeRenameFailureCleanupContract(t *testing.T) {
+	workDir := t.TempDir()
+	withRenameScopeDir(t, func(context.Context, string, string) error {
+		return fmt.Errorf("%w(attempts=4): rename 模拟 → 占用: 模拟占用错误", winfs.ErrTransientExhausted)
+	})
+	dir, err := CreateScope(context.Background(), workDir, OwnerDownload, "77", "files")
+	if err == nil {
+		t.Fatal("定名失败应上抛")
+	}
+	if !strings.Contains(err.Error(), "作用域目录定名失败") {
+		t.Fatalf("失败应保持既有文案锚: %v", err)
+	}
+	if !errors.Is(err, winfs.ErrTransientExhausted) {
+		t.Fatalf("重试耗尽哨兵应穿透包装链: %v", err)
+	}
+	if pathExists(t, dir) {
+		t.Fatalf("失败后正式目录不应产生: %s", dir)
+	}
+	assertNoTempResidue(t, workDir, OwnerDownload)
+}
+
+// TestCreateScopeRenameCancelPropagation 取消链挂接：CreateScope 的 ctx 贯通到定名调用点，
+// 已取消的 ctx 在重试等待让位后上抛可辨的 context.Canceled（经既有「作用域目录定名失败」
+// 包装），临时目录照常回收。
+func TestCreateScopeRenameCancelPropagation(t *testing.T) {
+	workDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var gotCtx context.Context
+	withRenameScopeDir(t, func(callCtx context.Context, _, _ string) error {
+		gotCtx = callCtx
+		return callCtx.Err() // 模拟 winfs 重试等待让位于取消的上抛形态
+	})
+	_, err := CreateScope(ctx, workDir, OwnerDownload, "78", "files")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消应穿透包装链可辨: %v", err)
+	}
+	if gotCtx != ctx {
+		t.Fatal("定名调用点未收到传入的取消链 ctx")
+	}
+	assertNoTempResidue(t, workDir, OwnerDownload)
 }

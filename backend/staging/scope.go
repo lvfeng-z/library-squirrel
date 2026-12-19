@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/library-squirrel/backend/base/winfs"
 )
 
 // scopeDescFileName 作用域描述文件名（每个作用域目录内一份）。
@@ -27,6 +29,13 @@ const tempScopeDirPrefix = ".tmp-"
 // scopeKeyPattern 作用域键字符集：1-128 位字母/数字/下划线/连字符。任务 ID（纯数字）与铸造键
 // （hex）均在其内；排除路径分隔符与点号，保证键是安全的单段目录名。
 var scopeKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// renameScopeDir 作用域目录定名调用点：经 winfs 有界瞬态重试（进程外扫描句柄类瞬态占用
+// 退避等待，ctx 取消立即让位）+ 内核级不覆盖（目标竞现时拒绝而非覆盖既有作用域）。包级
+// 变量为测试故障注入缝。
+var renameScopeDir = func(ctx context.Context, tempDir, finalDir string) error {
+	return winfs.RenameAtomic(ctx, tempDir, finalDir, winfs.RenameOptions{NoReplace: true})
+}
 
 // ScopeDescription 作用域自证描述（目录内 scope.json 的内容）。
 type ScopeDescription struct {
@@ -77,7 +86,7 @@ func CreateScope(ctx context.Context, workDir string, owner Owner, scopeKey, con
 		ContentShape: contentShape,
 		CreatedAt:    time.Now().UnixMilli(),
 	}
-	return materializeScope(workDir, owner, desc)
+	return materializeScope(ctx, workDir, owner, desc)
 }
 
 // CreateExportScope 创建导出作用域：目录内只放描述，物理临时文件由导出执行面写在目标目录
@@ -104,7 +113,7 @@ func CreateExportScope(ctx context.Context, workDir, scopeKey, contentShape stri
 		CreatedAt:    time.Now().UnixMilli(),
 		Export:       &ledger,
 	}
-	return materializeScope(workDir, OwnerExport, desc)
+	return materializeScope(ctx, workDir, OwnerExport, desc)
 }
 
 // validateScopeIdentity 创建入口共用的身份校验：属主已登记、键为安全单段目录名、内容形态非空。
@@ -121,9 +130,9 @@ func validateScopeIdentity(owner Owner, scopeKey, contentShape string) error {
 	return nil
 }
 
-// materializeScope 落盘作用域目录：临时名目录内写好描述 → rename 正式名。任一步失败即回收
-// 临时目录，不留半成品。
-func materializeScope(workDir string, owner Owner, desc ScopeDescription) (string, error) {
+// materializeScope 落盘作用域目录：临时名目录内写好描述 → rename 正式名（winfs 有界瞬态
+// 重试，重试等待经 ctx 让位取消）。任一步失败即回收临时目录，不留半成品。
+func materializeScope(ctx context.Context, workDir string, owner Owner, desc ScopeDescription) (string, error) {
 	rootAbs := ownerRootPath(workDir, owner)
 	if err := os.MkdirAll(rootAbs, 0o755); err != nil {
 		return "", fmt.Errorf("创建属主根目录失败: %w", err)
@@ -147,7 +156,7 @@ func materializeScope(workDir string, owner Owner, desc ScopeDescription) (strin
 		_ = os.RemoveAll(tempDir)
 		return "", fmt.Errorf("写入作用域描述失败: %w", err)
 	}
-	if err := os.Rename(tempDir, finalDir); err != nil {
+	if err := renameScopeDir(ctx, tempDir, finalDir); err != nil {
 		_ = os.RemoveAll(tempDir)
 		return "", fmt.Errorf("作用域目录定名失败: %w", err)
 	}

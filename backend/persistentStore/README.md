@@ -39,7 +39,7 @@
 persistent_store 行的创建只走四调用序列（非事务写入 API 不存在），崩溃后凭登记账本精确收口：
 
 - **登记表 `store_ingest_journal`**（本模块自有账本，每文件一行）：`file_path`（最终落位路径，relPath 域正斜杠）、`staging_path`（内容当前所在暂存位置，处置为退回暂存时的退回目标）、`workdir`（登记时的库根——恢复只处理匹配行，不匹配行保留并记 Warn）、`abort_action`（调用方登记时声明的撤回处置：退回暂存/丢弃，**必填无默认**——该轨能否续传、是否可重产只有调用方知道，本模块只执行不推断）。无状态列：登记行存在 ⟺ 该次入库未提交。
-- **四调用序列**：`PrepareIngest`（登记意图，独立事务立即提交，返回登记行 ID 清单）→ `PlaceIngest`（暂存同卷 rename 落位最终路径，操作抑制内置）→ `CommitIngest`（调用方业务事务内建 persistent_store 行 + **删登记行，两动作同事务**，ctx 未携带事务显式拒绝）→ 异常路径 `AbortIngest`（按各行登记声明的处置撤回，幂等）。调用方自持业务事务，编排归发起方（ORCHESTRATION_BY_CALLER）。
+- **四调用序列**：`PrepareIngest`（登记意图，独立事务立即提交，返回登记行 ID 清单）→ `PlaceIngest`（暂存同卷 rename 落位最终路径，操作抑制内置；rename 经 `base/winfs` 有界瞬态重试——进程外扫描句柄类占用最多 3 次退避 250/500/1000ms，覆盖语义保持原状，提交序列不可中断故重试等待不挂执行 ctx，抑制登记在重试期间保持生效）→ `CommitIngest`（调用方业务事务内建 persistent_store 行 + **删登记行，两动作同事务**，ctx 未携带事务显式拒绝）→ 异常路径 `AbortIngest`（按各行登记声明的处置撤回，幂等，退回暂存的 rename 同挂瞬态重试）。调用方自持业务事务，编排归发起方（ORCHESTRATION_BY_CALLER）。
 - **判据精确性**：删登记行与建行同事务——两行不可能一个存在另一个不存在。「行已建、引用未写」由业务事务原子性覆盖；「文件已落位、行未建」由先于落位持久化的登记行覆盖。
 - **启动恢复 `RecoverIngest`**：app 启动序列调用（早于 fsmonitor 启动），逐登记行按「文件在最终路径与否 × 登记处置」收口——退回暂存（退回不可达时删文件兜底 + Warn）、丢弃删文件、未落位仅删登记行；单行失败不阻断其余行（登记行保留下次启动重试），工作目录未配置时短路返回。
 - **撤回处置为何由调用方声明**：退回暂存的价值限于可续传轨（退回后恢复会话可直达提交点，保住已下载字节）；derived 一次性产物等退回无收益，声明丢弃。声明随登记行持久化，撤回与恢复同源执行。
@@ -48,7 +48,7 @@ persistent_store 行的创建只走四调用序列（非事务写入 API 不存�
 
 ## 依赖关系
 
-- 依赖：workDir 提供者（根目录）
+- 依赖：workDir 提供者（根目录）、`base/winfs`（落位/退回 rename 的瞬态重试与 errno 分类）
 - 被依赖：**download**（提交点入库事务 StoreIngestor）、**import**（回灌入库 StoreIngestOperator，share-receive 执行器经其复用）、**resource**（merge 产物提交点 StoreIngestor）、**work**（软删除经 `DeleteWithBackup` 移文件并软删记录，复原经 `RestoreByIds` 复活，purge 经 `DeleteUnscopedByIds` 物理删行）、**taskManager**（替换前置软删 StoreReplacer / 失败回滚派生与复活 StoreBackupReader）、**recycleBin**（复原编排 StoreRestorer + 文件条目清理 StoreCleaner）、**fsmonitor**（StoreReader 对账 + 裁决失效经 MarkInvalid）、**assetserver**（/store/ 状态路由 ResolveFileState）、**backupGovernance**（BackupReferencer：引用集投影 `ListReferencedBackupIDs`（Unscoped 含已删行）、悬空清列 `ClearBackupRefsByBackupIDs`、非法活行防御清列）、**extension**（插件库查询：仓储 `ListByIds` 批量读 store 行组装活行摘要，软删行经 scope 自动排除）
 
 ## 关键设计

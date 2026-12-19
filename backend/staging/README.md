@@ -45,10 +45,11 @@
 - 作用域路径属 absPath 域（含 workDir 的绝对路径），仅供 os.* 文件系统调用点现场消费、不入库；入 DB 的暂存相对路径（如收件 `manifest_path`）为 relPath 域正斜杠。
 
 ## 依赖关系
-- 依赖：`base/logger`（清扫日志）
+- 依赖：`base/logger`（清扫日志）、`base/winfs`（定名 rename 的瞬态重试与 errno 分类）
 - 被依赖：app.go（启动清扫装配）、task（download/share-receive 两任务属主根的薄封装）、resource（merge）、export——消费方一律经本包入口创建作用域
 
 ## 关键设计
 - **原子创建**：先建临时名目录、在其内写好描述、再 rename 为正式名（同卷目录 rename 原子），「目录存在 ⟺ 描述在」恒成立；无描述/描述损坏目录只能来自外部改动。绕过本入口自建目录即破坏该不变量。
+- **定名瞬态重试**：定名 rename 经 `base/winfs` 有界瞬态重试——进程外扫描句柄类占用（杀软实时防护/索引器，sharing-violation/access-denied 两 errno）最多 3 次退避重试（250/500/1000ms，总增时延 ≤1.75s），重试等待经 ctx 让位取消（不把可中断段变相拉长）；内核级不覆盖（MoveFileEx 不带 REPLACE_EXISTING，目标竞现时拒绝而非覆盖既有作用域）。耗尽仍失败保持现语义：`RemoveAll(tempDir)` + 「作用域目录定名失败」包装上抛（错误携重试耗尽哨兵、attempts 与 errno 分类留证）；真权限拒绝与其余 errno 不重试原样透传。
 - **清扫时序契约**：`SweepAtStartup` 须在启动序列中先于任何能创建作用域的服务同步调用（app.go 装配保证）——此后创建的作用域不进本次清扫，不存在在途作用域被误回收的并发窗口。
 - **健壮性**：单个回收失败不中断其余目录（记 Warn 留待下次启动重试，幂等）。
