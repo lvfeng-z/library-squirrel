@@ -227,6 +227,16 @@ type ManagedTask struct {
 	// parentRef 所属父任务（AddChild 建立），used by setState 增量维护父任务状态计数
 	parentRef atomic.Pointer[ParentTask]
 
+	// 冷加载持久化证据：构造时 DB 行即为稳定态（上会话落库的执行前稳态）时置位，作为
+	// 无内存写入历史的暂停请求的已提交复用证据；接受启动/恢复命令（进入瞬态）后清除
+	persistSettled atomic.Bool
+	// 当前暂停命令的持久化确认证据（actor 暂停处理登记、接口收口读取；actor 串行处理
+	// 保证同一时刻至多一个在途登记）。原子指针承载避免与收口读取交错
+	pauseAckEvidence atomic.Pointer[pauseAckEntry]
+	// 执行轮在途标志：进入执行主体前置位、本轮收尾（槽位释放与清理完成）后复位——
+	// 优雅关闭的驻留态收敛判定据此等待真实执行退出（不靠固定 sleep 代替完成证明）
+	executing atomic.Bool
+
 	// 回调函数
 	onStateChange func(taskId int64, oldState, newState TaskState, errMsg string)
 	onProgress    func(taskId int64, total int64, finished int64)
@@ -523,8 +533,12 @@ func isTerminalState(s TaskState) bool {
 // 终态（Finished/Failed/PartlyFinished）在对象已接受过启动命令后不再接受旧启动命令——
 // 冷加载对象（终态行重试/重开）的首条启动命令属既有入口的新轮派发，照常放行；控制对象
 // 生命周期已结束（任务级 ctx 取消：跳过收口取消、actor 退出善后期）不接受启动命令；
-// 执行轮次的 runCtx 取消只结束本轮，已暂停任务仍可经恢复命令进入新一轮
+// 执行轮次的 runCtx 取消只结束本轮，已暂停任务仍可经恢复命令进入新一轮。优雅关闭开始后
+// 一律拒绝（关闭阶段不再接受新启动/恢复/唤醒，等待中与暂存的重放命令按不可执行回执）
 func (m *ManagedTask) canAcceptNewRun() bool {
+	if m.manager != nil && m.manager.shuttingDown.Load() {
+		return false
+	}
 	if isTerminalState(m.GetState()) && m.runAccepted.Load() {
 		return false
 	}
@@ -550,6 +564,14 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 		return
 	}
 	m.runAccepted.Store(true)
+	// 接受运行命令即离开上一稳定态：清除构造期持久化证据（DB 行不再代表当前稳态），并
+	// 撤销在途暂停持久化等待——恢复进入瞬态使尚未提交的旧暂停写入失效（通道行同步移除，
+	// 过时 Paused 快照不再落库）；在途等待者经通道行移除被取代（pauseAckEvidence 保留旧
+	// 等待者供收口读取取代结果，下次暂停登记时覆盖）
+	m.persistSettled.Store(false)
+	if m.manager != nil {
+		m.manager.cancelPendingPause(m.taskId)
+	}
 	// 显式恢复命令即明确恢复信号：置位后随排队/等待状态中转，执行入口消费——恢复经等待
 	// 队列重新排队后进入执行时续传分叉不丢失（疑点1 修复的置位点）
 	if cmd.kind == cmdResume {
@@ -594,6 +616,9 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 		watch(stopWatcher)
 	}()
 
+	// 执行轮在途标志置位：优雅关闭的驻留态收敛判定据此等待真实执行退出（不用固定 sleep
+	// 代替完成证明）；本轮收尾（槽位释放与清理完成）后复位
+	m.executing.Store(true)
 	// 执行策略主体(阻塞在此,可被 watcher 的 runCancel 中断)
 	result := m.runStrategy()
 
@@ -616,6 +641,7 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 	// 此处不再处置（防清理双跑致前端双推）。控制对象已随取消退出：暂存尾部与命令通道中的
 	// 带应答命令逐一回执结束，通道残留此后由善后消费兜底
 	if result == runResultSkipped {
+		m.executing.Store(false)
 		m.closeUnreachableCmdAcks(m.pendingCmds)
 		m.pendingCmds = nil
 		m.closeUnreachableQueuedCmds()
@@ -632,6 +658,9 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 		m.releaseSlot()
 		m.manager.dispatchFromQueue()
 	}
+	// 本轮执行收尾完成（槽位已释放、终态清理已执行）：复位在途标志——此后仅余命令重放，
+	// 不再有执行退出路径
+	m.executing.Store(false)
 
 	// 处理 watcher 累积的命令(按序)：每条命令处理前先查启动资格，终态或控制对象退出即停止
 	// 重放——剩余带应答命令（暂存列表尾部与命令通道缓冲中的）逐一回执结束，不触发新一轮执行
@@ -968,6 +997,12 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 	}
 	m.notifyInterrupt(false)
 	m.setState(TaskStatePaused)
+	// 暂停应答附持久化确认证据：稳定态写入已登记（setState 回调链）——等待其提交或在途
+	// 版本复用/无版本证据的判定在登记时一并落定，接口收口按此证据等待数据库提交
+	m.pauseAckEvidence.Store(func() *pauseAckEntry {
+		waiter, ok := m.manager.registerPersistWait(m.taskId, m.persistSettled.Load())
+		return &pauseAckEntry{waiter: waiter, ok: ok}
+	}())
 	// 测点：暂停链三时点之二（内存摘队，actor 侧 Paused 置位）
 	if probe.On() {
 		probe.Emit("pause_mem", map[string]any{"task_id": m.taskId, "at": "state_paused"})
@@ -1470,6 +1505,19 @@ var (
 	// ErrTreeCreationUnfinished 执行入口创建状态守卫：请求任务所属的任务树流式创建尚未收尾
 	//（创建中）或已放弃待清理，派发前拒绝本次执行操作
 	ErrTreeCreationUnfinished = errors.New("任务树尚未创建完成，不能执行")
+	// ErrManagerShuttingDown 优雅关闭开始后的执行/恢复入口拒绝：关闭阶段不再接受新执行操作
+	ErrManagerShuttingDown = errors.New("任务管理器正在关闭，不能开始或恢复任务")
+	// 暂停持久化确认失败的三类可识别原因（接口按目标聚合返回，保留已成功结果）：
+	// 被取代=目标版本尚未提交即被较新状态覆盖（恢复/停止/新暂停）；缺行=目标行已删除
+	// 不可确认；超时=等待预算内未获得提交证明（更新不丢失，批量通道继续重试）
+	ErrPausePersistSuperseded  = errors.New("暂停已被后续操作取代")
+	ErrPausePersistMissing     = errors.New("任务行已删除，暂停状态无法确认")
+	ErrPausePersistTimeout     = errors.New("等待暂停状态落库超时")
+	ErrPausePersistUnconfirmed = errors.New("暂停状态无持久化证据，不可确认")
+	// ErrPauseNotPausable 冷加载判定的显式不可暂停：目标行未派发（Created）或状态不可暂停
+	ErrPauseNotPausable = errors.New("任务未在执行中，不能暂停")
+	// ErrPauseTargetNotFound 冷加载判定的目标不存在：请求 ID 无对应任务行（已删除或无效）
+	ErrPauseTargetNotFound = errors.New("任务不存在，不能暂停")
 )
 
 // TaskManagerError 任务管理器错误

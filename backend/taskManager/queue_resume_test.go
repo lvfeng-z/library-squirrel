@@ -636,8 +636,10 @@ func TestResumeDuringPauseClosureRunsOnce(t *testing.T) {
 	strat.releasePark(1)
 	select {
 	case err := <-pauseDone:
-		if err != nil {
-			t.Fatalf("暂停应失败前收尾成功: %v", err)
+		// 恢复命令在暂停收尾后立即接受：旧暂停尚未提交即被恢复取代（持久化从未落库），
+		// 接口如实返回取代错误——恢复进入瞬态使尚未完成的旧暂停请求失效，不得报整批成功
+		if !errors.Is(err, ErrPausePersistSuperseded) {
+			t.Fatalf("暂停应如实返回被恢复取代错误, 实际 %v", err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("暂停收尾未返回")
@@ -1301,10 +1303,11 @@ func TestStopAndPluginStopPostRejectedKeepWaitingAdvancing(t *testing.T) {
 		pauseAck := parkQueuedTaskForPause(t, strat, mt2)
 		fillCmdChWithStaleWakes(t, mt2)
 
-		// 批量停止：摘队后拒投 → 按同一控制对象与排队身份恢复等待资格（停止调用对独立
-		// 任务不回传应答异常，恢复结果以队列与状态断言）
-		if err := mgr.StopTaskTrees(context.Background(), []int64{2}); err != nil {
-			t.Fatalf("批量停止调用不应失败: %v", err)
+		// 批量停止：摘队后拒投 → 按同一控制对象与排队身份恢复等待资格。接口如实返回部分
+		// 失败错误（拒投目标未被停止，不得报整批成功），恢复结果以队列与状态断言
+		err := mgr.StopTaskTrees(context.Background(), []int64{2})
+		if !errors.Is(err, ErrCmdQueueFull) {
+			t.Fatalf("批量停止应如实返回拒投部分失败错误, 实际 %v", err)
 		}
 		if !queueContains(mgr, 2) {
 			t.Fatal("停止拒投后应恢复等待队列资格")
@@ -1900,4 +1903,298 @@ func TestConfirmCoordinationWithBatchPause(t *testing.T) {
 			t.Fatalf("答复后的任务应正常完成落盘: %+v ok=%v", u, ok)
 		}
 	})
+}
+
+// TestStopTreeRejectedKeepsQueuedTargetAlive 故障注入：整树停止部分拒投（疑点2——修复前
+// cleanupStoppedTree 无条件按整树收口，把命令未接受的存活目标从 taskMap/parentMap 移出，
+// 目标变成登记之外的幽灵任务：仍在队列、唤醒后照常抢槽执行）。修复后拒投目标等待资格
+// 恢复、整树不收口（登记完好、目标继续存活并可被再次停止收口），接口如实返回部分失败
+// 错误——停止成功语义与暂停一致：有拒投不得报整批成功
+func TestStopTreeRejectedKeepsQueuedTargetAlive(t *testing.T) {
+	parent := newBuiltinTask(10, "queueProbe")
+	parent.HasChild = sql.NullBool{Bool: true, Valid: true}
+	leaf1 := newBuiltinTask(1, "queueProbe")
+	leaf1.Pid = sql.NullInt64{Int64: 10, Valid: true}
+	leaf2 := newBuiltinTask(2, "queueProbe")
+	leaf2.Pid = sql.NullInt64{Int64: 10, Valid: true}
+	repo := newFakeBuiltinRepo(parent, leaf1, leaf2)
+	strat := newQueueProbeStrategy()
+	strat.regGate(1)
+	strat.regGate(2)
+	strat.regPark(2)
+	mgr := NewManager(1, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"queueProbe": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	// 整树启动：并发 1——先派发的叶子占槽执行（闸门驻留），后派发的排队等待（两个叶子的
+	// 派发竞速顺序不定，按实际进入执行者自适应区分执行者与排队者）
+	if err := mgr.StartTaskTrees(context.Background(), []int64{10}); err != nil {
+		t.Fatalf("整树启动失败: %v", err)
+	}
+	var runnerID int64
+	select {
+	case runnerID = <-strat.enteredIDs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未有叶子进入执行")
+	}
+	var queuedID int64
+	if runnerID == 1 {
+		queuedID = 2
+	} else {
+		queuedID = 1
+	}
+	waitState(t, mgr, queuedID, TaskStateWaiting, 3*time.Second)
+	mt1 := managedTaskOf(mgr, 1)
+	mt2 := managedTaskOf(mgr, 2)
+	if mt1 == nil || mt2 == nil {
+		t.Fatal("两个叶子应已载入内存")
+	}
+	// 执行者的应答等待上界注入缩短（整树停止对其应答超时构成部分失败之一）
+	runner := mt2
+	if runnerID == 1 {
+		runner = mt1
+	}
+	runner.ackWaitTimeout = 250 * time.Millisecond
+	queued := mt2
+	if queuedID == 1 {
+		queued = mt1
+	}
+
+	// 排队叶子驻留暂停收尾停留点（不消费命令），填满命令通道构造拒投
+	pauseAck := parkQueuedTaskForPause(t, strat, queued)
+	fillCmdChWithStaleWakes(t, queued)
+
+	// 整树停止：执行者应答超时、排队者拒投——接口返回部分失败错误，整树不收口
+	err := mgr.StopTaskTrees(context.Background(), []int64{10})
+	if !errors.Is(err, ErrCmdQueueFull) || !errors.Is(err, ErrTaskAckTimeout) {
+		t.Fatalf("整树停止部分拒投应返回可识别部分失败错误, 实际 %v", err)
+	}
+	mgr.mu.RLock()
+	_, parentKept := mgr.parentMap[10]
+	_, queuedKept := mgr.taskMap[queuedID]
+	mgr.mu.RUnlock()
+	if !parentKept {
+		t.Fatal("存在拒投目标时父树不应被整树收口（parentMap 应保留）")
+	}
+	if !queuedKept {
+		t.Fatal("拒投目标应保留内存登记（taskMap 不移除——移除即幽灵任务）")
+	}
+
+	// 放行停留点：排队叶子暂停收尾达 Paused（对象存活、登记完好，未成幽灵）
+	strat.releasePark(queuedID)
+	select {
+	case ackErr := <-pauseAck:
+		if ackErr != nil {
+			t.Fatalf("排队叶子的暂停收尾应答应成功: %v", ackErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("排队叶子暂停收尾未返回")
+	}
+	waitTaskStatePtr(t, queued, TaskStatePaused, "排队叶子应暂停收尾")
+	// 收场执行者：释放闸门后经停止收口 Failed
+	strat.releaseGate(runnerID)
+
+	// 再次整树停止：命令通道已被 actor 消费腾空，排队叶子（Paused）停止命令被接受并应答——
+	// 全部目标收口后整树清理完成。停止的中断通知经停留点会合（注册停留点后进入即放行）
+	deadline := time.Now().Add(3 * time.Second)
+	for len(queued.cmdCh) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("填充命令未被 actor 消费腾空, 仍 %d 条", len(queued.cmdCh))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	strat.regPark(queuedID)
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- mgr.StopTaskTrees(context.Background(), []int64{10}) }()
+	select {
+	case id := <-strat.parkedIDs:
+		if id != queuedID {
+			t.Fatalf("停留点应属于排队叶子 %d, 实际 %d", queuedID, id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("排队叶子停止通知未进入停留点")
+	}
+	strat.releasePark(queuedID)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("再次整树停止应全部收口成功: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("再次整树停止未返回")
+	}
+	waitTaskStatePtr(t, queued, TaskStateFailed, "排队叶子应被停止收口为 Failed")
+	mgr.mu.RLock()
+	_, parentLeft := mgr.parentMap[10]
+	mgr.mu.RUnlock()
+	if parentLeft {
+		t.Fatal("全部目标收口后父树应完成清理（parentMap 摘除）")
+	}
+}
+
+// coldLoadRepo 冷加载判定测试仓储：按行表返回（ListTaskTreeCore 忽略请求 id，行表即全量）
+type coldLoadRepo struct {
+	tasks []*domain.Task
+}
+
+func (r *coldLoadRepo) ListTaskTreeCore(ctx context.Context, taskIds []int64, includeStatus ...task.TaskStatusEnum) ([]*domain.Task, error) {
+	return r.tasks, nil
+}
+
+func (r *coldLoadRepo) SetTaskTreeStatus(ctx context.Context, taskIds []int64, status task.TaskStatusEnum, includeStatus ...task.TaskStatusEnum) (int64, error) {
+	return 0, nil
+}
+
+func (r *coldLoadRepo) BatchSetStatus(ctx context.Context, statuses map[int64]task.StatusUpdate) error {
+	return nil
+}
+
+func (r *coldLoadRepo) ListBySiteAndSiteWorkID(ctx context.Context, siteId int64, siteWorkId string) ([]*domain.Task, error) {
+	return nil, nil
+}
+
+// newColdLoadRow 构造指定状态的任务行
+func newColdLoadRow(id int64, status TaskState) *domain.Task {
+	t := newBuiltinTask(id, "queueProbe")
+	t.Status = int(status)
+	return t
+}
+
+// TestResolveColdPauseTargetsClassifications 冷加载判定分类：已持久化 Paused（幂等成功，
+// 禁止重建 actor——判定后内存无对象）、未派发 Created（显式不可暂停）、全部终态（既有
+// 不可处理错误）、不存在（显式错误）、混合树部分 Paused（幂等成功，终态兄弟合法跳过）
+func TestResolveColdPauseTargetsClassifications(t *testing.T) {
+	parent := newBuiltinTask(20, "queueProbe")
+	parent.HasChild = sql.NullBool{Bool: true, Valid: true}
+	mixedPaused := newColdLoadRow(21, TaskStatePaused)
+	mixedPaused.Pid = sql.NullInt64{Int64: 20, Valid: true}
+	mixedDone := newColdLoadRow(22, TaskStateFinished)
+	mixedDone.Pid = sql.NullInt64{Int64: 20, Valid: true}
+	allCreatedParent := newBuiltinTask(30, "queueProbe")
+	allCreatedParent.HasChild = sql.NullBool{Bool: true, Valid: true}
+	createdChild := newBuiltinTask(31, "queueProbe")
+	createdChild.Pid = sql.NullInt64{Int64: 30, Valid: true}
+	repo := &coldLoadRepo{tasks: []*domain.Task{
+		newColdLoadRow(1, TaskStatePaused),   // 已持久化 Paused
+		newColdLoadRow(2, TaskStateCreated),  // 未派发
+		newColdLoadRow(3, TaskStateFinished), // 终态
+		parent, mixedPaused, mixedDone,       // 混合树（Paused+终态）
+		allCreatedParent, createdChild, // 全 Created 父树
+	}}
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	settled, retry, failures, err := mgr.resolveColdPauseTargets(context.Background(), []int64{1, 2, 3, 4, 20, 30})
+	if err != nil {
+		t.Fatalf("冷加载判定不应报查询错误: %v", err)
+	}
+	if len(retry) != 0 {
+		t.Fatalf("无内存对象时不应有转活动路径目标, 实际 %v", retry)
+	}
+	if _, ok := settled[1]; !ok {
+		t.Fatal("已持久化 Paused 应幂等成功")
+	}
+	if _, ok := settled[20]; !ok {
+		t.Fatal("混合树含 Paused 子应幂等成功（终态兄弟合法跳过）")
+	}
+	if len(settled) != 2 {
+		t.Fatalf("幂等成功集合应恰为 2 项, 实际 %v", settled)
+	}
+	if failures[2] != ErrPauseNotPausable {
+		t.Fatalf("未派发 Created 应显式不可暂停, 实际 %v", failures[2])
+	}
+	if failures[3] != ErrTaskNotProcessing {
+		t.Fatalf("终态行应按既有不可处理错误, 实际 %v", failures[3])
+	}
+	if failures[4] != ErrPauseTargetNotFound {
+		t.Fatalf("不存在应显式报错, 实际 %v", failures[4])
+	}
+	if failures[30] != ErrPauseNotPausable {
+		t.Fatalf("全 Created 父树应显式不可暂停, 实际 %v", failures[30])
+	}
+	if len(failures) != 4 {
+		t.Fatalf("失败集合应恰为 4 项, 实际 %v", failures)
+	}
+	// 禁止重建 actor：判定路径零对象创建
+	mgr.mu.RLock()
+	empty := len(mgr.taskMap) == 0 && len(mgr.parentMap) == 0
+	mgr.mu.RUnlock()
+	if !empty {
+		t.Fatal("冷加载判定不得构建内存对象（幂等成功不重建 actor）")
+	}
+}
+
+// TestResolveColdPauseTargetsReroutesPublishedObjects 冷加载线性化：批查期间对象已发布
+// 到内存（开始/恢复/重试的树装载）即转活动对象路径重取状态——Waiting 实际瞬态不得凭
+// DB 最近稳定 Paused 判为已暂停
+func TestResolveColdPauseTargetsReroutesPublishedObjects(t *testing.T) {
+	repo := &coldLoadRepo{tasks: []*domain.Task{newColdLoadRow(1, TaskStatePaused)}}
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	// 发布前：按 DB 行判定幂等成功
+	settled, retry, _, err := mgr.resolveColdPauseTargets(context.Background(), []int64{1})
+	if err != nil || len(settled) != 1 || len(retry) != 0 {
+		t.Fatalf("发布前应按 DB Paused 判定成功: settled=%v retry=%v err=%v", settled, retry, err)
+	}
+
+	// 批查后对象发布（等待队列实际瞬态，actor 已派发）——锁内复核转活动路径
+	mt := newTestManagedTask()
+	mt.taskId = 1
+	mt.manager = mgr
+	mt.setState(TaskStateWaiting)
+	mt.actorStarted.Store(true)
+	mgr.mu.Lock()
+	mgr.taskMap[1] = mt
+	mgr.mu.Unlock()
+	settled, retry, _, err = mgr.resolveColdPauseTargets(context.Background(), []int64{1})
+	if err != nil {
+		t.Fatalf("复核判定不应报错: %v", err)
+	}
+	if len(settled) != 0 || len(retry) != 1 || retry[0] != 1 {
+		t.Fatalf("已发布对象应转活动路径（不得沿用 DB Paused 判已暂停）: settled=%v retry=%v", settled, retry)
+	}
+}
+
+// TestPauseSupersededByTerminalWrite 停止/删除协调：暂停稳定态写入在途（未提交）时任务
+// 被停止——终态即时写覆盖通道行，在途暂停等待者被取代（旧暂停失效），终态落库为权威状态；
+// 迟到确认不得覆盖新状态
+func TestPauseSupersededByTerminalWrite(t *testing.T) {
+	db, repo, _ := newBatchStatusTestDB(t)
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	const id = int64(90_000_001)
+	seedTaskRows(t, repo, id, 1)
+	mgr.addToPending(id, task.TaskStatusEnum(TaskStatePaused), "")
+	waiter, ok := mgr.registerPersistWait(id, false)
+	if !ok || waiter == nil {
+		t.Fatalf("通道行在位应登记等待, ok=%v waiter=%v", ok, waiter)
+	}
+
+	// 停止（setFailed 终态即时写）：通道 Paused 行被移除并即时落库 Failed
+	mgr.addToPending(id, task.TaskStatusFailed, "任务被用户停止")
+
+	select {
+	case o := <-waiter.ch:
+		if !o.superseded {
+			t.Fatalf("在途暂停等待者应被终态取代, 实际 %+v", o)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("在途暂停等待者未收到取代结果")
+	}
+	mgr.pendingMu.Lock()
+	_, hasRow := mgr.pendingStatusUpdates[id]
+	gen := mgr.committedGen[id]
+	mgr.pendingMu.Unlock()
+	if hasRow {
+		t.Fatal("终态覆盖后通道不应残留 Paused 行（过时快照不落库）")
+	}
+	if gen == 0 {
+		t.Fatal("终态提交应推进提交版本")
+	}
+	got := readTaskStatuses(t, db, id, 1)
+	if g := got[id]; g.Status != task.TaskStatusFailed {
+		t.Fatalf("终态应即时落库 Failed, 实际 %+v", g)
+	}
 }

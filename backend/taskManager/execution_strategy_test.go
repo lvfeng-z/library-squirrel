@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"sync"
 	"testing"
@@ -18,9 +19,10 @@ import (
 
 // fakeBuiltinRepo 策略路径测试仓储桩：仅 ListTaskTreeCore 有值，其余记录调用
 type fakeBuiltinRepo struct {
-	mu       sync.Mutex
-	tasks    []*domain.Task
-	statuses map[int64]task.StatusUpdate
+	mu         sync.Mutex
+	tasks      []*domain.Task
+	statuses   map[int64]task.StatusUpdate
+	failStatus bool // 注入批量状态写持续失败（关闭最终刷写重试等故障注入用）
 }
 
 func newFakeBuiltinRepo(tasks ...*domain.Task) *fakeBuiltinRepo {
@@ -38,6 +40,9 @@ func (r *fakeBuiltinRepo) SetTaskTreeStatus(ctx context.Context, taskIds []int64
 func (r *fakeBuiltinRepo) BatchSetStatus(ctx context.Context, statuses map[int64]task.StatusUpdate) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.failStatus {
+		return fmt.Errorf("注入批量状态写失败")
+	}
 	maps.Copy(r.statuses, statuses)
 	return nil
 }
@@ -696,10 +701,10 @@ func TestPauseTreeSkipsFinishedSibling(t *testing.T) {
 	}
 }
 
-// TestPauseRacingFinishSurfacesError 暂停竞态完成的如实上抛：暂停投递后任务在排空窗口内
-// 转入终态（策略上报 Finish），handlePauseCmd 终态分支回 ErrTaskNotProcessing——已投目标
-// 全部应答失败时 PauseTaskTrees 聚合上抛，不假成功
-func TestPauseRacingFinishSurfacesError(t *testing.T) {
+// TestPauseRacingFinishSkipsTerminal 暂停竞态完成的合法跳过：暂停投递后任务在排空窗口内
+// 转入终态（策略上报 Finish），handlePauseCmd 终态分支回 ErrTaskNotProcessing——先完成、
+// 无需暂停的目标按完成竞态合法跳过（不计入失败、终态即时写落库为准），接口不报部分失败
+func TestPauseRacingFinishSkipsTerminal(t *testing.T) {
 	repo := newFakeBuiltinRepo(newBuiltinTask(1, "finisher"))
 	strat := newScriptedStrategy("finish")
 	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
@@ -719,13 +724,17 @@ func TestPauseRacingFinishSurfacesError(t *testing.T) {
 	strat.release <- struct{}{}
 	select {
 	case err := <-pauseDone:
-		if !errors.Is(err, ErrTaskNotProcessing) {
-			t.Fatalf("暂停竞态完成应上抛 ErrTaskNotProcessing, 实际 %v", err)
+		if err != nil {
+			t.Fatalf("暂停竞态完成应合法跳过（已完成兄弟单独对账）, 实际 %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("PauseTaskTrees 未返回")
 	}
 	waitIdle(t, mgr, 3*time.Second)
+	// 完成竞态兄弟单独对账：终态即时写落库为准（行状态 Finished 而非 Paused）
+	if u, ok := repo.statusOf(1); !ok || u.Status != task.TaskStatusFinished {
+		t.Fatalf("竞态完成任务应保持 Finished 终态落库: %+v ok=%v", u, ok)
+	}
 }
 
 // stopSingleAck 单任务停止命令的应答路径(与 ManagedTask.Stop 同型,取回应答错误供断言)。
@@ -1224,10 +1233,10 @@ func TestStopAndWaitTerminalTimeoutRefuses(t *testing.T) {
 // notifProbeStrategy 通知跳过判定探针策略：Execute 阻塞至释放且不上报终态（中断场景），
 // 实现 InterruptNotifier 记录每次通知的 stop 实参，供断言暂停/停止通知的跳过与照发
 type notifProbeStrategy struct {
-	mu      sync.Mutex
-	execs   int
-	entered chan struct{}
-	release chan struct{}
+	mu       sync.Mutex
+	execs    int
+	entered  chan struct{}
+	release  chan struct{}
 	notifies []bool // 每次 NotifyInterrupt 的 stop 实参（按调用序）
 }
 

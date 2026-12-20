@@ -285,23 +285,38 @@ const (
 // 都经此切块，单条语句不再触碰 SQLite 绑定变量上限
 const BatchSetStatusChunkRows = (batchSetStatusMaxBindVars - batchSetStatusBindVarsMargin) / batchSetStatusBindVarsPerRow
 
-// PartialStatusWriteError 批量状态写入的部分失败：切成的每块为单条 UPDATE 语句
-// （SQLite 语句级原子，失败块零行生效），块间顺序执行、单块失败不中断其余块。
-// Failed 携带未落库行供调用方原样重试（按行 id 幂等覆盖），Err 为首个失败块的底层错误
+// PartialStatusWriteError 批量状态写入的部分失败与部分缺行：切成的每块为单条 UPDATE
+// 语句（SQLite 语句级原子，失败块零行生效），块间顺序执行、单块失败不中断其余块。
+// Failed 携带未落库行供调用方原样重试（按行 id 幂等覆盖）；Missing 携带所在块语句已
+// 成功提交但目标行不存在的 id（行已被删除，无行可写）——缺行不是写入失败，不得回灌
+// 重试（行不会再出现），调用方将对应目标标记为不可确认；Err 为首个失败块的底层错误，
+// 仅缺行无失败块时为 nil
 type PartialStatusWriteError struct {
-	Failed map[int64]StatusUpdate
-	Err    error
+	Failed  map[int64]StatusUpdate
+	Missing []int64
+	Err     error
 }
 
 func (e *PartialStatusWriteError) Error() string {
-	return fmt.Sprintf("批量状态写入 %d 行未落库: %v", len(e.Failed), e.Err)
+	msg := fmt.Sprintf("批量状态写入 %d 行未落库", len(e.Failed))
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	if len(e.Missing) > 0 {
+		msg += fmt.Sprintf("; %d 行不存在（已删除）不可确认", len(e.Missing))
+	}
+	return msg
 }
 
+// Unwrap 仅暴露底层写失败错误：仅缺行（Err==nil）不是可解包的写入错误，调用方按
+// Missing 清单单独处置
 func (e *PartialStatusWriteError) Unwrap() error { return e.Err }
 
 // BatchSetStatus 批量设置任务状态（同时更新 error_message）。整批按
-// BatchSetStatusChunkRows 切成单语句块顺序执行，存在失败块时返回
-// PartialStatusWriteError 携带全部未落库行（不静默丢行），已成功块保持已提交
+// BatchSetStatusChunkRows 切成单语句块顺序执行，存在失败块或缺行时返回
+// PartialStatusWriteError：Failed 携带全部未落库行（不静默丢行，已成功块保持已提交），
+// Missing 携带语句已成功提交但行不存在的 id（行已被删除）——缺行不进 Failed，
+// 回灌重试永远不会命中
 func (r *TaskRepository) BatchSetStatus(ctx context.Context, statuses map[int64]StatusUpdate) error {
 	if len(statuses) == 0 {
 		return nil
@@ -315,10 +330,12 @@ func (r *TaskRepository) BatchSetStatus(ctx context.Context, statuses map[int64]
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	var failed map[int64]StatusUpdate
+	var missing []int64
 	var firstErr error
 	for start := 0; start < len(ids); start += BatchSetStatusChunkRows {
 		end := min(start+BatchSetStatusChunkRows, len(ids))
-		if err := r.execBatchSetStatusChunk(ctx, ids[start:end], statuses); err != nil {
+		chunkMissing, err := r.execBatchSetStatusChunk(ctx, ids[start:end], statuses)
+		if err != nil {
 			if firstErr == nil {
 				failed = make(map[int64]StatusUpdate, len(ids)-start)
 				firstErr = err
@@ -326,17 +343,22 @@ func (r *TaskRepository) BatchSetStatus(ctx context.Context, statuses map[int64]
 			for _, id := range ids[start:end] {
 				failed[id] = statuses[id]
 			}
+			continue
 		}
+		missing = append(missing, chunkMissing...)
 	}
-	if firstErr != nil {
-		return &PartialStatusWriteError{Failed: failed, Err: firstErr}
+	if firstErr != nil || len(missing) > 0 {
+		return &PartialStatusWriteError{Failed: failed, Missing: missing, Err: firstErr}
 	}
 	return nil
 }
 
 // execBatchSetStatusChunk 写入一个块：单条 UPDATE 逐行拼 CASE 同时携带 status 与
-// error_message，语句级原子——要么整块提交、要么整块零行生效
-func (r *TaskRepository) execBatchSetStatusChunk(ctx context.Context, ids []int64, statuses map[int64]StatusUpdate) error {
+// error_message，语句级原子——要么整块提交、要么整块零行生效。语句携带 RETURNING id，
+// 受影响行 id 随语句提交一并返回（语句成功＝块已提交，且受影响集合是实际写到的行）；
+// 返回目标集中未出现在受影响集合的 id（行已被删除，无行可写）。受影响行数不用语句级
+// 计数（RowsAffected 只给总数）推定成功明细——逐 id 核对以受影响集合为准
+func (r *TaskRepository) execBatchSetStatusChunk(ctx context.Context, ids []int64, statuses map[int64]StatusUpdate) ([]int64, error) {
 	var statusCases, errMsgCases strings.Builder
 	args := make([]any, 0, len(ids)*batchSetStatusBindVarsPerRow)
 	for range ids {
@@ -356,8 +378,32 @@ func (r *TaskRepository) execBatchSetStatusChunk(ctx context.Context, ids []int6
 		args = append(args, id)
 	}
 
-	statement := "UPDATE task SET status = CASE " + statusCases.String() + "END, error_message = CASE " + errMsgCases.String() + "END WHERE id IN (" + strings.Repeat("?,", len(ids)-1) + "?)"
-	return r.GORM().WithContext(ctx).Exec(statement, args...).Error
+	statement := "UPDATE task SET status = CASE " + statusCases.String() + "END, error_message = CASE " + errMsgCases.String() + "END WHERE id IN (" + strings.Repeat("?,", len(ids)-1) + "?) RETURNING id"
+	rows, err := r.GORM().WithContext(ctx).Raw(statement, args...).Rows()
+	if err != nil {
+		return nil, err
+	}
+	affected := make(map[int64]struct{}, len(ids))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		affected[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	missing := make([]int64, 0)
+	for _, id := range ids {
+		if _, ok := affected[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
 }
 
 // ListTaskTree 获取任务树列表：核心行圈定（id/pid/has_child/status 条件不变）后按 id 集批量

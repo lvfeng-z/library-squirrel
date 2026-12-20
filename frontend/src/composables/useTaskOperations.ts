@@ -88,6 +88,11 @@ async function runGuarded(taskId: number, op: () => Promise<unknown>, forceWait 
       op().catch((e: any) => ElMessage.error(`任务操作失败：${e?.message ?? e}`))
     }
     return true
+  } catch (e: any) {
+    // 操作失败必须可见：后端部分失败/不可暂停/不存在等错误如实上抛（部分成功的结果
+    // 由后端保留——失败子任务按实际状态呈现，不得当作全批成功）。在途态由 finally 释放
+    ElMessage.error(`任务操作失败：${e?.message ?? e}`)
+    return false
   } finally {
     release()
   }
@@ -118,6 +123,11 @@ async function runGuardedBatch(taskIds: number[], op: () => Promise<unknown>, fo
       op().catch((e: any) => ElMessage.error(`任务操作失败：${e?.message ?? e}`))
     }
     return true
+  } catch (e: any) {
+    // 批量操作失败必须可见（错误经 requireResponse 抛出——含后端部分失败的目标清单），
+    // 成功子任务保持实际状态；在途态由 finally 释放
+    ElMessage.error(`任务操作失败：${e?.message ?? e}`)
+    return false
   } finally {
     release()
   }

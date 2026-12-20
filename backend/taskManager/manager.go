@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,13 +85,22 @@ type Manager struct {
 	mu sync.RWMutex
 	// 优雅关闭标记
 	shuttingDown atomic.Bool
-	// 批量状态写入
-	pendingStatusUpdates   map[int64]task.StatusUpdate
+	// 批量状态写入（行携带分配时的单调持久化写入版本）
+	pendingStatusUpdates   map[int64]pendingStatusEntry
 	pendingProgressUpdates map[int64]*taskScheduleDTO
 	pendingMu              sync.Mutex
 	flushCh                chan struct{}
 	closeCh                chan struct{}
 	flushDone              chan struct{}
+	// 持久化写入版本分配：每个可持久化状态写入一个独立于前端订阅进度版本（stateVersion）
+	// 的单调版本，登记阶段与数据库提交阶段用同一版本证明；下载进度变化不推进本版本
+	persistGenSeq atomic.Uint64
+	// 最近成功提交的持久化版本（taskId → gen，pendingMu 保护）：稳定态写入提交后记录，
+	// 供登记等待时判定「同状态已提交版本直接复用」，不创建虚假写入
+	committedGen map[int64]uint64
+	// 在途持久化等待（taskId → 等待者链，pendingMu 保护）：等待该任务当前未提交稳定态
+	// 写入的提交/取代/缺行结果；仅保留活动对象与在途等待的必要信息，发射或清理后即释放
+	persistWaits map[int64][]*persistWaiter
 
 	// 信号量（控制并发数）
 	semaphore   chan struct{}
@@ -185,8 +195,10 @@ func NewManager(maxParallel int, repo Repository, pusher TaskEventPusher, deps *
 		pendingWake:            make(map[int64]uint64),
 		maxParallel:            maxParallel,
 		semaphore:              make(chan struct{}, maxParallel),
-		pendingStatusUpdates:   make(map[int64]task.StatusUpdate),
+		pendingStatusUpdates:   make(map[int64]pendingStatusEntry),
 		pendingProgressUpdates: make(map[int64]*taskScheduleDTO),
+		committedGen:           make(map[int64]uint64),
+		persistWaits:           make(map[int64][]*persistWaiter),
 		flushCh:                make(chan struct{}, 1),
 		closeCh:                make(chan struct{}),
 		flushDone:              make(chan struct{}),
@@ -235,6 +247,11 @@ func (m *Manager) resumeTaskTrees(ctx context.Context, taskIds []int64) error {
 func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, skipTerminal bool) error {
 	if len(taskIds) == 0 {
 		return nil
+	}
+	// 优雅关闭开始后拒绝新启动/恢复/重试：关闭阶段任务一律走向暂停与收尾，不接受新执行轮次
+	// （actor 侧对已投递的运行命令同步拒绝——canAcceptNewRun 核对关闭标记，双面收口）
+	if m.shuttingDown.Load() {
+		return ErrManagerShuttingDown
 	}
 	logger.Log.Infof("loadAndStartTaskTrees: taskIds=%v, skipTerminal=%v", taskIds, skipTerminal)
 	// 测点：批量启动/恢复接口的进入时点与树装载分段（skipTerminal=true 即恢复入口）
@@ -1170,10 +1187,11 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	probeStats := newCtrlProbeStats()
 	// seen 去重:同一 child 可能被多个 taskId 的 resolveTargets 解析出(如父+其子),避免重复投命令
 	seen := make(map[int64]struct{})
+	// 本批请求命中的父任务（整树暂停的父聚合确认与叶子请求不扩散兄弟的去重集合）
+	seenParents := make(map[int64]*ParentTask)
 	// 并行投 cmdPause(各 actor 独立处理,可排空阶段走软暂停排空后置 Paused);wg.Wait 等全部应答
 	var wg sync.WaitGroup
-	var ackMu sync.Mutex
-	var ackErrs []error
+	var resultMu sync.Mutex
 	considered := 0 // 命中且去重后的目标数（含因终态/未派发被跳过者）
 	posted := 0     // 实际投递并等待应答的目标数
 	// ack 应答等待条目（投递全部内联完成后再统一并行等待）
@@ -1187,10 +1205,17 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	records := make([]ctrlTargetRecord, 0, 8)
 	waitingObjs := make([]*ManagedTask, 0, 8)
 	waitingTokens := make([]uint64, 0, 8)
-	for _, taskId := range taskIds {
-		targets, _, ok := m.resolveTargets(taskId)
+	// 冷加载判定：内存未命中的请求 id（仅这些目标走 DB 批查，正常内存路径零附加查库）
+	missIds := make([]int64, 0, 8)
+	// 单个请求的活动目标收集（resolveTargets 命中时解析去重并记录摘队凭据；冷加载复核
+	// 命中的对象经同一闭包转活动对象路径处置）
+	collectTargets := func(taskId int64) bool {
+		targets, parent, ok := m.resolveTargets(taskId)
 		if !ok {
-			continue
+			return false
+		}
+		if parent != nil {
+			seenParents[parent.taskId] = parent
 		}
 		// 取 targets 快照(resolveTargets 已释放 m.mu);投递 cmdPause 不持任何 Manager 锁,防死锁。
 		// actor 命令队列保证:即使任务已被投 cmdResume,pause 排在其后最终生效(Paused)。
@@ -1243,6 +1268,34 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			records = append(records, rec)
 			posted++
 		}
+		return true
+	}
+	for _, taskId := range taskIds {
+		if !collectTargets(taskId) {
+			missIds = append(missIds, taskId)
+		}
+	}
+	// 冷加载判定（锁外批查、锁内复核控制对象登记与单调登记代次——查询期间对象已发布、
+	// 换代或控制命令已接受则转活动对象路径重取状态，不沿用旧数据库 Paused）：已持久化
+	// Paused 幂等成功（禁止重建 actor）、未派发 Created 显式不可暂停、不存在显式错误、
+	// 全部终态按既有不可处理错误、混合树终态兄弟合法跳过
+	coldSettled, coldRetry, coldFailures, coldErr := m.resolveColdPauseTargets(ctx, missIds)
+	if coldErr != nil {
+		logger.Log.Errorf("[TaskManager] 批量暂停: 冷加载判定查询失败: %v", coldErr)
+		return coldErr
+	}
+	confirmed := len(coldSettled)
+	// 目标级失败集（ack 失败/持久化未确认/冷加载不可暂停或不存在）：收口聚合为部分失败
+	// 错误，保留已成功结果——已确认提交的目标不被全批失败掩盖
+	failures := make(map[int64]error, len(coldFailures)+4)
+	for id, err := range coldFailures {
+		failures[id] = err
+	}
+	// 批查期间对象已发布到内存的请求转活动对象路径二次处置（未再命中按不可处理如实报告）
+	for _, taskId := range coldRetry {
+		if !collectTargets(taskId) {
+			failures[taskId] = ErrTaskNotProcessing
+		}
 	}
 	// 批量摘队（一次锁内稳定过滤）：O(队列长度+目标数量)，保留未移除项相对顺序，按对象及
 	// 排队标识撤销在途唤醒登记；换轮目标按新轮登记保留、无登记目标（唤醒竞态已自行出队，
@@ -1290,32 +1343,82 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 		}
 		waits = append(waits, ackWait{task: rec.task, ack: ack})
 	}
+	// ack 成功目标集（等持久化提交确认的内存已暂停目标）与完成竞态跳过数
+	ackOKTasks := make([]*ManagedTask, 0, len(waits))
+	raceTerminal := 0
 	for _, w := range waits {
 		wg.Add(1)
 		go func(c *ManagedTask, ack chan error) {
 			defer wg.Done()
 			// 有界等待:命令被队列满丢弃、actor 已退出或应答超时即返回,不无限等待
 			if err := c.probeWaitAck(cmdPause, probeReq, ack); err != nil {
+				// 完成竞态：命令在途期间目标已终态收口（先完成、无需暂停）——合法跳过，
+				// 不计入失败（已完成兄弟单独对账：终态即时写已落库，行状态为终态而非 Paused）。
+				// 拒投/应答超时仍如实计入失败（不得报整批成功）
+				if errors.Is(err, ErrTaskNotProcessing) || errors.Is(err, ErrTaskActorExited) {
+					logger.Log.Infof("[TaskManager] 批量暂停:任务 %d 在命令在途期间已终态收口, 合法跳过: %v", c.taskId, err)
+					resultMu.Lock()
+					raceTerminal++
+					resultMu.Unlock()
+					return
+				}
 				logger.Log.Warnf("[TaskManager] 批量暂停:任务 %d 暂停应答异常: %v", c.taskId, err)
-				ackMu.Lock()
-				ackErrs = append(ackErrs, err)
-				ackMu.Unlock()
+				resultMu.Lock()
+				failures[c.taskId] = err
+				resultMu.Unlock()
+				return
 			}
+			resultMu.Lock()
+			ackOKTasks = append(ackOKTasks, c)
+			resultMu.Unlock()
 		}(w.task, w.ack)
 	}
 	wg.Wait()
+
+	// 持久化确认收口：等待全部已接受目标的稳定态写入提交（有界预算+响应调用取消）。
+	// 等待只 select 各目标登记好的等待者通道——为等待数据库而阻塞的收口协程不持任何
+	// 管理器锁、父任务锁或状态写入锁，不阻碍其他控制命令；数据库刷写仍由批处理统一完成
+	persistTargets := make(map[int64]*pauseAckEntry, len(ackOKTasks))
+	for _, t := range ackOKTasks {
+		persistTargets[t.taskId] = t.pauseAckEvidence.Load()
+	}
+	// 父任务聚合判定（同一聚合锁下捕获目标子任务迁移之后的聚合结果）：整树暂停且父汇总
+	// 达稳定态须确认该父稳定版本——父状态未变化则使用已提交版本（回调登记的通道行或已
+	// 提交复用）；父为运行等瞬态沿用既有稳定态写入原则，不等待不存在的父写入；后续未选
+	// 兄弟合法推进产生的新版本可满足或取代前一父版本（覆盖时旧等待者被取代如实报告）
+	for _, parent := range seenParents {
+		parentUnlock := parentLockAcquire(parent, "pause_ack")
+		_, newState, _, _ := parent.RefreshState()
+		if isStableState(newState) {
+			waiter, ok := m.registerPersistWait(parent.taskId, false)
+			persistTargets[parent.taskId] = &pauseAckEntry{waiter: waiter, ok: ok}
+		}
+		parentUnlock()
+	}
+	for id, err := range m.waitForPersistCommit(ctx, persistTargets) {
+		failures[id] = err
+	}
+	confirmed = len(coldSettled)
+	for _, t := range ackOKTasks {
+		if _, failed := failures[t.taskId]; !failed {
+			confirmed++
+		}
+	}
 	// 测点：暂停链三时点之一收口（接口返回时点与结果、目标分类与摘队/拒投聚合）
 	var pauseRetErr error
-	if posted == 0 {
-		if considered > 0 {
-			pauseRetErr = ErrTaskNotProcessing
-		}
-	} else if len(ackErrs) == posted {
-		pauseRetErr = errors.Join(ackErrs...)
+	if len(failures) > 0 {
+		// 部分失败：可识别错误保留已成功结果（已确认提交的目标不被全批失败掩盖）；
+		// 覆盖现有部分成功返回 nil 的路径——有拒投、超时、持续写库失败或目标在持久化前
+		// 被后续命令取代时不得报整批成功
+		pauseRetErr = &PausePartialError{Confirmed: confirmed, Failed: failures}
+	} else if posted == 0 && considered > 0 && confirmed == 0 {
+		// 命中目标全部被守卫跳过（终态/未派发）且无冷加载幂等目标：不可暂停
+		pauseRetErr = ErrTaskNotProcessing
 	}
 	pauseFields := map[string]any{
 		"phase": "return", "dur_ms": probe.Ms(time.Since(probePauseStart)),
-		"posted": posted, "considered": considered, "err": pauseRetErr != nil, "req": probeReq,
+		"posted": posted, "considered": considered, "err": pauseRetErr != nil,
+		"race_terminal": raceTerminal, "req": probeReq,
 	}
 	if probe.On() {
 		for k, v := range probeStats.snapshot() {
@@ -1329,11 +1432,175 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	return pauseRetErr
 }
 
+// PausePartialError 暂停部分失败：已确认提交的目标数与未确认目标及原因。可识别错误——
+// 已确认目标保持已成功（真正暂停且已提交），调用方不得把本错误当作全批失败；前端按各
+// 子任务实际状态呈现，禁止显示全批成功
+type PausePartialError struct {
+	Confirmed int             // 已确认提交（含冷加载幂等）的目标数
+	Failed    map[int64]error // 未确认目标及原因（ack 失败/被取代/缺行/超时/不可暂停/不存在）
+}
+
+func (e *PausePartialError) Error() string {
+	ids := make([]int64, 0, len(e.Failed))
+	for id := range e.Failed {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, fmt.Sprintf("任务 %d: %v", id, e.Failed[id]))
+	}
+	return fmt.Sprintf("暂停未全部确认: 已确认落库 %d 个, 未确认 %d 个 (%s)", e.Confirmed, len(e.Failed), strings.Join(parts, "; "))
+}
+
+// Unwrap 暴露全部未确认原因供 errors.Is/As 判定（调用方按具体原因识别，如应答超时/拒投）
+func (e *PausePartialError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Failed))
+	ids := make([]int64, 0, len(e.Failed))
+	for id := range e.Failed {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		errs = append(errs, e.Failed[id])
+	}
+	return errs
+}
+
+// StopPartialError 停止部分失败：未收口目标及原因（可识别错误——已收口目标保持终态，
+// 未接受/未应答的目标按实际状态存活，重新停止可继续推进）
+type StopPartialError struct {
+	Failed map[int64]error
+}
+
+func (e *StopPartialError) Error() string {
+	ids := make([]int64, 0, len(e.Failed))
+	for id := range e.Failed {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, fmt.Sprintf("任务 %d: %v", id, e.Failed[id]))
+	}
+	return fmt.Sprintf("停止未全部完成, 未收口 %d 个 (%s)", len(e.Failed), strings.Join(parts, "; "))
+}
+
+// Unwrap 暴露全部未收口原因供 errors.Is/As 判定（调用方按具体原因识别，如应答超时/拒投）
+func (e *StopPartialError) Unwrap() []error {
+	errs := make([]error, 0, len(e.Failed))
+	ids := make([]int64, 0, len(e.Failed))
+	for id := range e.Failed {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		errs = append(errs, e.Failed[id])
+	}
+	return errs
+}
+
+// resolveColdPauseTargets 冷加载暂停判定：内存未命中目标按批次查核心行与实际树关系
+// （仅未命中目标查库），区分已持久化 Paused（幂等成功，禁止重建 actor）、未派发 Created
+// （显式不可暂停）、不存在（显式错误）、全部终态（既有不可处理错误）、混合树终态兄弟
+// （合法跳过）。锁外批查、锁内复核控制对象登记：查询期间对象已发布（或其父树已发布）则
+// 转活动对象路径重取状态，不沿用旧数据库 Paused——Waiting/Processing 实际瞬态不得凭
+// DB 最近稳定 Paused 判为已暂停。批查结果与对象发布经管理器锁线性化：先发布后复核的
+// 走活动路径，先复核后发布的不写库无冲突（DB Paused 行即幂等证明）
+func (m *Manager) resolveColdPauseTargets(ctx context.Context, ids []int64) (settled map[int64]struct{}, retry []int64, failures map[int64]error, err error) {
+	settled = make(map[int64]struct{})
+	failures = make(map[int64]error)
+	if len(ids) == 0 {
+		return settled, nil, failures, nil
+	}
+	rows, qErr := m.repo.ListTaskTreeCore(ctx, ids)
+	if qErr != nil {
+		return nil, nil, nil, qErr
+	}
+	rowById := make(map[int64]*domain.Task, len(rows))
+	for _, t := range rows {
+		rowById[t.GetID()] = t
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, reqId := range ids {
+		row, ok := rowById[reqId]
+		if !ok {
+			failures[reqId] = ErrPauseTargetNotFound
+			continue
+		}
+		// 锁内复核控制对象登记：请求对象、所属父树（含父请求与叶子请求）已发布即转活动
+		// 对象路径——发布方（开始/恢复/重试）已对该任务登记控制对象，DB 行状态不再代表
+		// 当前瞬态
+		if _, inMem := m.taskMap[reqId]; inMem {
+			retry = append(retry, reqId)
+			continue
+		}
+		if _, inMem := m.parentMap[reqId]; inMem {
+			retry = append(retry, reqId)
+			continue
+		}
+		if row.Pid.Valid && row.Pid.Int64 > 0 {
+			if _, inMem := m.parentMap[row.Pid.Int64]; inMem {
+				retry = append(retry, reqId)
+				continue
+			}
+		}
+		if classifyTaskUnit(row) == unitParent {
+			// 父请求：按全部子行聚合判定（含父请求返回全树）。任意子行已持久化 Paused 即
+			// 有合法已暂停目标（幂等成功），混合树终态兄弟合法跳过；全部终态按既有不可
+			// 处理错误；无 Paused 且非全终态（未派发 Created 等）显式不可暂停
+			hasPaused := false
+			allTerminal := true
+			childSeen := false
+			for _, childRow := range rows {
+				if !childRow.Pid.Valid || childRow.Pid.Int64 != reqId {
+					continue
+				}
+				childSeen = true
+				st := TaskState(childRow.Status)
+				if st == TaskStatePaused {
+					hasPaused = true
+				}
+				if !isTerminalState(st) {
+					allTerminal = false
+				}
+			}
+			switch {
+			case !childSeen:
+				failures[reqId] = ErrPauseTargetNotFound
+			case hasPaused:
+				settled[reqId] = struct{}{}
+			case allTerminal:
+				failures[reqId] = ErrTaskNotProcessing
+			default:
+				failures[reqId] = ErrPauseNotPausable
+			}
+			continue
+		}
+		// 叶子/独立请求：判定自身行
+		switch st := TaskState(row.Status); {
+		case st == TaskStatePaused:
+			settled[reqId] = struct{}{}
+		case isTerminalState(st):
+			failures[reqId] = ErrTaskNotProcessing
+		default:
+			failures[reqId] = ErrPauseNotPausable
+		}
+	}
+	return settled, retry, failures, nil
+}
+
 // ResumeTaskTrees 批量恢复任务:内存命中(Paused/Pausing)投 cmdResume;不在内存的收集后走 resumeTaskTrees(DB 加载)。
-// 整树加载但未 dispatch 的 Created 兄弟不响应(守卫);DB 路径错误静默(尽力恢复)。
+// 整树加载但未 dispatch 的 Created 兄弟不响应(守卫);DB 路径错误静默(尽力恢复)。优雅关闭开始后
+// 一律拒绝（关闭阶段不接受新恢复，静默尽力语义不适用于关闭拒绝）
 func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 	if len(taskIds) == 0 {
 		return nil
+	}
+	if m.shuttingDown.Load() {
+		return ErrManagerShuttingDown
 	}
 	logger.Log.Infof("[TaskManager] 批量恢复任务: taskIds=%v", taskIds)
 	// 测点：恢复接口进入时点（暂停/恢复配对轮次的窗口锚点之一）；req 为本次控制请求关联标识
@@ -1408,6 +1675,12 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	records := make([]ctrlTargetRecord, 0, 8)
 	waitingObjs := make([]*ManagedTask, 0, 8)
 	waitingTokens := make([]uint64, 0, 8)
+	// 拒投目标（命令通道满＝命令未接受，任务仍活着）与未收口目标及原因：拒投目标的等待
+	// 资格已恢复、任务继续存活，整树不得按已收口清理；收口聚合为部分失败错误。
+	// 应答等待按任务并行，失败集写入互斥（收口读取在 wg.Wait 之后串行）
+	rejectedStops := make(map[int64]struct{})
+	stopFailures := make(map[int64]error)
+	var stopFailuresMu sync.Mutex
 	for _, taskId := range taskIds {
 		targets, parent, ok := m.resolveTargets(taskId)
 		if !ok {
@@ -1476,6 +1749,9 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 				if probe.On() {
 					probeStats.addRejected()
 				}
+				// 目标未接受停止命令仍存活，整树不得按已收口清理
+				rejectedStops[obj.taskId] = struct{}{}
+				stopFailures[obj.taskId] = ErrCmdQueueFull
 			}
 			waits = append(waits, ackWait{task: obj, ack: ack})
 		}
@@ -1496,6 +1772,9 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 			if probe.On() {
 				probeStats.addRejected()
 			}
+			// 目标未接受停止命令仍存活（等待资格已恢复），整树不得按已收口清理
+			rejectedStops[rec.task.taskId] = struct{}{}
+			stopFailures[rec.task.taskId] = ErrCmdQueueFull
 			m.restoreQueueEligibility(rec.task, rec.token)
 			m.restoreWaitingForInput(rec.task, rec.confirmID, rec.confirmGen)
 		}
@@ -1508,6 +1787,9 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 			// 有界等待:命令被丢弃、actor 已退出或应答超时即返回,批量停止不因单任务异常无限等待
 			if err := c.probeWaitAck(cmdStop, probeReq, ack); err != nil {
 				logger.Log.Warnf("[TaskManager] 批量停止:任务 %d 停止应答异常: %v", c.taskId, err)
+				stopFailuresMu.Lock()
+				stopFailures[c.taskId] = err
+				stopFailuresMu.Unlock()
 			}
 		}(w.task, w.ack)
 	}
@@ -1515,26 +1797,46 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 
 	// 父任务树:主动清理 parentMap + 残留子任务。不依赖子任务 actor 退出时 cleanupFinishedTask 的
 	// 时序——已 Finished/Paused/Waiting 的子任务无运行 goroutine 不会触发 cleanupFinishedTask,
-	// 会导致 parentMap 残留、重启时误判"已在运行"
-	for _, parent := range seenParents {
-		m.cleanupStoppedTree(parent.taskId, parent)
+	// 会导致 parentMap 残留、重启时误判"已在运行"。存在拒投目标时不收口：命令未接受的目标
+	// 仍存活（等待资格已恢复，随时可被唤醒继续执行），此时清理 parentMap/taskMap 会把在队
+	// 目标变成登记之外的幽灵任务（不在内存注册表、仍在队列，唤醒后照常抢槽执行）——整树
+	// 清理仅在全部停止命令被接受并应答（目标全部终态收口）时执行
+	if len(rejectedStops) == 0 {
+		for _, parent := range seenParents {
+			m.cleanupStoppedTree(parent.taskId, parent)
+		}
 	}
 	// 叶子/独立任务(parent==nil):停止命令的内存收口由 handleStopCmd 单点完成——setFailed 后
 	// cleanupFinishedTask 摘除 taskMap,父任务全部子任务终态时连带清 parentMap,无需此处主动清理
 
-	// 测点：停止接口返回时点与聚合（拒投数>0 时 cleanupStoppedTree 已按整树收口——拒投恢复的
-	// 等待任务是否被提前清理由逐轮对账判定）
+	// 部分失败：可识别错误保留已成功结果（已收口目标保持终态），不报整批成功——已接受
+	// 并应答的停止属有效收口，未接受/未应答的目标按实际状态呈现，重新停止可继续推进
+	var stopRetErr error
+	if len(stopFailures) > 0 {
+		stopRetErr = &StopPartialError{Failed: stopFailures}
+	}
+
+	// 测点：停止接口返回时点与聚合（拒投数>0 时整树不收口——拒投恢复的等待任务保持登记，
+	// 与停止收口不冲突；已收口目标由 actor 自清理完成）
 	stopFields := map[string]any{
 		"phase": "return", "dur_ms": probe.Ms(time.Since(probeStopStart)),
 		"parents": len(seenParents), "req": probeReq,
+	}
+	if len(rejectedStops) > 0 {
+		stopFields["rejected"] = len(rejectedStops)
+		stopFields["tree_cleanup"] = false
 	}
 	if probe.On() {
 		for k, v := range probeStats.snapshot() {
 			stopFields[k] = v
 		}
 	}
+	if stopRetErr != nil {
+		stopFields["err"] = true
+		stopFields["err_msg"] = stopRetErr.Error()
+	}
 	probe.Emit("stop_api", stopFields)
-	return nil
+	return stopRetErr
 }
 
 // StopRunningBySiteWork 停止指定作品关联的运行中任务实例（不删 task 记录）
@@ -1578,8 +1880,11 @@ func (m *Manager) StopAndWaitTerminal(ctx context.Context, taskIds []int64, time
 	}
 	// 等待预算覆盖整体编排（含停止本身的命令应答等待），单次删除的总时延有界
 	deadline := time.Now().Add(timeout)
+	// 停止部分失败（拒投/应答超时）不直接拒绝删除编排：未收口目标仍活着（等待资格已恢复，
+	// 运行态轮询会如实识别）或终态尚未确认——删除能否继续以「内存运行态清空」为准轮询判定，
+	// 未清空时超时拒绝
 	if err := m.StopTaskTrees(ctx, taskIds); err != nil {
-		return err
+		logger.Log.Warnf("[TaskManager] 先停后删: 停止部分失败, 按运行态轮询判定: %v", err)
 	}
 	for {
 		if !m.hasRunningTargets(taskIds) {
@@ -1960,15 +2265,10 @@ func (m *Manager) GracefulShutdown(ctx context.Context) error {
 	}
 	pauseWg.Wait()
 
-	// 等待所有任务进入稳态
+	// 等待所有任务进入稳态（驻留态任务以执行轮在途标志等待真实退出完成——不靠固定 sleep
+	// 代替完成证明）
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-
-	// 保证最终刷盘
-	defer func() {
-		close(m.closeCh)
-		<-m.flushDone
-	}()
 
 	for {
 		allSettled := true
@@ -1979,29 +2279,68 @@ func (m *Manager) GracefulShutdown(ctx context.Context) error {
 			}
 		}
 		if allSettled {
-			// 等待瞬态回调完成
-			time.Sleep(50 * time.Millisecond)
+			break
+		}
+		select {
+		case <-ctx.Done():
+			// 预算耗尽仍要收尾刷盘：把已登记的稳定态尽量落库后再退出（不静默丢行）
+			close(m.closeCh)
+			<-m.flushDone
+			return m.finalFlushRetry(ctx)
+		case <-ticker.C:
+		}
+	}
+
+	// 最终批写：真实执行策略退出、命令与终态清理及所有会触发状态登记的回调均已完成
+	//（暂停 ack 即其状态回调同步完成的证明；驻留态任务以执行轮在途标志确认退出），
+	// flushLoop 退出时执行最后一次 doFlush，残余回灌行再经预算内重试直至落库——
+	// 超时或永久失败向 ShutdownGate 返回可诊断错误与未提交集合，不静默退出
+	close(m.closeCh)
+	<-m.flushDone
+	return m.finalFlushRetry(ctx)
+}
+
+// finalFlushRetry 关闭最终刷写的重试：flushLoop 退出后批量通道仍残留回灌行（写失败待重试）
+// 时按固定间隔循环重试直至落库或调用方预算耗尽。成功返回 nil；超时/取消返回可诊断错误
+// （携带未提交任务清单），由 ShutdownGate/应用关闭路径汇总上报——等待超时不丢更新
+func (m *Manager) finalFlushRetry(ctx context.Context) error {
+	interval := time.NewTicker(100 * time.Millisecond)
+	defer interval.Stop()
+	var lastOut flushOutcome
+	for {
+		m.pendingMu.Lock()
+		remaining := make([]int64, 0, len(m.pendingStatusUpdates))
+		for id := range m.pendingStatusUpdates {
+			remaining = append(remaining, id)
+		}
+		m.pendingMu.Unlock()
+		if len(remaining) == 0 {
+			if len(lastOut.missing) > 0 {
+				return fmt.Errorf("关闭最终刷写: %d 个任务行已删除不可确认: %v", len(lastOut.missing), probe.CutIds(lastOut.missing, 50))
+			}
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
+			return fmt.Errorf("关闭最终刷写超时, %d 个任务状态未提交: %v (最后错误: %v)", len(remaining), probe.CutIds(remaining, 50), lastOut.writeErr)
+		case <-interval.C:
 		}
+		lastOut = m.doFlush()
 	}
 }
 
 // isShutdownSettled 优雅关闭的单任务收口判定：稳定态，或无在途执行的驻留态——
 // 等待队列的 Waiting/确认等待的 WaitingForInput（两者在关闭起始已被取消，执行已结束）
 // 与未派发的 Created（从未启动）。驻留态不会自发迁移进稳定态，按稳定态等待会耗尽
-// 全部等待预算（进程滞留到超时才退出）
+// 全部等待预算（进程滞留到超时才退出）；执行轮在途标志未复位说明取消收尾（执行退出、
+// 槽位释放与调度）仍在途，等待其真实完成——不用固定 sleep 代替完成证明
 func isShutdownSettled(t *ManagedTask) bool {
 	if isStableState(t.GetState()) {
 		return true
 	}
 	switch t.GetState() {
 	case TaskStateWaiting, TaskStateWaitingForInput, TaskStateCreated:
-		return true
+		return !t.executing.Load()
 	default:
 		return false
 	}
@@ -2461,6 +2800,11 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	mt := NewManagedTask(t.GetID(), parentId, t, m.deps, m, m.semaphore)
 	mt.strategy = strategy
 	mt.runRound = m.nextRunRound()
+	// 冷加载持久化证据：DB 行是上一会话落定的执行前稳态（仅稳定态落库），稳定态行即
+	// 无内存写入历史的暂停请求的已提交复用证据；接受运行命令后由 actor 清除
+	if isStableState(TaskState(t.Status)) {
+		mt.persistSettled.Store(true)
+	}
 
 	// 设置状态变化回调
 	taskName := t.TaskName.String
@@ -2489,9 +2833,13 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 					// 父任务无错误信息，传空字符串（清除 error_message）
 					m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
 				}
+				parentUnlock()
+				// 前端推送在聚合锁外执行：锁内只聚合状态与持久化登记——21k 子任务并发迁移时
+				// 锁内推送会使 refreshMu 持有放大到数百毫秒（实测 hold max 440ms），全部等待者
+				// 排队。推送载荷（状态/计数快照）在锁内已捕获，移出锁不改变推送内容；订阅侧按
+				// 版本序消化并发推送的先后
 				m.deps.Pusher.PushParentStateChange(parent.taskId, parent.taskName, newParentState)
 				m.deps.Pusher.PushParentProgress(parent.taskId, int64(total), int64(finishedCount))
-				parentUnlock()
 			}
 			m.mu.RUnlock()
 		}
@@ -2518,6 +2866,138 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	return mt
 }
 
+// pendingStatusEntry 批量通道中的状态写入行：分配时的单调持久化写入版本随行携带，
+// 登记阶段（状态变更登记与等待登记）与数据库提交阶段（块成功证明）用同一版本证明
+type pendingStatusEntry struct {
+	update task.StatusUpdate
+	gen    uint64
+}
+
+// persistOutcome 单个持久化等待的发射结果：零值=目标版本已实际提交（成功块证明）；
+// superseded=该版本尚未提交即被较新状态覆盖（后续命令接受、新状态写入或终态即时写）；
+// missing=所在块语句已成功提交但目标行不存在（行已被删除，不可确认也不回灌）
+type persistOutcome struct {
+	superseded bool
+	missing    bool
+}
+
+// persistWaiter 单个持久化等待登记：等待某任务当前未提交稳定态写入的提交结果。
+// 发射非阻塞（结果缓冲 1），done 保证恰好一次发射；等待方在自己协程内 select 通道，
+// 不在任何管理器锁、父任务锁或状态写入锁下等待
+type persistWaiter struct {
+	ch   chan persistOutcome
+	done atomic.Bool
+}
+
+func newPersistWaiter() *persistWaiter {
+	return &persistWaiter{ch: make(chan persistOutcome, 1)}
+}
+
+func (w *persistWaiter) emit(o persistOutcome) {
+	if w.done.CompareAndSwap(false, true) {
+		w.ch <- o
+	}
+}
+
+// registerPersistWait 登记持久化等待（pendingMu 内）：目标在批量通道有未提交稳定态行
+// 则挂到该行版本等待提交（同轮次同状态在途版本直接复用，不创建虚假写入）；最近已提交
+// 版本在位或对象构造时 DB 行即为稳定态（上会话持久化证据）则无需等待（dbSettled=true
+// 时 even 无内存写入历史也可确认）。返回 (nil, true)=已提交可直接确认，(nil, false)=
+// 无任何版本证据不可确认，（waiter, true)=等待提交
+func (m *Manager) registerPersistWait(taskId int64, dbSettled bool) (*persistWaiter, bool) {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if entry, ok := m.pendingStatusUpdates[taskId]; ok {
+		waiter := newPersistWaiter()
+		m.persistWaits[taskId] = append(m.persistWaits[taskId], waiter)
+		logger.Log.Debugf("[TaskManager] 任务 %d 登记持久化等待(版本 %d)", taskId, entry.gen)
+		return waiter, true
+	}
+	if _, ok := m.committedGen[taskId]; ok || dbSettled {
+		return nil, true
+	}
+	return nil, false
+}
+
+// emitPersistWaitersLocked 发射并释放某任务全部在途持久化等待（须持 pendingMu 调用）。
+// 覆盖、恢复进入瞬态与终态即时写使旧版本等待者被取代；块成功提交/缺行由 doFlush 按实际
+// 提交证据发射
+func (m *Manager) emitPersistWaitersLocked(taskId int64, o persistOutcome) {
+	waiters := m.persistWaits[taskId]
+	if len(waiters) == 0 {
+		return
+	}
+	delete(m.persistWaits, taskId)
+	for _, w := range waiters {
+		w.emit(o)
+	}
+}
+
+// cancelPendingPause 恢复/启动命令接受即撤销该任务的在途暂停持久化等待：从批量通道
+// 移除本任务未提交的非终态行（防过时 Paused 快照落库覆盖运行态）并通知其等待者已被取代。
+// 终态回灌行不在此删除——终态写入的提交与回灌由终态路径自行管理
+func (m *Manager) cancelPendingPause(taskId int64) {
+	m.pendingMu.Lock()
+	entry, ok := m.pendingStatusUpdates[taskId]
+	if ok && !isImmediateTerminal(TaskState(entry.update.Status)) {
+		delete(m.pendingStatusUpdates, taskId)
+		m.emitPersistWaitersLocked(taskId, persistOutcome{superseded: true})
+	}
+	m.pendingMu.Unlock()
+}
+
+// pauseAckEntry 单个暂停目标的持久化确认证据（actor 暂停处理登记，接口收口读取）：
+// waiter 非 nil 等待提交；waiter 为 nil 时 ok=true 已提交复用直接确认、ok=false 无版本
+// 证据不可确认
+type pauseAckEntry struct {
+	waiter *persistWaiter
+	ok     bool
+}
+
+// 持久化确认等待预算：暂停应答的落库等待上界（命令应答上界同量级——批刷合并窗加最坏
+// 批量写墙钟，超时目标按等待超时如实报告，不丢更新，批量通道继续重试直至落库）
+const persistWaitBudget = 35 * time.Second
+
+// waitForPersistCommit 等待目标集合的持久化写入提交确认：按登记好的等待者逐一等待发射
+// 结果（共享同一等待预算并响应调用取消），返回未确认目标及原因。等待只 select 各等待者
+// 通道，不进入任何管理器锁、父任务锁或状态写入锁——为等待数据库而阻塞的收口协程不阻碍
+// 其他控制命令与状态写入推进
+func (m *Manager) waitForPersistCommit(ctx context.Context, targets map[int64]*pauseAckEntry) map[int64]error {
+	failures := make(map[int64]error, len(targets))
+	deadline := time.NewTimer(persistWaitBudget)
+	defer deadline.Stop()
+	for taskId, entry := range targets {
+		if entry == nil {
+			// actor 未登记确认证据（应答异常等防御面）：按不可确认如实报告
+			failures[taskId] = ErrPausePersistUnconfirmed
+			continue
+		}
+		if entry.waiter == nil {
+			if !entry.ok {
+				failures[taskId] = ErrPausePersistUnconfirmed
+			}
+			continue
+		}
+		select {
+		case o := <-entry.waiter.ch:
+			switch {
+			case o.missing:
+				failures[taskId] = ErrPausePersistMissing
+			case o.superseded:
+				failures[taskId] = ErrPausePersistSuperseded
+			}
+		case <-ctx.Done():
+			failures[taskId] = fmt.Errorf("%w: %v", ErrPausePersistTimeout, ctx.Err())
+		case <-deadline.C:
+			failures[taskId] = ErrPausePersistTimeout
+		}
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	return failures
+}
+
 // flushLoop 后台批量刷盘协程，空闲时阻塞在 channel 上零开销
 func (m *Manager) flushLoop() {
 	for {
@@ -2535,45 +3015,76 @@ func (m *Manager) flushLoop() {
 	}
 }
 
+// flushOutcome 单轮批刷结果（关闭最终刷写的重试判定用）：writeErr 为整轮写库的聚合错误
+// （nil=全部块提交），retried 为回灌待重试行数，missing 为语句已提交但行不存在（已删除）
+// 的不可确认行
+type flushOutcome struct {
+	writeErr error
+	retried  int
+	missing  []int64
+}
+
 // doFlush 将积攒的任务状态变更批量写入数据库，以及积攒进度变化推送到前端
-func (m *Manager) doFlush() {
+func (m *Manager) doFlush() flushOutcome {
 	unlock := m.pendingLockAcquire("do_flush")
 	if len(m.pendingStatusUpdates) == 0 && len(m.pendingProgressUpdates) == 0 {
 		unlock()
-		return
+		return flushOutcome{}
 	}
 	pendingStatus := m.pendingStatusUpdates
-	m.pendingStatusUpdates = make(map[int64]task.StatusUpdate)
+	m.pendingStatusUpdates = make(map[int64]pendingStatusEntry)
+	var writeErr error
+	var retriedRows int
+	var missingIds []int64
 	// 状态写库在 pendingMu 内完成,与 addToPending 终态即时写互斥:
 	// 终态即时写已把该任务从批量通道移除并即时落盘,此处取出的快照不含终态,回写不会覆盖终态
 	if len(pendingStatus) > 0 {
-		for id, u := range pendingStatus {
-			errMsg := ""
-			if u.ErrorMessage.Valid {
-				errMsg = u.ErrorMessage.String
+		statusOnly := make(map[int64]task.StatusUpdate, len(pendingStatus))
+		pausedCount := 0
+		for id, entry := range pendingStatus {
+			statusOnly[id] = entry.update
+			if entry.update.Status == task.TaskStatusPaused {
+				pausedCount++
 			}
-			logger.Log.Infof("[TaskManager] doFlush: taskId=%d, status=%d, errMsg=%s", id, u.Status, errMsg)
 		}
+		// 批量日志聚合为单行：逐行 Infof 在状态写入锁内写盘（21k 行批刷时锁持有被日志 IO
+		// 显著放大），逐 ID 面由 task_flush 测点的 paused_ids 载荷承载
+		logger.Log.Infof("[TaskManager] doFlush: 批量状态写入 %d 行（Paused %d 行）", len(statusOnly), pausedCount)
 		writeStart := time.Now()
-		writeErr := m.repo.BatchSetStatus(context.Background(), pendingStatus)
+		writeErr = m.repo.BatchSetStatus(context.Background(), statusOnly)
 		// 失败行清单：仓储按绑定参数预算切块、块为单语句整块提交，部分失败错误携带
 		// 未落库行；其他仓储实现整批失败无清单时按全批兜底——重试按行 id 幂等覆盖，
 		// 已落库行重写同值无害
-		var retryRows map[int64]task.StatusUpdate
+		var retryEntries map[int64]pendingStatusEntry
+		var missingSet map[int64]struct{}
+		writeErr = m.repo.BatchSetStatus(context.Background(), statusOnly)
 		if writeErr != nil {
 			var partial *task.PartialStatusWriteError
-			if errors.As(writeErr, &partial) && len(partial.Failed) > 0 {
-				retryRows = partial.Failed
+			if errors.As(writeErr, &partial) {
+				// 仅缺行无失败块时 Failed 为空、其余行已提交——不整批兜底回灌（缺行不进
+				// 重试清单，回灌重试永不命中会永久滞留通道）
+				if len(partial.Failed) > 0 {
+					retryEntries = make(map[int64]pendingStatusEntry, len(partial.Failed))
+					for id, u := range partial.Failed {
+						retryEntries[id] = pendingStatusEntry{update: u, gen: pendingStatus[id].gen}
+					}
+				}
+				if len(partial.Missing) > 0 {
+					missingSet = make(map[int64]struct{}, len(partial.Missing))
+					for _, id := range partial.Missing {
+						missingSet[id] = struct{}{}
+					}
+				}
 			} else {
-				retryRows = pendingStatus
+				retryEntries = pendingStatus
 			}
 		}
 		// 测点：暂停链三时点之三（状态落库）——本批写入的尺寸、写库占用与 Paused 行清单，
 		// paused_ids 与 pause_mem/state_change 按 task_id 关联出「摘队→落库」滞后
 		if probe.On() {
 			pausedIds := make([]int64, 0, 8)
-			for id, u := range pendingStatus {
-				if u.Status == task.TaskStatusPaused {
+			for id, entry := range pendingStatus {
+				if entry.update.Status == task.TaskStatusPaused {
 					pausedIds = append(pausedIds, id)
 				}
 			}
@@ -2589,19 +3100,36 @@ func (m *Manager) doFlush() {
 			}
 			if writeErr != nil {
 				flushFields["err_msg"] = writeErr.Error()
-				flushFields["failed_rows"] = len(retryRows)
+				flushFields["failed_rows"] = len(retryEntries)
 			}
 			probe.Emit("task_flush", flushFields)
 		}
-		if writeErr != nil {
-			// 失败行回灌批量通道，交由下一轮 flush 合并窗重试直至落库（不静默丢行）。
-			// 全程持 pendingMu：写库期间 addToPending 全部阻塞，回灌不与并发写入交错；
-			// 回灌后到达的新状态按同一 map 键覆盖以最新为准，终态即时写在解锁后先从
-			// 通道删除该行再落盘，同样盖过回灌的过期行
-			for id, u := range retryRows {
-				m.pendingStatusUpdates[id] = u
+		// 块成功证明与结果发射（持 pendingMu：登记方与提交方在同一锁下串行，等待者要么
+		// 挂上未提交行的版本、要么看到已提交版本）：仅实际受影响并提交的行确认其版本；
+		// 缺行（语句已提交但行不存在）发射不可确认且不回灌；失败行保留原版本回灌重试
+		for id, entry := range pendingStatus {
+			if _, isRetry := retryEntries[id]; isRetry {
+				continue
 			}
-			logger.Log.Errorf("[TaskManager] 批量写入任务状态未完全落库: %d/%d 行已回灌待重试: %v", len(retryRows), len(pendingStatus), writeErr)
+			if _, isMissing := missingSet[id]; isMissing {
+				logger.Log.Errorf("[TaskManager] 批量状态写入: 任务 %d 行不存在（已删除），版本 %d 不可确认", id, entry.gen)
+				missingIds = append(missingIds, id)
+				m.emitPersistWaitersLocked(id, persistOutcome{missing: true})
+				continue
+			}
+			m.committedGen[id] = entry.gen
+			m.emitPersistWaitersLocked(id, persistOutcome{})
+		}
+		if writeErr != nil {
+			// 失败行回灌批量通道（原版本随行保留），交由下一轮 flush 合并窗重试直至落库
+			// （不静默丢行）。全程持 pendingMu：写库期间 addToPending 全部阻塞，回灌不与
+			// 并发写入交错；回灌后到达的新状态按同一 map 键覆盖以最新为准并通知旧版本
+			// 等待者被取代，终态即时写在解锁后先从通道删除该行再落盘，同样盖过回灌的过期行
+			for id, entry := range retryEntries {
+				m.pendingStatusUpdates[id] = entry
+			}
+			retriedRows = len(retryEntries)
+			logger.Log.Errorf("[TaskManager] 批量写入任务状态未完全落库: %d/%d 行已回灌待重试: %v", len(retryEntries), len(pendingStatus), writeErr)
 			// 重新点燃 flush 通道：失败行经 200ms 合并窗后的下一轮 flush 重试
 			select {
 			case m.flushCh <- struct{}{}:
@@ -2621,37 +3149,62 @@ func (m *Manager) doFlush() {
 		}
 		m.deps.Pusher.PushProgressBatch(batch)
 	}
+	return flushOutcome{writeErr: writeErr, retried: retriedRows, missing: missingIds}
 }
 
-// addToPending 添加状态变更:终态即时落盘,非终态进批量通道由 flushLoop 合并刷库
+// addToPending 添加状态变更:终态即时落盘,非终态进批量通道由 flushLoop 合并刷库。
+// 每次状态写入分配单调持久化版本，通道覆盖与提交发射按版本证明
 func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg string) {
 	if isImmediateTerminal(TaskState(status)) {
 		// 终态即时落盘:同步写库,不进批量通道,进程崩溃也不丢失终态
-		// （终态写失败时保持现状返回——状态写入锁留在持锁状态，现状语义测点如实记录：
-		// state_lock 事件在本路径缺失即写失败未释放的观测面）
 		unlock := m.pendingLockAcquire("add_terminal")
 		// 该任务可能在终态前已把 Paused 等非终态写进批量通道;终态即时写后,
-		// 残留的非终态快照会被随后的 doFlush 回写覆盖终态,故先从批量通道移除
-		delete(m.pendingStatusUpdates, taskId)
+		// 残留的非终态快照会被随后的 doFlush 回写覆盖终态,故先从批量通道移除——
+		// 被移除行的在途持久化等待者同时被取代（终态覆盖旧暂停）
+		if _, ok := m.pendingStatusUpdates[taskId]; ok {
+			delete(m.pendingStatusUpdates, taskId)
+			m.emitPersistWaitersLocked(taskId, persistOutcome{superseded: true})
+		}
 		// 测点：终态即时写的落库时点与写占用（排序收尾与整轮墙钟对齐的终态锚）
 		terminalSpan := probe.Start("task_terminal", map[string]any{"task_id": taskId, "status": int(status)})
+		gen := m.persistGenSeq.Add(1)
 		if err := m.repo.BatchSetStatus(context.Background(), map[int64]task.StatusUpdate{
 			taskId: {Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
 		}); err != nil {
 			terminalSpan.End(map[string]any{"err": true, "err_msg": err.Error()})
 			logger.Log.Errorf("[TaskManager] 即时写入任务 %d 终态 %d 失败: %v", taskId, status, err)
+			// 终态写失败不滞留状态写入锁：终态行携带新版本回灌批量通道，由后续 flush
+			// 重试直至落库（不静默丢行）；在途等待者随行保留等待提交
+			m.pendingStatusUpdates[taskId] = pendingStatusEntry{
+				update: task.StatusUpdate{Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
+				gen:    gen,
+			}
+			select {
+			case m.flushCh <- struct{}{}:
+			default:
+			}
+			unlock()
 			return
 		}
 		terminalSpan.End(nil)
+		m.committedGen[taskId] = gen
 		unlock()
 		return
 	}
 
-	// 非终态(Paused):进批量通道,由 flushLoop 合并刷库
+	// 非终态(Paused):进批量通道,由 flushLoop 合并刷库。较新状态覆盖未提交旧行时,
+	// 旧版本的在途等待者已被取代（后续命令接受或新稳定态写入）
 	unlock := m.pendingLockAcquire("add_batch")
-	m.pendingStatusUpdates[taskId] = task.StatusUpdate{
-		Status:       status,
-		ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""},
+	if _, ok := m.pendingStatusUpdates[taskId]; ok {
+		m.emitPersistWaitersLocked(taskId, persistOutcome{superseded: true})
+	}
+	gen := m.persistGenSeq.Add(1)
+	m.pendingStatusUpdates[taskId] = pendingStatusEntry{
+		update: task.StatusUpdate{
+			Status:       status,
+			ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""},
+		},
+		gen: gen,
 	}
 	unlock()
 

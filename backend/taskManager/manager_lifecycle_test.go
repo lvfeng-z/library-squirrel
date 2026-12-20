@@ -8,10 +8,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/task"
 )
 
 // fakeWorkTaskProjector 作品任务领域行投影桩：按预置行表返回；err 非 nil 时模拟读库失败
@@ -284,5 +286,79 @@ func TestGracefulShutdown_ParallelPause(t *testing.T) {
 		if mt.GetState() != TaskStatePaused {
 			t.Fatalf("任务 %d 应被暂停: %s", mt.taskId, taskStateName(mt.GetState()))
 		}
+	}
+}
+
+// TestGracefulShutdownRejectsNewStart 优雅关闭开始后拒绝新启动/恢复/重试：关闭阶段任务
+// 一律走向暂停与收尾，不接受新执行轮次（入口与 actor 侧 canAcceptNewRun 双面收口）
+func TestGracefulShutdownRejectsNewStart(t *testing.T) {
+	mgr := NewManager(2, newFakeBuiltinRepo(newBuiltinTask(1, "demo")), NewNoopEventPusher(),
+		&TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	mgr.shuttingDown.Store(true)
+	if err := mgr.StartTaskTrees(context.Background(), []int64{1}); !errors.Is(err, ErrManagerShuttingDown) {
+		t.Fatalf("关闭后开始应拒绝, 实际 %v", err)
+	}
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{1}); !errors.Is(err, ErrManagerShuttingDown) {
+		t.Fatalf("关闭后恢复应拒绝, 实际 %v", err)
+	}
+	if err := mgr.RetryTaskTrees(context.Background(), []int64{1}); !errors.Is(err, ErrManagerShuttingDown) {
+		t.Fatalf("关闭后重试应拒绝, 实际 %v", err)
+	}
+}
+
+// TestFinalFlushRetryReportsUncommitted 关闭最终刷写的故障注入：批量状态写持续失败时，
+// 最终刷写按调用方预算内重试、超时返回可诊断错误且错误如实携带未提交任务——不静默退出、
+// 不丢更新（回灌行保留在批量通道）
+func TestFinalFlushRetryReportsUncommitted(t *testing.T) {
+	repo := newFakeBuiltinRepo(newBuiltinTask(1, "demo"))
+	repo.failStatus = true
+	mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	mgr.addToPending(1, task.TaskStatusEnum(TaskStatePaused), "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := mgr.finalFlushRetry(ctx)
+	if err == nil {
+		t.Fatal("持续写失败下最终刷写应返回错误")
+	}
+	if !strings.Contains(err.Error(), "任务状态未提交") {
+		t.Fatalf("错误应携带未提交任务信息, 实际 %v", err)
+	}
+	mgr.pendingMu.Lock()
+	_, stillPending := mgr.pendingStatusUpdates[1]
+	mgr.pendingMu.Unlock()
+	if !stillPending {
+		t.Fatal("未提交行应保留在批量通道（等待超时不丢更新）")
+	}
+	// 撤除故障注入后残余行可被后续刷写落库（重试入口仍在）
+	repo.mu.Lock()
+	repo.failStatus = false
+	repo.mu.Unlock()
+	mgr.doFlush()
+	if u, ok := repo.statusOf(1); !ok || u.Status != task.TaskStatusPaused {
+		t.Fatalf("撤除注入后残余行应落库: %+v ok=%v", u, ok)
+	}
+}
+
+// TestShutdownSettledWaitsExecutingInFlight 关闭收口判定：驻留态任务执行轮在途（取消收尾
+// 未完成）不视为已收口——等待真实执行退出（不用固定 sleep 代替完成证明）；复位后即收口
+func TestShutdownSettledWaitsExecutingInFlight(t *testing.T) {
+	mt := newTestManagedTask()
+	mt.setState(TaskStateWaiting)
+	mt.executing.Store(true)
+	if isShutdownSettled(mt) {
+		t.Fatal("驻留态任务执行轮在途不应视为已收口")
+	}
+	mt.executing.Store(false)
+	if !isShutdownSettled(mt) {
+		t.Fatal("驻留态任务执行退出后应视为已收口")
+	}
+	mt.setState(TaskStatePaused)
+	if !isShutdownSettled(mt) {
+		t.Fatal("稳定态任务直接视为已收口")
 	}
 }
