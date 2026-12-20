@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/dto"
@@ -111,33 +112,83 @@ func (s *PluginDownloadStrategy) NotifyInterrupt(ctx context.Context, taskID int
 	if s.deps == nil || s.deps.TaskCoreReader == nil || s.deps.WorkTasks == nil || s.deps.PluginExecFactory == nil {
 		return
 	}
+	// 测点：通知分段计时（任务核心行查询、领域行查询、执行器获取、插件 RPC 各自墙钟与次数；
+	// 控制面 interrupt_notify 事件为 actor 侧总段，本事件为其分段拆解）
+	probeOn := probe.On()
+	var coreMs, wtMs, execMs, rpcMs float64
+	var rpcErr error
+	rpcKind := "pause"
+	if stop {
+		rpcKind = "stop"
+	}
+	t0 := probeNow(probeOn)
 	task, err := s.deps.TaskCoreReader.GetById(ctx, taskID)
+	coreMs = probeSince(probeOn, t0)
 	if err != nil || task == nil {
 		logger.Log.Warnf("[Download] 任务 %d 中断通知组装失败: 查询任务核心行失败 %v", taskID, err)
+		probeEmitNotify(probeOn, taskID, stop, rpcKind, coreMs, wtMs, execMs, rpcMs, "query_core", err)
 		return
 	}
+	t0 = probeNow(probeOn)
 	wt, err := s.deps.WorkTasks.GetById(ctx, taskID)
+	wtMs = probeSince(probeOn, t0)
 	if err != nil || wt == nil {
 		logger.Log.Warnf("[Download] 任务 %d 中断通知组装失败: 查询作品任务领域行失败 %v", taskID, err)
+		probeEmitNotify(probeOn, taskID, stop, rpcKind, coreMs, wtMs, execMs, rpcMs, "query_work_task", err)
 		return
 	}
+	t0 = probeNow(probeOn)
 	exec, err := s.deps.PluginExecFactory.Executor(wt.PluginPublicID.String)
+	execMs = probeSince(probeOn, t0)
 	if err != nil {
 		logger.Log.Warnf("[Download] 任务 %d 中断通知获取执行器失败: %v", taskID, err)
+		probeEmitNotify(probeOn, taskID, stop, rpcKind, coreMs, wtMs, execMs, rpcMs, "executor", err)
 		return
 	}
 	param := &sdkdto.TaskResParam{
 		Task: dto.AssembleTaskDTO(task, wt, nil),
 	}
+	t0 = probeNow(probeOn)
 	if stop {
-		if err := exec.Stop(ctx, param); err != nil {
-			logger.Log.Errorf("[Download] 任务 %d 插件 Stop 失败: %v", taskID, err)
+		rpcErr = exec.Stop(ctx, param)
+		if rpcErr != nil {
+			logger.Log.Errorf("[Download] 任务 %d 插件 Stop 失败: %v", taskID, rpcErr)
 		}
+	} else {
+		rpcErr = exec.Pause(ctx, param)
+		if rpcErr != nil {
+			logger.Log.Warnf("[Download] 任务 %d 插件 Pause 失败: %v", taskID, rpcErr)
+		}
+	}
+	rpcMs = probeSince(probeOn, t0)
+	probeEmitNotify(probeOn, taskID, stop, rpcKind, coreMs, wtMs, execMs, rpcMs, "rpc", rpcErr)
+}
+
+// probeNow/probeSince/probeEmitNotify 通知分段计时的测点辅助：测点关闭时 probeNow 返回零值、
+// probeSince 恒零（不产生 time.Since 调用），事件只读观测不参与业务分支
+func probeNow(on bool) time.Time {
+	if !on {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
+func probeSince(on bool, t time.Time) float64 {
+	if !on || t.IsZero() {
+		return 0
+	}
+	return probe.Ms(time.Since(t))
+}
+
+func probeEmitNotify(on bool, taskID int64, stop bool, rpcKind string, coreMs, wtMs, execMs, rpcMs float64, stage string, err error) {
+	if !on {
 		return
 	}
-	if err := exec.Pause(ctx, param); err != nil {
-		logger.Log.Warnf("[Download] 任务 %d 插件 Pause 失败: %v", taskID, err)
-	}
+	probe.Emit("notify_interrupt", map[string]any{
+		"task_id": taskID, "stop": stop, "rpc_kind": rpcKind,
+		"query_core_ms": coreMs, "query_work_task_ms": wtMs, "executor_ms": execMs, "rpc_ms": rpcMs,
+		"stage": stage, "err": err != nil,
+	})
 }
 
 // 编译期接口断言：暂停/停止命令处理的执行面通知能力（控制面按类型断言调用）

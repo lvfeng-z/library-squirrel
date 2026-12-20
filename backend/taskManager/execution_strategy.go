@@ -9,6 +9,7 @@ import (
 	"context"
 
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/resource"
 )
 
@@ -161,6 +162,8 @@ type strategyHandle struct {
 	terminal        bool // 是否已上报终态（Finish/Fail 二选一，只首次生效）
 	skipReported    bool // 是否已上报跳过收口（与 terminal 互斥的第三种收口，只首次生效）
 	resumeRequested bool // 本次执行是否为暂停恢复（构造时按进入执行前的实时内存状态置位）
+	// stateSeen 构造时读到的实时内存状态（仅测点观测记录，不参与业务分支）
+	stateSeen TaskState
 }
 
 // newStrategyHandle 构建执行句柄。恢复信号按构造时任务的实时内存状态==Paused 置位——
@@ -171,7 +174,17 @@ type strategyHandle struct {
 // （回退态）均非 Paused → 全新执行。
 // 构造须先于进入执行的状态置位（runStrategy 在置 Processing 前调用本构造）
 func newStrategyHandle(m *ManagedTask) *strategyHandle {
-	return &strategyHandle{m: m, resumeRequested: m.GetState() == TaskStatePaused}
+	seen := m.GetState()
+	// 测点：策略进入（每次执行主体启动一次，与 runStrategy 收口的 strategy_exit 配对）。
+	// resume_requested 随事件输出——恢复经等待队列重新排队后进入执行时实时状态为 Waiting
+	// 而非 Paused，续传分叉取值在此定格，供恢复链路逐轮取证
+	if probe.On() {
+		probe.Emit("strategy_enter", map[string]any{
+			"task_id": m.taskId, "round": m.runRound,
+			"resume_requested": seen == TaskStatePaused, "state_seen": taskStateName(seen),
+		})
+	}
+	return &strategyHandle{m: m, resumeRequested: seen == TaskStatePaused, stateSeen: seen}
 }
 
 func (h *strategyHandle) Task() *entity.Task { return h.m.task }

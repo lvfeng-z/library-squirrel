@@ -109,6 +109,9 @@ type Manager struct {
 	subscriptionHub atomic.Pointer[TaskSubscriptionHub]
 	// 父任务汇总重建次数（正常增量维护路径恒为零，用于观测是否退化为重扫）
 	parentSummaryRebuilds atomic.Uint64
+	// 控制请求测点关联标识分配（pause/resume/stop/按插件终止各自递增；仅观测标注，
+	// 不参与业务分支——同一次控制请求的投递/消费/应答/摘队事件按此标识关联）
+	reqSeq atomic.Uint64
 }
 
 // TaskConfirmRequestItem 一条当前等待用户确认的冲突作品项（按子任务+确认请求标识归属）
@@ -565,16 +568,23 @@ func (m *Manager) dispatchFromQueue() {
 		task  *ManagedTask
 		token uint64
 	}
+	var start time.Time
+	if probe.On() {
+		start = time.Now()
+	}
 	m.mu.Lock()
+	queueLen := len(m.waitingQueue)
 	avail := cap(m.semaphore) - len(m.semaphore) - len(m.pendingWake)
 	if avail < 0 {
 		avail = 0
 	}
 	wakes := make([]queuedWake, 0, avail)
+	scanned := 0
 	for _, t := range m.waitingQueue {
 		if avail == 0 {
 			break
 		}
+		scanned++
 		if _, inFlight := m.pendingWake[t.taskId]; inFlight {
 			continue
 		}
@@ -584,6 +594,13 @@ func (m *Manager) dispatchFromQueue() {
 		avail--
 	}
 	m.mu.Unlock()
+	// 测点：槽位释放后的队列调度（扫描面与唤醒数、管理器锁持有时长——批量摘队优化的对照面）
+	if probe.On() {
+		probe.Emit("queue_dispatch", map[string]any{
+			"queue_len": queueLen, "scanned": scanned, "wakes": len(wakes),
+			"hold_ms": probe.Ms(time.Since(start)),
+		})
+	}
 	for _, w := range wakes {
 		logger.Log.Debugf("[TaskManager] 唤醒等待队列任务 %d (排队标识 %d)", w.task.taskId, w.token)
 		m.postWake(w.task, w.token)
@@ -593,6 +610,92 @@ func (m *Manager) dispatchFromQueue() {
 // nextQueueToken 分配本次排队标识（调用方持 m.mu，随队列登记一并发布）
 func (m *Manager) nextQueueToken() uint64 {
 	return m.queueTokenSeq.Add(1)
+}
+
+// nextProbeReq 分配本次控制请求的测点关联标识（测点关闭时返回空串不产生计数）
+func (m *Manager) nextProbeReq(op string) string {
+	if !probe.On() {
+		return ""
+	}
+	return fmt.Sprintf("%s-%d", op, m.reqSeq.Add(1))
+}
+
+// ctrlProbeStats 一次批量控制请求的测点聚合（目标分类计数、摘队调用/扫描/命中、拒投数）。
+// 仅测点开启时创建，各字段由投递 goroutine 并发累加（互斥保护，测点路径不参与业务判定）
+type ctrlProbeStats struct {
+	mu               sync.Mutex
+	classes          map[string]int
+	removalCalls     int
+	removalScanTotal int
+	removalHit       int
+	rejected         int
+}
+
+func newCtrlProbeStats() *ctrlProbeStats {
+	return &ctrlProbeStats{classes: make(map[string]int)}
+}
+
+func (s *ctrlProbeStats) addClass(class string) {
+	s.mu.Lock()
+	s.classes[class]++
+	s.mu.Unlock()
+}
+
+func (s *ctrlProbeStats) addRemoval(removed bool, scanLen int) {
+	s.mu.Lock()
+	s.removalCalls++
+	s.removalScanTotal += scanLen
+	if removed {
+		s.removalHit++
+	}
+	s.mu.Unlock()
+}
+
+func (s *ctrlProbeStats) addRejected() {
+	s.mu.Lock()
+	s.rejected++
+	s.mu.Unlock()
+}
+
+func (s *ctrlProbeStats) snapshot() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return map[string]any{
+		"classes": s.classes, "removal_calls": s.removalCalls,
+		"removal_scan_total": s.removalScanTotal, "removal_hit": s.removalHit,
+		"rejected": s.rejected,
+	}
+}
+
+// probeTargetClass 控制操作目标分类的事件字段名（仅测点标注用）：未派发 Created、终态、
+// 等待队列、等待确认、处理中、暂停中、停止中等逐类计数
+func probeTargetClass(t *ManagedTask) string {
+	if !t.actorStarted.Load() && t.GetState() == TaskStateCreated {
+		return "created_undispatched"
+	}
+	switch t.GetState() {
+	case TaskStateCreated:
+		return "created"
+	case TaskStateWaiting:
+		return "waiting"
+	case TaskStateWaitingForInput:
+		return "waiting_for_input"
+	case TaskStateProcessing:
+		return "processing"
+	case TaskStatePausing:
+		return "pausing"
+	case TaskStatePaused:
+		return "paused"
+	case TaskStateStopping:
+		return "stopping"
+	case TaskStateFinished:
+		return "finished"
+	case TaskStateFailed:
+		return "failed"
+	case TaskStatePartlyFinished:
+		return "partly_finished"
+	}
+	return "unknown"
 }
 
 // wakeRetryAttempts/wakeRetryInterval 内部唤醒投递的有界重试参数：命令通道忙时按间隔重试，
@@ -684,6 +787,12 @@ func (m *Manager) restoreQueueEligibility(task *ManagedTask) bool {
 	m.mu.Unlock()
 	if restored {
 		logger.Log.Infof("[TaskManager] 任务 %d 控制命令拒投, 恢复等待资格(排队标识 %d)", task.taskId, task.queueToken.Load())
+		// 测点：拒投后的等待资格恢复（与 queue_remove/cmd_post rejected 按任务关联）
+		if probe.On() {
+			probe.Emit("queue_restore", map[string]any{
+				"task_id": task.taskId, "token": task.queueToken.Load(), "state": taskStateName(task.GetState()),
+			})
+		}
 		m.dispatchFromQueue()
 	}
 	return restored
@@ -775,19 +884,41 @@ func (m *Manager) removeWaitingForInput(taskId int64) {
 }
 
 // removeFromQueue 从等待队列中移除指定任务并结束其在途唤醒登记（暂停/停止/按插件终止
-// 撤销等待资格的第一段；控制命令拒投时经 restoreQueueEligibility 按同一排队身份恢复）
-func (m *Manager) removeFromQueue(taskId int64) {
+// 撤销等待资格的第一段；控制命令拒投时经 restoreQueueEligibility 按同一排队身份恢复）。
+// 返回是否真实移除了队列条目与本次扫描的队列长度——目标不在队列时为无登记的空操作，
+// 与真实移除分开计量（扫描成本与摘队次数按真实移除口径归集）
+func (m *Manager) removeFromQueue(taskId int64) (removed bool, scanLen int) {
+	var start time.Time
+	if probe.On() {
+		start = time.Now()
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	scanLen = len(m.waitingQueue)
 	kept := make([]*ManagedTask, 0, len(m.waitingQueue))
 	for _, t := range m.waitingQueue {
 		if t.taskId == taskId {
+			removed = true
 			continue
 		}
 		kept = append(kept, t)
 	}
 	m.waitingQueue = kept
-	delete(m.pendingWake, taskId)
+	wakeCleared := false
+	if _, ok := m.pendingWake[taskId]; ok {
+		delete(m.pendingWake, taskId)
+		wakeCleared = true
+	}
+	queueLen := len(m.waitingQueue)
+	m.mu.Unlock()
+	// 测点：控制侧队列摘除（removed=false 即空操作摘队调用；hold_ms=摘队扫描的管理器锁持有时长）
+	if probe.On() {
+		probe.Emit("queue_remove", map[string]any{
+			"task_id": taskId, "removed": removed, "scan_len": scanLen,
+			"queue_len": queueLen, "wake_cleared": wakeCleared,
+			"hold_ms": probe.Ms(time.Since(start)),
+		})
+	}
+	return removed, scanLen
 }
 
 // PauseTaskTrees 批量暂停任务:对每个 taskId 的目标(父→整树、叶子→自身、独立→自身)投 cmdPause
@@ -803,11 +934,14 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	}
 	logger.Log.Infof("[TaskManager] 批量暂停任务: taskIds=%v", taskIds)
 	// 测点：暂停链三时点之一（接口入口）；返回时点在本函数收口处，与 pause_mem、
-	// task_flush（Paused 落库）按 task_id 关联出三段时序
+	// task_flush（Paused 落库）按 task_id 关联出三段时序；req 为本次控制请求关联标识，
+	// 同一请求的投递/消费/应答/摘队事件按此关联
 	probePauseStart := time.Now()
+	probeReq := m.nextProbeReq("pause")
 	probe.Emit("pause_api", map[string]any{
-		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50),
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50), "req": probeReq,
 	})
+	probeStats := newCtrlProbeStats()
 	// seen 去重:同一 child 可能被多个 taskId 的 resolveTargets 解析出(如父+其子),避免重复投命令
 	seen := make(map[int64]struct{})
 	// 并行投 cmdPause(各 actor 独立处理,可排空阶段走软暂停排空后置 Paused);wg.Wait 等全部应答
@@ -829,6 +963,10 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			}
 			seen[child.taskId] = struct{}{}
 			considered++
+			// 测点：目标分类逐类计数（含因终态/未派发被守卫跳过的目标）
+			if probe.On() {
+				probeStats.addClass(probeTargetClass(child))
+			}
 			// 守卫:未首次 dispatch 的 Created 兄弟(整树加载驻留 children 但未启动)不响应控制命令
 			if !child.actorStarted.Load() && child.GetState() == TaskStateCreated {
 				continue
@@ -839,7 +977,10 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			}
 			// Waiting:先出队,避免 dispatchFromQueue 再投 cmdResume(命令队列仍保证 pause 覆盖,出队减少干扰)
 			if child.GetState() == TaskStateWaiting {
-				m.removeFromQueue(child.taskId)
+				removed, scanLen := m.removeFromQueue(child.taskId)
+				if probe.On() {
+					probeStats.addRemoval(removed, scanLen)
+				}
 				// 测点：暂停链三时点之二（内存摘队，管理器侧摘等待队列）
 				probe.Emit("pause_mem", map[string]any{"task_id": child.taskId, "at": "queue_removed"})
 			}
@@ -856,11 +997,14 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 				ack := make(chan error, 1)
 				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
 				// 恢复等待资格并触发调度，不使该任务滞留队列之外
-				if !c.postCmd(taskCmd{kind: cmdPause, ack: ack}) {
+				if !c.postCmd(taskCmd{kind: cmdPause, ack: ack, req: probeReq}) {
+					if probe.On() {
+						probeStats.addRejected()
+					}
 					m.restoreQueueEligibility(c)
 				}
 				// 有界等待:命令被队列满丢弃、actor 已退出或应答超时即返回,不无限等待
-				if err := c.waitAck(ack); err != nil {
+				if err := c.probeWaitAck(cmdPause, probeReq, ack); err != nil {
 					logger.Log.Warnf("[TaskManager] 批量暂停:任务 %d 暂停应答异常: %v", c.taskId, err)
 					ackMu.Lock()
 					ackErrs = append(ackErrs, err)
@@ -870,7 +1014,7 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 		}
 	}
 	wg.Wait()
-	// 测点：暂停链三时点之一收口（接口返回时点与结果）
+	// 测点：暂停链三时点之一收口（接口返回时点与结果、目标分类与摘队/拒投聚合）
 	var pauseRetErr error
 	if posted == 0 {
 		if considered > 0 {
@@ -881,7 +1025,12 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	}
 	pauseFields := map[string]any{
 		"phase": "return", "dur_ms": probe.Ms(time.Since(probePauseStart)),
-		"posted": posted, "considered": considered, "err": pauseRetErr != nil,
+		"posted": posted, "considered": considered, "err": pauseRetErr != nil, "req": probeReq,
+	}
+	if probe.On() {
+		for k, v := range probeStats.snapshot() {
+			pauseFields[k] = v
+		}
 	}
 	if pauseRetErr != nil {
 		pauseFields["err_msg"] = pauseRetErr.Error()
@@ -897,10 +1046,11 @@ func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 		return nil
 	}
 	logger.Log.Infof("[TaskManager] 批量恢复任务: taskIds=%v", taskIds)
-	// 测点：恢复接口进入时点（暂停/恢复配对轮次的窗口锚点之一）
+	// 测点：恢复接口进入时点（暂停/恢复配对轮次的窗口锚点之一）；req 为本次控制请求关联标识
 	probeResumeStart := time.Now()
+	probeReq := m.nextProbeReq("resume")
 	probe.Emit("resume_api", map[string]any{
-		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50),
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50), "req": probeReq,
 	})
 	seen := make(map[int64]struct{})
 	var dbIds []int64
@@ -925,7 +1075,7 @@ func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 				continue
 			}
 			// 投 cmdResume:actor 命令队列记忆,不丢失唤醒。无需 pendingResume 标志。
-			child.postCmd(taskCmd{kind: cmdResume})
+			child.postCmd(taskCmd{kind: cmdResume, req: probeReq})
 		}
 	}
 	if len(dbIds) > 0 {
@@ -934,7 +1084,7 @@ func (m *Manager) ResumeTaskTrees(ctx context.Context, taskIds []int64) error {
 	}
 	// 测点：恢复接口返回时点（含不在内存目标走 DB 加载的分段）
 	probe.Emit("resume_api", map[string]any{
-		"phase": "return", "dur_ms": probe.Ms(time.Since(probeResumeStart)), "db_ids": len(dbIds),
+		"phase": "return", "dur_ms": probe.Ms(time.Since(probeResumeStart)), "db_ids": len(dbIds), "req": probeReq,
 	})
 	return nil
 }
@@ -946,6 +1096,13 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 		return nil
 	}
 	logger.Log.Infof("[TaskManager] 批量停止任务: taskIds=%v", taskIds)
+	// 测点：停止接口进入/返回时点与目标分类、摘队、拒投聚合（req 为本次控制请求关联标识）
+	probeStopStart := time.Now()
+	probeReq := m.nextProbeReq("stop")
+	probe.Emit("stop_api", map[string]any{
+		"phase": "enter", "ids": len(taskIds), "ids_cap": probe.CutIds(taskIds, 50), "req": probeReq,
+	})
+	probeStats := newCtrlProbeStats()
 	seen := make(map[int64]struct{})
 	seenParents := make(map[int64]*ParentTask)
 	// 并行投 cmdStop(各 actor 独立处理,setFailed 终态);wg.Wait 等全部完成再 cleanup
@@ -964,6 +1121,10 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 				continue
 			}
 			seen[child.taskId] = struct{}{}
+			// 测点：目标分类逐类计数（含因终态/未派发被守卫跳过的目标）
+			if probe.On() {
+				probeStats.addClass(probeTargetClass(child))
+			}
 			// 守卫:未首次 dispatch 的 Created 兄弟不响应控制命令
 			if !child.actorStarted.Load() && child.GetState() == TaskStateCreated {
 				continue
@@ -974,7 +1135,10 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 				continue
 			}
 			if state == TaskStateWaiting {
-				m.removeFromQueue(child.taskId)
+				removed, scanLen := m.removeFromQueue(child.taskId)
+				if probe.On() {
+					probeStats.addRemoval(removed, scanLen)
+				}
 			}
 			if state == TaskStateWaitingForInput {
 				m.waitingForInputMu.Lock()
@@ -987,11 +1151,14 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 				ack := make(chan error, 1)
 				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
 				// 恢复等待资格并触发调度，不使该任务滞留队列之外
-				if !c.postCmd(taskCmd{kind: cmdStop, ack: ack}) {
+				if !c.postCmd(taskCmd{kind: cmdStop, ack: ack, req: probeReq}) {
+					if probe.On() {
+						probeStats.addRejected()
+					}
 					m.restoreQueueEligibility(c)
 				}
 				// 有界等待:命令被丢弃、actor 已退出或应答超时即返回,批量停止不因单任务异常无限等待
-				if err := c.waitAck(ack); err != nil {
+				if err := c.probeWaitAck(cmdStop, probeReq, ack); err != nil {
 					logger.Log.Warnf("[TaskManager] 批量停止:任务 %d 停止应答异常: %v", c.taskId, err)
 				}
 			}(child)
@@ -1008,6 +1175,18 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	// 叶子/独立任务(parent==nil):停止命令的内存收口由 handleStopCmd 单点完成——setFailed 后
 	// cleanupFinishedTask 摘除 taskMap,父任务全部子任务终态时连带清 parentMap,无需此处主动清理
 
+	// 测点：停止接口返回时点与聚合（拒投数>0 时 cleanupStoppedTree 已按整树收口——拒投恢复的
+	// 等待任务是否被提前清理由逐轮对账判定）
+	stopFields := map[string]any{
+		"phase": "return", "dur_ms": probe.Ms(time.Since(probeStopStart)),
+		"parents": len(seenParents), "req": probeReq,
+	}
+	if probe.On() {
+		for k, v := range probeStats.snapshot() {
+			stopFields[k] = v
+		}
+	}
+	probe.Emit("stop_api", stopFields)
 	return nil
 }
 
@@ -1248,10 +1427,15 @@ func (m *Manager) StopTasksByPlugin(ctx context.Context, pluginPublicId string, 
 	}
 
 	// 第一步：摘除排队与确认条目（按处置时刻的实时状态判定，条目可能已随状态推进消失）
+	probeReq := m.nextProbeReq("stop_plugin")
+	probeStats := newCtrlProbeStats()
 	for _, mt := range targets {
 		switch mt.GetState() {
 		case TaskStateWaiting:
-			m.removeFromQueue(mt.taskId)
+			removed, scanLen := m.removeFromQueue(mt.taskId)
+			if probe.On() {
+				probeStats.addRemoval(removed, scanLen)
+			}
 		case TaskStateWaitingForInput:
 			m.removeWaitingForInput(mt.taskId)
 		}
@@ -1259,9 +1443,19 @@ func (m *Manager) StopTasksByPlugin(ctx context.Context, pluginPublicId string, 
 	// 第二步：投递停止命令，fire-and-forget；拒投（命令通道满）时按同一控制对象与排队身份
 	// 恢复等待资格并触发调度，不使该任务滞留队列之外
 	for _, mt := range targets {
-		if !mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true}) {
+		if !mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true, req: probeReq}) {
+			if probe.On() {
+				probeStats.addRejected()
+			}
 			m.restoreQueueEligibility(mt)
 		}
+	}
+	// 测点：按插件终止的圈定规模与摘队/拒投聚合（不等应答——终止与收口由各 actor 异步完成）
+	if probe.On() {
+		fields := probeStats.snapshot()
+		fields["targets"] = len(targets)
+		fields["req"] = probeReq
+		probe.Emit("stop_plugin_api", fields)
 	}
 	return nil
 }
@@ -1637,12 +1831,12 @@ func (m *Manager) cleanupFinishedTask(mt *ManagedTask) {
 		parent, ok := m.parentMap[mt.parentId]
 		if ok && parent.AllChildrenTerminal() {
 			// 确保父任务的最终状态被持久化到数据库
-			parent.refreshMu.Lock()
+			parentUnlock := parentLockAcquire(parent, "cleanup_finished")
 			_, newParentState, _, _ := parent.RefreshState()
 			if isStableState(newParentState) {
 				m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
 			}
-			parent.refreshMu.Unlock()
+			parentUnlock()
 
 			// 收集仍在 taskMap 中的子任务（暂停中的任务），一并清理
 			for _, child := range parent.GetChildren() {
@@ -1686,12 +1880,12 @@ func (m *Manager) cleanupStoppedTree(parentId int64, parent *ParentTask) {
 	}
 
 	// 持久化父任务最终状态（停止后通常为 Failed 或 PartlyFinished）
-	parent.refreshMu.Lock()
+	parentUnlock := parentLockAcquire(parent, "cleanup_stopped")
 	_, newParentState, _, _ := parent.RefreshState()
 	if isStableState(newParentState) {
 		m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
 	}
-	parent.refreshMu.Unlock()
+	parentUnlock()
 
 	// 收集并移除仍在 taskMap 的子任务（Paused/Waiting 等无 goroutine 清理的残留）
 	removeIds := make([]int64, 0, len(parent.GetChildren()))
@@ -1923,7 +2117,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 			m.mu.RLock()
 			parent, ok := m.parentMap[mt.parentId]
 			if ok {
-				parent.refreshMu.Lock()
+				parentUnlock := parentLockAcquire(parent, "child_state_change")
 				oldParentState, newParentState, finishedCount, total := parent.RefreshState()
 				logger.Log.Infof("[TaskManager] 父任务状态刷新: parentId=%d, old=%s, new=%s, finished=%d/%d", parent.taskId, taskStateName(oldParentState), taskStateName(newParentState), finishedCount, total)
 				if oldParentState != newParentState && isStableState(newParentState) {
@@ -1932,7 +2126,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 				}
 				m.deps.Pusher.PushParentStateChange(parent.taskId, parent.taskName, newParentState)
 				m.deps.Pusher.PushParentProgress(parent.taskId, int64(total), int64(finishedCount))
-				parent.refreshMu.Unlock()
+				parentUnlock()
 			}
 			m.mu.RUnlock()
 		}
@@ -1978,9 +2172,9 @@ func (m *Manager) flushLoop() {
 
 // doFlush 将积攒的任务状态变更批量写入数据库，以及积攒进度变化推送到前端
 func (m *Manager) doFlush() {
-	m.pendingMu.Lock()
+	unlock := m.pendingLockAcquire("do_flush")
 	if len(m.pendingStatusUpdates) == 0 && len(m.pendingProgressUpdates) == 0 {
-		m.pendingMu.Unlock()
+		unlock()
 		return
 	}
 	pendingStatus := m.pendingStatusUpdates
@@ -2052,7 +2246,7 @@ func (m *Manager) doFlush() {
 	}
 	pendingProgress := m.pendingProgressUpdates
 	m.pendingProgressUpdates = make(map[int64]*taskScheduleDTO)
-	m.pendingMu.Unlock()
+	unlock()
 
 	// 批量推送下载进度到前端
 	if len(pendingProgress) > 0 {
@@ -2068,7 +2262,9 @@ func (m *Manager) doFlush() {
 func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg string) {
 	if isImmediateTerminal(TaskState(status)) {
 		// 终态即时落盘:同步写库,不进批量通道,进程崩溃也不丢失终态
-		m.pendingMu.Lock()
+		// （终态写失败时保持现状返回——状态写入锁留在持锁状态，现状语义测点如实记录：
+		// state_lock 事件在本路径缺失即写失败未释放的观测面）
+		unlock := m.pendingLockAcquire("add_terminal")
 		// 该任务可能在终态前已把 Paused 等非终态写进批量通道;终态即时写后,
 		// 残留的非终态快照会被随后的 doFlush 回写覆盖终态,故先从批量通道移除
 		delete(m.pendingStatusUpdates, taskId)
@@ -2082,17 +2278,17 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 			return
 		}
 		terminalSpan.End(nil)
-		m.pendingMu.Unlock()
+		unlock()
 		return
 	}
 
 	// 非终态(Paused):进批量通道,由 flushLoop 合并刷库
-	m.pendingMu.Lock()
+	unlock := m.pendingLockAcquire("add_batch")
 	m.pendingStatusUpdates[taskId] = task.StatusUpdate{
 		Status:       status,
 		ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""},
 	}
-	m.pendingMu.Unlock()
+	unlock()
 
 	select {
 	case m.flushCh <- struct{}{}:

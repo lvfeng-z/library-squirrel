@@ -11,6 +11,9 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"os"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,12 +50,80 @@ var (
 // probeSetStatsSource 装入写池连接池统计源（Init 在测点启用时调用一次）
 func probeSetStatsSource(db *sql.DB) {
 	probeStatsSource.Store(db)
+	startConnWaitProbe()
 }
 
 // probeSetReadStatsSource 装入只读池统计源并置位分流标注（Init 分流启用时调用一次）
 func probeSetReadStatsSource(db *sql.DB) {
 	probeReadStatsSource.Store(db)
 	probeSplitOn.Store(true)
+	probeReadPool.Store(db)
+}
+
+// probeReadPool 只读池的直取校准源（与统计源独立存储，连接等待诊断用）
+var probeReadPool atomic.Pointer[sql.DB]
+
+// connWaitEnv 直取校准的触发间隔环境变量名（毫秒；仅在 LIBSQ_PROBE_DIR 已启用测点时生效）。
+// 校准语义：诊断 goroutine 显式从池取得连接测 Conn 获取墙钟后立即归还——取样本身占用一个
+// 池名额，属受控独占连接校准，与业务查询路径分离，不改变任何业务连接语义
+const connWaitEnv = "LIBSQ_PROBE_CONN_WAIT_MS"
+
+var connWaitOnce sync.Once
+
+// startConnWaitProbe 按环境变量门控启动连接获取直取校准（进程级一次；未设置或非正数不启动）。
+// 池级 WaitDuration 是含全部排队方的累计值，无法区分单个请求的连接等待——本校准以显式
+// Conn(ctx) 取得为样本，给出「此刻从池拿一个空闲连接要等多久」的直接观测（诊断单列，
+// 不并入业务查询的归因口径）
+func startConnWaitProbe() {
+	connWaitOnce.Do(func() {
+		ms := 0
+		if v := os.Getenv(connWaitEnv); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				ms = n
+			}
+		}
+		if ms <= 0 {
+			return
+		}
+		go func() {
+			interval := time.Duration(ms) * time.Millisecond
+			tick := time.NewTicker(interval)
+			defer tick.Stop()
+			probe.Emit("db_conn_direct_cfg", map[string]any{"interval_ms": ms, "env": connWaitEnv})
+			for range tick.C {
+				calibrateConnWait("w")
+				if probeReadPool.Load() != nil {
+					calibrateConnWait("r")
+				}
+			}
+		}()
+	})
+}
+
+// calibrateConnWait 单池直取校准：显式取得连接测获取墙钟（含池排队）后立即归还。
+// 获取失败如实记录（超时上限 5s），不影响业务连接
+func calibrateConnWait(poolLabel string) {
+	db := probeStatsSource.Load()
+	if poolLabel == "r" {
+		db = probeReadPool.Load()
+	}
+	if db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := db.Conn(ctx)
+	fields := map[string]any{
+		"pool": poolLabel, "wait_ms": probe.Ms(time.Since(start)), "ok": err == nil,
+	}
+	if err != nil {
+		fields["err_msg"] = err.Error()
+	} else {
+		fields["in_use"] = db.Stats().InUse
+		_ = conn.Close()
+	}
+	probe.Emit("db_conn_direct", fields)
 }
 
 // probeEmitPoolStats 输出自上一次驱动操作以来各物理池的连接池排队增量。WaitDuration

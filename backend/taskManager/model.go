@@ -252,15 +252,91 @@ type taskCmd struct {
 	// noInterruptNotify 仅 cmdStop 携带：跳过执行面中断通知（不向插件转发停止 RPC）。
 	// 插件即将停止的按插件终止场景置位——对它发停止通知无意义且可能拖慢失败
 	noInterruptNotify bool
+	// req 控制请求测点关联标识（仅观测标注，不参与任何业务分支）：批量暂停/停止接口为同一次
+	// 控制请求分配的标识，随命令透传至 actor 侧消费/应答事件，供投递→消费→应答链路按请求关联
+	req string
+}
+
+// cmdKindName 命令种类的事件字段名（仅测点标注用）
+func cmdKindName(k cmdKind) string {
+	switch k {
+	case cmdStart:
+		return "start"
+	case cmdResume:
+		return "resume"
+	case cmdPause:
+		return "pause"
+	case cmdStop:
+		return "stop"
+	case cmdWake:
+		return "wake"
+	}
+	return "unknown"
+}
+
+// cmdFields 命令测点事件的公共字段（任务、种类与请求关联标识）
+func cmdFields(m *ManagedTask, kind cmdKind, req string) map[string]any {
+	f := map[string]any{"task_id": m.taskId, "kind": cmdKindName(kind)}
+	if req != "" {
+		f["req"] = req
+	}
+	return f
+}
+
+// runResultName 策略退出结果的事件字段名（仅测点标注用）
+func runResultName(r runResult) string {
+	switch r {
+	case runResultDone:
+		return "done"
+	case runResultPaused:
+		return "paused"
+	case runResultSkipped:
+		return "skipped"
+	}
+	return "unknown"
+}
+
+// probeWaitAck 带测点的有界应答等待：包装 waitAck 记录等待方视角的总等待时长与结局
+// （ack=正常应答 / unreachable=命令未处理回执 / rejected=命令通道满拒投 / actor_exited /
+// timeout=应答上界超时）。等待边界语义不变
+func (m *ManagedTask) probeWaitAck(kind cmdKind, req string, ack <-chan error) error {
+	start := time.Now()
+	err := m.waitAck(ack)
+	if probe.On() {
+		outcome := "ack"
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrCmdQueueFull):
+			outcome = "rejected"
+		case errors.Is(err, ErrTaskActorExited):
+			outcome = "actor_exited"
+		case errors.Is(err, ErrTaskAckTimeout):
+			outcome = "timeout"
+		case errors.Is(err, ErrTaskNotProcessing):
+			outcome = "unreachable"
+		default:
+			outcome = "err"
+		}
+		fields := cmdFields(m, kind, req)
+		fields["outcome"] = outcome
+		fields["wait_ms"] = probe.Ms(time.Since(start))
+		fields["err"] = err != nil
+		if err != nil {
+			fields["err_msg"] = err.Error()
+		}
+		probe.Emit("cmd_wait", fields)
+	}
+	return err
 }
 
 // postCmd 非阻塞投递命令到 actor。绝不阻塞投递方(投递路径不持 Manager.mu,防死锁)。
 // 队列满丢弃时对带应答的命令回写错误——等待方随即收到失败返回,不空等到应答超时;
 // 返回命令是否已进入命令通道(false=队列满被丢弃,调用方据此触发后续处置)
 func (m *ManagedTask) postCmd(cmd taskCmd) bool {
+	posted := false
 	select {
 	case m.cmdCh <- cmd:
-		return true
+		posted = true
 	default:
 		logger.Log.Warnf("[TaskManager] 任务 %d cmdCh 满,丢弃命令 %d", m.taskId, cmd.kind)
 		if cmd.ack != nil {
@@ -269,8 +345,17 @@ func (m *ManagedTask) postCmd(cmd taskCmd) bool {
 			default:
 			}
 		}
-		return false
 	}
+	// 测点：命令投递（含拒投）。事件只覆盖带应答的控制命令（pause/stop 的投递→消费→应答→
+	// 拒投链按请求关联标识串链）与一切拒投——start/resume/wake 为 fire-and-forget（无应答/
+	// 拒投/超时语义），成功投递不逐条写事件（2 万级批量恢复下事件量会反向支配接口墙钟）
+	if probe.On() && (!posted || cmd.ack != nil) {
+		fields := cmdFields(m, cmd.kind, cmd.req)
+		fields["posted"] = posted
+		fields["chan_len"] = len(m.cmdCh)
+		probe.Emit("cmd_post", fields)
+	}
+	return posted
 }
 
 // actorLoop actor 主循环:串行处理命令,任务级可变状态只在此 goroutine 内修改。
@@ -296,6 +381,11 @@ func (m *ManagedTask) actorLoop() {
 		case cmd, ok := <-m.cmdCh:
 			if !ok {
 				return
+			}
+			// 测点：actor 消费命令（投递→消费→应答链路的消费时点）。只记带应答的控制命令
+			// （pause/stop）——run 类命令的消费由 strategy_enter/state_change 序列承载
+			if probe.On() && (cmd.kind == cmdPause || cmd.kind == cmdStop) {
+				probe.Emit("cmd_consume", cmdFields(m, cmd.kind, cmd.req))
 			}
 			switch cmd.kind {
 			case cmdStart, cmdResume, cmdWake:
@@ -361,6 +451,13 @@ func (m *ManagedTask) replyUnreachableCmd(c taskCmd) {
 	reply := error(ErrTaskNotProcessing)
 	if c.kind == cmdStop {
 		reply = nil
+	}
+	// 测点：命令未处理回执（终态/收口后通道内残留命令的确定性应答）
+	if probe.On() {
+		fields := cmdFields(m, c.kind, c.req)
+		fields["outcome"] = "unreachable"
+		fields["err"] = reply != nil
+		probe.Emit("cmd_ack", fields)
 	}
 	select {
 	case c.ack <- reply:
@@ -525,7 +622,17 @@ func (m *ManagedTask) resetRunSignals() {
 // 策略经 handle 自行上报终态（Finish/Fail）或跳过收口（Skip）；RunCtx 取消（用户暂停/停止）时
 // 策略返回而不上报终态，此处按中断处理（暂停→runResultPaused 交还控制面，停止→handleStopCmd 置 Failed）。
 // 下载阶段软暂停的排空收尾同属中断：执行面收到广播后完成在途数据落盘即返回（无终态、RunCtx 未取消）。
-func (m *ManagedTask) runStrategy() runResult {
+func (m *ManagedTask) runStrategy() (result runResult) {
+	// 测点：策略退出结果（与 newStrategyHandle 的 strategy_enter 配对；暂停经软暂停排空收尾
+	// 与 RunCtx 强制取消两类中断在此区分——soft_paused=true 即排空完成退出，false 即取消退出）
+	defer func() {
+		if probe.On() {
+			probe.Emit("strategy_exit", map[string]any{
+				"task_id": m.taskId, "round": m.runRound,
+				"result": runResultName(result), "soft_paused": m.softPauseBroadcast(),
+			})
+		}
+	}()
 	defer func() {
 		if r := recover(); r != nil {
 			logger.Log.Errorf("[TaskManager] 任务 %d 执行 panic: %v", m.taskId, r)
@@ -597,6 +704,10 @@ func (m *ManagedTask) cmdWatcher(stop <-chan struct{}) {
 					// 可排空阶段:优雅暂停——广播执行面完成当前在途往返(读取→落盘)后收尾退出
 					m.broadcastSoftPause()
 					logger.Log.Infof("[TaskManager] 任务 %d 暂停:下载阶段走优雅暂停(softPause drain)", m.taskId)
+					// 测点：软暂停广播（正常排空段的起点；排空上限=drainTimeout 2s）
+					if probe.On() {
+						probe.Emit("watch_pause", map[string]any{"task_id": m.taskId, "mode": "drain"})
+					}
 					// drain 超时兜底:在途迟迟不落盘则强制取消,退化为有损立即暂停。回调按值捕获
 					// 本轮取消函数与任务 ID——挂起的旧轮回调晚触发时只重复取消旧轮 ctx,不触及
 					// 恢复后新轮的执行上下文
@@ -604,11 +715,19 @@ func (m *ManagedTask) cmdWatcher(stop <-chan struct{}) {
 					taskID := m.taskId
 					m.drainTimer = drainTimerStart(drainTimeout, func() {
 						logger.Log.Warnf("[TaskManager] 任务 %d drain 超时,强制取消(退化为有损立即暂停)", taskID)
+						// 测点：排空超时强制取消（有损暂停的判别锚）
+						if probe.On() {
+							probe.Emit("drain_forced", map[string]any{"task_id": taskID})
+						}
 						cancel()
 					})
 				} else {
 					// 其余阶段:无在途数据块需排空,立即取消 runCtx 中断插件 RPC(快速暂停)
 					logger.Log.Infof("[TaskManager] 任务 %d 暂停:立即 runCancel", m.taskId)
+					// 测点：立即取消段（非可排空阶段的暂停路径）
+					if probe.On() {
+						probe.Emit("watch_pause", map[string]any{"task_id": m.taskId, "mode": "cancel"})
+					}
 					if m.runCancel != nil {
 						m.runCancel()
 					}
@@ -619,6 +738,10 @@ func (m *ManagedTask) cmdWatcher(stop <-chan struct{}) {
 			if c.kind == cmdStop {
 				// 停止是放弃,立即取消(不走 drain)
 				logger.Log.Infof("[TaskManager] 任务 %d 停止:立即 runCancel", m.taskId)
+				// 测点：执行期停止命令的即时取消（watcher 暂存段）
+				if probe.On() {
+					probe.Emit("watch_stop", map[string]any{"task_id": m.taskId})
+				}
 				if m.runCancel != nil {
 					m.runCancel()
 				}
@@ -698,21 +821,36 @@ func (m *ManagedTask) enqueueSelf() {
 // dequeueSelf 取到信号量槽位后从 Manager.waitingQueue 移除自己(若在内)，并核销当前排队
 // 标识的在途唤醒登记（标识不一致的旧登记不动，归其所属排队轮次收口）
 func (m *ManagedTask) dequeueSelf() {
+	var start time.Time
+	if probe.On() {
+		start = time.Now()
+	}
 	m.manager.mu.Lock()
+	wasQueued := false
 	kept := make([]*ManagedTask, 0, len(m.manager.waitingQueue))
 	for _, t := range m.manager.waitingQueue {
 		if t.taskId != m.taskId {
 			kept = append(kept, t)
+			continue
 		}
+		wasQueued = true
 	}
 	m.manager.waitingQueue = kept
+	wakeCleared := false
 	if cur, ok := m.manager.pendingWake[m.taskId]; ok && cur == m.queueToken.Load() {
 		delete(m.manager.pendingWake, m.taskId)
+		wakeCleared = true
 	}
+	queueLen := len(m.manager.waitingQueue)
 	m.manager.mu.Unlock()
-	// 测点：子任务离开等待队列（排队等待段的终点；含唤醒抢槽与控制命令摘队两路）
+	// 测点：子任务离开等待队列（排队等待段的终点；含唤醒抢槽与控制命令摘队两路）。
+	// was_queued 区分真实队列移除与无登记的空操作——离开 Waiting 状态触发的本调用在任务
+	// 已被控制命令摘队时不再有队列条目可移除，此类空操作不得计入真实摘队次数
 	if probe.On() {
-		fields := map[string]any{"task_id": m.taskId}
+		fields := map[string]any{
+			"task_id": m.taskId, "was_queued": wasQueued, "wake_cleared": wakeCleared,
+			"queue_len": queueLen, "hold_ms": probe.Ms(time.Since(start)),
+		}
 		if en := m.probeEnqueuedAt.Swap(0); en > 0 {
 			fields["wait_ms"] = probe.Ms(time.Since(time.Unix(0, en)))
 		}
@@ -764,6 +902,13 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 	if probe.On() {
 		probe.Emit("pause_mem", map[string]any{"task_id": m.taskId, "at": "state_paused"})
 	}
+	// 测点：暂停命令应答时点（应答先于 ack 写出，等待方经 cmd_wait 对齐总等待）
+	if probe.On() {
+		fields := cmdFields(m, cmd.kind, cmd.req)
+		fields["outcome"] = "ack"
+		fields["err"] = false
+		probe.Emit("cmd_ack", fields)
+	}
 	if cmd.ack != nil {
 		cmd.ack <- nil
 	}
@@ -777,6 +922,14 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 // 且重试经 claimTask 复用滞留对象后被 dispatch 幂等丢弃
 func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	if isTerminalState(m.GetState()) {
+		// 测点：已终态任务的停止命令幂等应答（与 actor 侧消费时点配对）
+		if probe.On() {
+			fields := cmdFields(m, cmd.kind, cmd.req)
+			fields["outcome"] = "ack"
+			fields["err"] = false
+			fields["idempotent"] = true
+			probe.Emit("cmd_ack", fields)
+		}
 		if cmd.ack != nil {
 			cmd.ack <- nil
 		}
@@ -795,6 +948,13 @@ func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	}
 	m.setFailed(reason)
 	m.manager.cleanupFinishedTask(m)
+	// 测点：停止命令应答时点（终态已置、清理已完成的收口锚）
+	if probe.On() {
+		fields := cmdFields(m, cmd.kind, cmd.req)
+		fields["outcome"] = "ack"
+		fields["err"] = false
+		probe.Emit("cmd_ack", fields)
+	}
 	if cmd.ack != nil {
 		cmd.ack <- nil
 	}
@@ -812,7 +972,18 @@ func (m *ManagedTask) notifyInterrupt(stop bool) {
 	// 原插件代理层 unary 超时同量级）——插件侧无响应时控制命令不被无限拖住
 	ctx, cancel := context.WithTimeout(m.ctx, pluginsdkliveness.BusinessWaitTimeout)
 	defer cancel()
+	// 测点：中断通知总段（含执行面内参数查询与插件 RPC，上界 30s；参数两查询与 RPC 的
+	// 分段计时在执行面 notify_interrupt 事件输出，此处为 actor 侧总墙钟）
+	var notifyStart time.Time
+	if probe.On() {
+		notifyStart = time.Now()
+	}
 	notifier.NotifyInterrupt(ctx, m.taskId, stop)
+	if probe.On() {
+		probe.Emit("interrupt_notify", map[string]any{
+			"task_id": m.taskId, "stop": stop, "dur_ms": probe.Ms(time.Since(notifyStart)),
+		})
+	}
 }
 
 // Pause 暂停任务(投递 cmdPause + 有界等 actor 处理;仅 Processing 时返回 nil,否则
@@ -820,14 +991,14 @@ func (m *ManagedTask) notifyInterrupt(stop bool) {
 func (m *ManagedTask) Pause() error {
 	ack := make(chan error, 1)
 	m.postCmd(taskCmd{kind: cmdPause, ack: ack})
-	return m.waitAck(ack)
+	return m.probeWaitAck(cmdPause, "", ack)
 }
 
 // Stop 停止任务(投递 cmdStop + 有界等 actor 处理;无返回值,应答等待异常仅告警)
 func (m *ManagedTask) Stop() {
 	ack := make(chan error, 1)
 	m.postCmd(taskCmd{kind: cmdStop, ack: ack})
-	if err := m.waitAck(ack); err != nil {
+	if err := m.probeWaitAck(cmdStop, "", ack); err != nil {
 		logger.Log.Warnf("[TaskManager] 任务 %d 停止应答异常: %v", m.taskId, err)
 	}
 }
@@ -1133,6 +1304,49 @@ func (p *ParentTask) AllChildrenTerminal() bool {
 		return false
 	}
 	return true
+}
+
+// pendingLockAcquire 取状态写入锁（pendingMu）并返回带等待/持有计量的释放函数。
+// 测点关闭时退化为直接取锁、返回裸 Unlock（零额外开销）。调用方须保证释放函数恰好调用一次；
+// 持锁跨数据库写的路径（终态即时写）由持有时长如实反映
+func (m *Manager) pendingLockAcquire(site string) (unlock func()) {
+	if !probe.On() {
+		m.pendingMu.Lock()
+		return m.pendingMu.Unlock
+	}
+	wait0 := time.Now()
+	m.pendingMu.Lock()
+	wait := time.Since(wait0)
+	hold0 := time.Now()
+	return func() {
+		hold := time.Since(hold0)
+		m.pendingMu.Unlock()
+		probe.Emit("state_lock", map[string]any{
+			"site": site, "wait_ms": probe.Ms(wait), "hold_ms": probe.Ms(hold),
+		})
+	}
+}
+
+// parentLockAcquire 取父任务汇总刷新锁（refreshMu）并返回带等待/持有计量的释放函数。
+// 测点关闭时退化为直接取锁、返回裸 Unlock。site 标注取锁位置（child_state_change/
+// cleanup_finished/cleanup_stopped）
+func parentLockAcquire(p *ParentTask, site string) (unlock func()) {
+	if !probe.On() {
+		p.refreshMu.Lock()
+		return p.refreshMu.Unlock
+	}
+	wait0 := time.Now()
+	p.refreshMu.Lock()
+	wait := time.Since(wait0)
+	hold0 := time.Now()
+	return func() {
+		hold := time.Since(hold0)
+		p.refreshMu.Unlock()
+		probe.Emit("parent_lock", map[string]any{
+			"parent_id": p.taskId, "site": site,
+			"wait_ms": probe.Ms(wait), "hold_ms": probe.Ms(hold),
+		})
+	}
 }
 
 // 任务管理错误定义
