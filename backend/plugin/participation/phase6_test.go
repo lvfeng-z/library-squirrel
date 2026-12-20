@@ -58,14 +58,14 @@ func TestPhase6BundledTestPluginPassesInstallGate(t *testing.T) {
 		t.Fatalf("test 插件应通过安装闸门 dry-run: %v", err)
 	}
 
-	// 布尔开关关闭态直接求值：两条条目（resourceViewer 参与 + workFetch 候选）均停用
+	// 布尔开关关闭态直接求值：四条条目（view 参与 + workFetch 候选 + 偏好演练页/菜单）均停用
 	result, err := settingresolver.NewRunner().Evaluate(context.Background(), string(scriptBytes),
 		settingresolver.Input{Settings: map[string]any{"enableParticipation": "false"}})
 	if err != nil {
 		t.Fatalf("关闭态求值失败: %v", err)
 	}
 	want := map[settingresolver.Point]map[string]bool{
-		settingresolver.PointFrontendExtensions: {"test-article-viewer": false},
+		settingresolver.PointFrontendExtensions: {"test-article-viewer": false, "test-preference-drill": false, "test-preference-menu": false},
 		settingresolver.PointWorkFetch:          {"main": false},
 	}
 	for _, e := range result.Entries {
@@ -78,8 +78,12 @@ func TestPhase6BundledTestPluginPassesInstallGate(t *testing.T) {
 			t.Errorf("关闭态条目 %s/%s 参与度应为 %v, 实际 %v", e.Point, e.ID, active, e.Active)
 		}
 	}
-	if len(result.Entries) != len(want) {
-		t.Errorf("关闭态应输出 %d 条停用条目, 实际 %d 条", len(want), len(result.Entries))
+	wantCount := 0
+	for _, m := range want {
+		wantCount += len(m)
+	}
+	if len(result.Entries) != wantCount {
+		t.Errorf("关闭态应输出 %d 条停用条目, 实际 %d 条", wantCount, len(result.Entries))
 	}
 
 	// 开关打开态（默认值）：空参与度清单 = 全基线参与
