@@ -35,6 +35,28 @@ type WorkTaskProjector interface {
 	ListByIds(ctx context.Context, ids []int64) (map[int64]*domain.WorkTask, error)
 }
 
+// PluginTaskIdentity 插件任务身份（作品任务领域行窄投影载荷，仅存通知跳过判定所需的两键）：
+// 插件公开 ID 与作品拉取扩展条目 ID，随任务行创建落定、生命周期内不变。身份不确定（领域行
+// 缺失或字段未填）以身份指针为 nil 表达——契约判定一律保守通知
+type PluginTaskIdentity struct {
+	PluginPublicId    string
+	PluginExtensionId string
+}
+
+// PluginIdentitySource 插件任务身份窄投影（作品任务领域行仓储实现，装配注入）：树装载时按
+// 装载行集一次分块批量读插件身份（调用频率=开始/重试装载，每次控制操作至多一轮），供
+// 暂停/停止的中断通知跳过判定按（插件, 条目）寻址能力——暂停路径不得为判定逐任务查库
+type PluginIdentitySource interface {
+	ListPluginIdentities(ctx context.Context, ids []int64) (map[int64]PluginTaskIdentity, error)
+}
+
+// InterruptContractSource 中断通知跳过的插件契约查询（清单声明面能力，extension.Loader 实现，
+// 装配注入）：按插件公开 ID 与作品拉取扩展条目 ID 查询已加载清单是否声明 interruptOnlyAfter
+// Execution。返回 false（未加载/条目缺失/未声明/条目停用/身份不确定）一律保守照发通知
+type InterruptContractSource interface {
+	InterruptOnlyAfterExecution(pluginPublicId, extensionId string) bool
+}
+
 // StagingCleaner 任务下载暂存目录清理（task 模块暂存基建提供，装配注入）：work 删除链治理
 // 调用——作品资源即删，残留暂存会在任务恢复时误续传已删作品的下载产物
 type StagingCleaner interface {
@@ -240,6 +262,15 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 		return err
 	}
 
+	// 插件身份投影（仅开始/重试装载，一次分块窄投影）：显式开始按当前执行轮次初始化执行
+	// 经历，其中从未实际执行的任务在中断通知跳过判定时按（插件, 条目）寻址契约声明——
+	// 身份须在派发前随装载一次取得，暂停路径不得逐任务查库。恢复装载的目标均为未知经历
+	// （保守照发通知），无需身份。投影失败不阻塞装载：身份缺失按保守通知
+	var identities map[int64]PluginTaskIdentity
+	if !skipTerminal {
+		identities = m.loadPluginIdentities(ctx, tasks)
+	}
+
 	// 2. 重复执行保护改由创建层 claimTask/claimParent 原子保证(取代快照,消除 TOCTOU);
 	//    循环内仅做实时 isUnitLoaded 检查以跳过已加载单元。
 
@@ -295,7 +326,7 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 		processedUnits[unitId] = struct{}{}
 
 		if kind == unitStandalone {
-			child, _ := m.buildOrReuseChild(rootTask, skipTerminal)
+			child, _ := m.buildOrReuseChild(rootTask, skipTerminal, identities)
 
 			if child == nil {
 				// 已终态，直接持久化当前状态
@@ -320,7 +351,7 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 		if _, wholeTree := wholeTreeParents[parentId]; wholeTree {
 			leafSet = nil
 		}
-		allToCheck = append(allToCheck, m.processParentUnit(tasks, taskById, parentId, skipTerminal, leafSet)...)
+		allToCheck = append(allToCheck, m.processParentUnit(tasks, taskById, parentId, skipTerminal, leafSet, identities)...)
 	}
 
 	// 4. 分发（受信号量控制；查重在执行面策略内按任务逐个进行——命中冲突经执行内挂起等待用户答复）
@@ -387,7 +418,8 @@ func (m *Manager) guardTreesForDispatch(ctx context.Context, taskIds []int64) er
 // leafSet 非空时仅返回集合内的子任务(单独 Start 选中叶子:整树加载但只 dispatch 这些叶子,其余兄弟 Created 不 dispatch);
 // leafSet 为 nil 时返回全部子任务(整树 Start)。并发开始同一父任务时输者(claim 失败)直接返回 nil;
 // 所有子任务已终态时计算父任务最终状态、回退 claim、推送移除,返回 nil。
-func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*domain.Task, actualParentId int64, skipTerminal bool, leafSet map[int64]struct{}) []*ManagedTask {
+// identities 为本批装载的插件任务身份投影（显式开始/重试装载时非 nil，见 loadPluginIdentities）
+func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*domain.Task, actualParentId int64, skipTerminal bool, leafSet map[int64]struct{}, identities map[int64]PluginTaskIdentity) []*ManagedTask {
 	parentTaskName := ""
 	if parentEntity := taskById[actualParentId]; parentEntity != nil && parentEntity.TaskName.Valid {
 		parentTaskName = parentEntity.TaskName.String
@@ -402,12 +434,12 @@ func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*do
 		if len(leafSet) == 0 {
 			return m.collectUndispatchedChildren(parentTask)
 		}
-		return m.reinjectLeaves(parentTask, taskById, leafSet)
+		return m.reinjectLeaves(parentTask, taskById, leafSet, identities)
 	}
 
 	for _, t := range tasks {
 		if t.Pid.Valid && t.Pid.Int64 == actualParentId {
-			if child, _ := m.buildOrReuseChild(t, skipTerminal); child != nil {
+			if child, _ := m.buildOrReuseChild(t, skipTerminal, identities); child != nil {
 				parentTask.AddChild(child)
 			}
 		}
@@ -466,7 +498,7 @@ func (m *Manager) collectUndispatchedChildren(parent *ParentTask) []*ManagedTask
 //  1. Paused 的恢复由 ResumeTaskTrees 经 resolveTargets 内存路径直接投 cmdResume,不经本路径;
 //  2. 对运行中任务重投开始会重入其查重/板块组合执行,破坏运行中任务;
 //  3. 对 Processing/Waiting "开始"属幂等/语义模糊,跳过最安全。
-func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.Task, leafSet map[int64]struct{}) []*ManagedTask {
+func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.Task, leafSet map[int64]struct{}, identities map[int64]PluginTaskIdentity) []*ManagedTask {
 	out := make([]*ManagedTask, 0, len(leafSet))
 	for leafId := range leafSet {
 		t := taskById[leafId]
@@ -475,7 +507,7 @@ func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.
 		}
 		if isTerminalState(TaskState(t.Status)) {
 			// 终态已从 taskMap 清理→claimTask 重建新对象;skipTerminal=false 表示用户显式请求、不跳过
-			child, _ := m.buildOrReuseChild(t, false)
+			child, _ := m.buildOrReuseChild(t, false, identities)
 			if child == nil {
 				continue
 			}
@@ -495,8 +527,10 @@ func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.
 // skipTerminal 为 true 时跳过已终态(Finished/Failed/PartlyFinished)的子任务。
 // 返回的第二个 bool 表示是否为本次创建(输者复用赢家对象时为 false)。
 // 恢复任务的续传判定不经此处——由恢复信号（执行进入策略前的实时内存状态==Paused）与作品
-// 领域行的 pending 在执行面会合
-func (m *Manager) buildOrReuseChild(t *domain.Task, skipTerminal bool) (*ManagedTask, bool) {
+// 领域行的 pending 在执行面会合。
+// identities 为本批装载的插件任务身份投影（可 nil）：仅本次新建的对象写入身份并按明确新
+// 执行轮次初始化执行经历——复用赢家对象时不动其既有经历与身份
+func (m *Manager) buildOrReuseChild(t *domain.Task, skipTerminal bool, identities map[int64]PluginTaskIdentity) (*ManagedTask, bool) {
 	dbState := TaskState(t.Status)
 
 	// 跳过已终态的子任务（仅 Resume 场景需要）
@@ -508,7 +542,44 @@ func (m *Manager) buildOrReuseChild(t *domain.Task, skipTerminal bool) (*Managed
 	if mt == nil {
 		return nil, false
 	}
+	if created {
+		if id, ok := identities[t.GetID()]; ok {
+			// 并发装载下另一调用方可能先于本写入完成派发：CAS 只取先到者（两方写值同源相同）
+			mt.pluginIdentity.CompareAndSwap(nil, &id)
+		}
+		// 执行经历按明确新执行轮次初始化（仅显式开始/重试装载，且对象为本次新建）：
+		// Created 行=从未派发的明确新开始、终态行=重试重建，均为本执行轮次的「从未执行」；
+		// Paused 行无法区分执行前暂停与执行中暂停（跨会话），保守未知。
+		// 并发装载下本置位可能晚于另一调用方对同一对象的派发：CAS 只在未知态生效，
+		// 不回退已被执行轮次置位的「已执行」
+		if !skipTerminal && dbState != TaskStatePaused {
+			mt.execHistory.CompareAndSwap(int32(execHistoryUnknown), int32(execHistoryNever))
+		}
+	}
 	return mt, created
+}
+
+// loadPluginIdentities 树装载的插件任务身份投影：按装载行集一次批量窄投影（分块在仓储内），
+// 行缺失/字段空的条目不写入映射（身份不确定→契约判定保守通知）。身份源未装配或查询失败
+// 返回空映射，不阻塞装载——通知跳过判定按保守路径照发
+func (m *Manager) loadPluginIdentities(ctx context.Context, tasks []*domain.Task) map[int64]PluginTaskIdentity {
+	ids := make([]int64, 0, len(tasks))
+	for _, t := range tasks {
+		ids = append(ids, t.GetID())
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	deps := m.deps
+	if deps == nil || deps.PluginIdentity == nil {
+		return nil
+	}
+	identities, err := deps.PluginIdentity.ListPluginIdentities(ctx, ids)
+	if err != nil {
+		logger.Log.Warnf("[TaskManager] 插件任务身份投影失败（通知跳过判定按保守通知）: %v", err)
+		return nil
+	}
+	return identities
 }
 
 // computeParentFinalState 从 DB 任务记录计算父任务的最终状态

@@ -352,3 +352,84 @@ func TestStopTasksByPluginProjectorReadError(t *testing.T) {
 		t.Fatalf("读库失败时任务不应被终止, 实际 (%d,%v)", st, err2)
 	}
 }
+
+// TestHandleStopCmdNotifySkipForNeverExecuted 停止通知的执行经历跳过：从未执行且契约允许的
+// 停止不发插件停止 RPC，但 Failed 终态、失败原因与内存收口完整执行；已执行任务与契约源
+// 未装配时不跳过；按插件终止的 noInterruptNotify 仍优先（两种跳过并存时只看既有标记）
+func TestHandleStopCmdNotifySkipForNeverExecuted(t *testing.T) {
+	const (
+		pid = "com.example.a"
+		ext = "main"
+	)
+	mgr := NewManager(1, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	mkTask := func(id int64, strat ExecutionStrategy, deps *TaskDeps, history execHistory) *ManagedTask {
+		m := newTestManagedTask()
+		m.taskId = id
+		m.manager = mgr
+		m.deps = deps
+		m.strategy = strat
+		m.execHistory.Store(int32(history))
+		m.pluginIdentity.Store(&PluginTaskIdentity{PluginPublicId: pid, PluginExtensionId: ext})
+		mgr.mu.Lock()
+		mgr.taskMap[id] = m
+		mgr.mu.Unlock()
+		return m
+	}
+	assertCleanedUp := func(t *testing.T, m *ManagedTask, id int64, reason string) {
+		t.Helper()
+		if m.GetState() != TaskStateFailed {
+			t.Fatalf("停止应置 Failed 终态: %s", taskStateName(m.GetState()))
+		}
+		if m.errorMessage != reason {
+			t.Fatalf("失败原因应为 %q, 实际 %q", reason, m.errorMessage)
+		}
+		mgr.mu.RLock()
+		_, inMap := mgr.taskMap[id]
+		mgr.mu.RUnlock()
+		if inMap {
+			t.Fatal("停止收口应已清理内存中的任务")
+		}
+	}
+
+	// 从未执行 + 契约允许：跳过停止通知，Failed 与收口完整
+	strat1 := newNotifProbeStrategy()
+	m1 := mkTask(1, strat1, &TaskDeps{Pusher: NewNoopEventPusher(), InterruptContract: &fakeInterruptContract{allowed: true}}, execHistoryNever)
+	m1.handleStopCmd(taskCmd{kind: cmdStop, failReason: "任务被用户停止"})
+	assertCleanedUp(t, m1, 1, "任务被用户停止")
+	if stops := strat1.notifyStops(); len(stops) != 0 {
+		t.Fatalf("从未执行+契约允许的停止应跳过通知, 实际 %v", stops)
+	}
+
+	// 已执行 + 契约允许：照发
+	strat2 := newNotifProbeStrategy()
+	m2 := mkTask(2, strat2, &TaskDeps{Pusher: NewNoopEventPusher(), InterruptContract: &fakeInterruptContract{allowed: true}}, execHistoryExecuted)
+	m2.handleStopCmd(taskCmd{kind: cmdStop, failReason: "任务被用户停止"})
+	assertCleanedUp(t, m2, 2, "任务被用户停止")
+	if stops := strat2.notifyStops(); len(stops) != 1 || !stops[0] {
+		t.Fatalf("已执行任务的停止应照发一次停止通知, 实际 %v", stops)
+	}
+
+	// 契约源未装配：从未执行也照发（保守通知）
+	strat3 := newNotifProbeStrategy()
+	m3 := mkTask(3, strat3, &TaskDeps{Pusher: NewNoopEventPusher()}, execHistoryNever)
+	m3.handleStopCmd(taskCmd{kind: cmdStop, failReason: "任务被用户停止"})
+	assertCleanedUp(t, m3, 3, "任务被用户停止")
+	if stops := strat3.notifyStops(); len(stops) != 1 {
+		t.Fatalf("契约源未装配应保守照发, 实际 %v", stops)
+	}
+
+	// noInterruptNotify 优先：按插件终止不发通知, 契约源不被查询（既有特殊理由不受影响）
+	strat4 := newNotifProbeStrategy()
+	contract4 := &fakeInterruptContract{allowed: true}
+	m4 := mkTask(4, strat4, &TaskDeps{Pusher: NewNoopEventPusher(), InterruptContract: contract4}, execHistoryNever)
+	m4.handleStopCmd(taskCmd{kind: cmdStop, failReason: "所属插件已取消信任", noInterruptNotify: true})
+	assertCleanedUp(t, m4, 4, "所属插件已取消信任")
+	if stops := strat4.notifyStops(); len(stops) != 0 {
+		t.Fatalf("noInterruptNotify 应跳过停止通知, 实际 %v", stops)
+	}
+	if lookups := contract4.lookupKeys(); len(lookups) != 0 {
+		t.Fatalf("noInterruptNotify 命中时不应查询契约, 实际 %v", lookups)
+	}
+}

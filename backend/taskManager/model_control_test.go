@@ -308,3 +308,40 @@ func TestCmdWatcher_PauseHandoverJoin(t *testing.T) {
 	mt.cancel()
 	<-mt.actorDone
 }
+
+// TestPauseNotifyPreservedForExecutedNonRunningStates 已执行任务在非运行态的暂停照发通知：
+// 再次排队（Waiting）与执行进入确认等待（WaitingForInput）的暂停均走现行通知路径——
+// 执行经历标记只允许「从未执行」跳过，暂停恢复再排队与确认等待中断不跳过
+func TestPauseNotifyPreservedForExecutedNonRunningStates(t *testing.T) {
+	cases := []struct {
+		name  string
+		state TaskState
+	}{
+		{"再次排队(Waiting)", TaskStateWaiting},
+		{"确认等待(WaitingForInput)", TaskStateWaitingForInput},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+			defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+			strat := newBlockNotifyStrategy()
+			m := newTestManagedTask()
+			m.taskId = 1
+			m.manager = mgr
+			m.deps = &TaskDeps{Pusher: NewNoopEventPusher(), InterruptContract: &fakeInterruptContract{allowed: true}}
+			m.strategy = strat
+			m.execHistory.Store(int32(execHistoryExecuted))
+			m.pluginIdentity.Store(&PluginTaskIdentity{PluginPublicId: "com.example.a", PluginExtensionId: "main"})
+			m.setState(tc.state)
+
+			m.handlePauseCmd(taskCmd{kind: cmdPause})
+
+			if m.GetState() != TaskStatePaused {
+				t.Fatalf("暂停应置 Paused: %s", taskStateName(m.GetState()))
+			}
+			if strat.notifyCount() != 1 {
+				t.Fatalf("已执行任务的 %s 态暂停应照发一次通知, 实际 %d 次", taskStateName(tc.state), strat.notifyCount())
+			}
+		})
+	}
+}

@@ -123,7 +123,7 @@ type MyWorkFetcher struct{}
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `workFetch` | `[{id, name, description?, options?, siteKey?, urlPatterns?}]` | 三选一 | 作品拉取声明（清单声明 + 宿主激活期派生注册）；`name` **必填**（派生注册表元数据唯一源）；`options` 为该条目启用的可选方法组（内置枚举，见「能力声明」）；`siteKey` 为条目级可选的站点域声明（自由串，见「能力声明」）；`urlPatterns` 为该条目的 URL 监听模式（正则串数组，可选，见下「校验规则」） |
+| `workFetch` | `[{id, name, description?, options?, siteKey?, urlPatterns?, interruptOnlyAfterExecution?}]` | 三选一 | 作品拉取声明（清单声明 + 宿主激活期派生注册）；`name` **必填**（派生注册表元数据唯一源）；`options` 为该条目启用的可选方法组（内置枚举，见「能力声明」）；`siteKey` 为条目级可选的站点域声明（自由串，见「能力声明」）；`urlPatterns` 为该条目的 URL 监听模式（正则串数组，可选，见下「校验规则」）；`interruptOnlyAfterExecution` 为条目级可选的中断通知契约声明（布尔，见「中断通知契约声明」） |
 | `siteBrowsers` | `[{id, name, description?}]` | 三选一 | SiteBrowser 声明（清单声明 + 宿主激活期派生注册）；`name` **必填** |
 | `siteAuthorFetch` | `[{id, name, sites}]` | 否 | 站点作者信息拉取能力包（**数组，一插件可多实例**）；`id` 插件内唯一、`name` 必填（冲突选择器展示「插件名 · 条目名」）、`sites` 为该条目服务的站点键清单（作用域 = 归属），见「能力声明」 |
 | `resourceTypes` | `[ResourceTypeDeclaration]` | 否 | 自定义资源类型声明（自契约 v9 起住本段，段存在即启用，见「自定义资源类型声明」） |
@@ -271,6 +271,19 @@ type MyWorkFetcher struct{}
 宿主在任务创建出现多个候选条目、需要用户显选时，按「站点域 + 候选组合」归组记忆用户的选择（同站点域的同组冲突不再重复询问）：同批候选声明的 `siteKey` 全部一致且非空时，以该声明值为站点域；任一条目缺省或候选间声明不一致时，退回按任务 URL 的 host 兜底判定。不写该字段完全合法——只影响站点域判定走 host 兜底，不影响 URL 监听与路由行为。
 
 注意该声明是**入口域**语义——即该条目处理的 URL/路径域（供上文的歧义归组记忆锚定），**不是产出域声明**：它不约束插件 Create 应答实际创建任务的站点。产出侧的域语义（入口域/创建域/归属域三域模型与跨站产出准则）见 6.1「作品跨站产出」。
+
+### interruptOnlyAfterExecution 中断通知契约声明（workFetch 条目级可选）
+
+`extensions.workFetch[].interruptOnlyAfterExecution`（布尔，缺省 `false`）声明本条目的**中断通知契约**：该条目的全部执行前钩子——`Create`、可选带心跳的 `CreateWithHeartbeat`、`CreateWorkInfo`、`Retry` 及任务创建/重试准备——**不留下仅依赖 Pause/Stop 才可清理的资源或状态，且任务实际执行开始前的 Pause/Stop 无必需副作用**。
+
+声明后，宿主对「本会话从未实际执行」的任务（显式开始后仍排队等待并发名额、或已暂停但未轮到执行）跳过暂停/停止的插件中断通知 RPC——批量任务树的暂停/停止不再对从未轮到执行的任务逐个发 Pause/Stop。任务一旦实际进入执行（宿主在调用执行面前经取消检查后判定），此后暂停/恢复/再次排队/确认等待期间的中断通知一律照发；执行中已打开的 HTTP reader、文件句柄、多轨资源仍完全依赖 Pause/Stop 通知清理，声明不改变它们的任何清理路径。
+
+**声明前自审清单**（缺一不可）：
+1. 执行前钩子清单完整核对——包括是否实现 `HeartbeatCreateFetcher`（`CreateWithHeartbeat` 也是执行前钩子）；
+2. 各执行前钩子不打开任何长生命周期资源（文件句柄/HTTP body/网络流），不留下需要 Pause/Stop 回收的插件侧状态；
+3. `Pause`/`Stop` 的资源清理路径覆盖全部执行期资源（含多轨、聚合轨道）；其清理对象均在执行开始后才产生。
+
+**保守面**：未声明（缺省 `false`）、插件未加载、任务身份不确定、插件换版/卸载后清单变化或条目被设置 resolver 停用时，宿主一律照发通知——声明是纯增量优化，随时可安全移除或回退。查询实现 `backend/plugin/extension/loader.go`（`InterruptOnlyAfterExecution`），宿主判定 `backend/taskManager/model.go`（`shouldNotifyInterrupt`）。
 
 顶层 `capabilities` 键在场（值恰为 `null` 亦然）即视为**未迁移**：安装时拒收、加载时跳过（校验入口 `backend/plugin/extension/loader.go:233-241`；安装闸门 `backend/plugin/service.go:345`、加载闸门 `backend/plugin/service.go:146`）。能力不单独版本化，演进由全局 `contractVersion` 兜底。
 

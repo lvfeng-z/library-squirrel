@@ -202,3 +202,66 @@ func TestRegisterPluginResourceTypesBySegmentPresence(t *testing.T) {
 		t.Errorf("Registry 中 primaryRoles = %v, 期望 [image]", spec.PrimaryRoles)
 	}
 }
+
+// loaderWithPlugin 构造仅含一张已加载清单的 Loader（进程表直注，不经真实进程装载）——
+// InterruptOnlyAfterExecution 查询面的条目寻址与参与度门控测试用
+func loaderWithPlugin(publicId string, entries []dto.WorkFetchDeclaration) *Loader {
+	l := &Loader{processes: map[string]*pluginEntry{}}
+	l.processes[publicId] = &pluginEntry{info: &PluginInfo{PublicID: publicId, WorkFetch: entries}}
+	return l
+}
+
+// TestInterruptOnlyAfterExecutionLookup 中断通知契约查询面：仅「已加载清单 × 指定条目 × 声明在场」
+// 放行——未加载插件、未知条目、未声明条目一律 false（保守通知）；声明随当前加载版本取值
+func TestInterruptOnlyAfterExecutionLookup(t *testing.T) {
+	l := loaderWithPlugin("com.example.plugin_a", []dto.WorkFetchDeclaration{
+		{ID: "main", Name: "主处理器", InterruptOnlyAfterExecution: true},
+		{ID: "aux", Name: "辅助条目"},
+	})
+
+	if !l.InterruptOnlyAfterExecution("com.example.plugin_a", "main") {
+		t.Fatal("已声明条目应放行")
+	}
+	if l.InterruptOnlyAfterExecution("com.example.plugin_a", "aux") {
+		t.Fatal("未声明条目应不放行（保守通知）")
+	}
+	if l.InterruptOnlyAfterExecution("com.example.plugin_a", "unknown") {
+		t.Fatal("未知条目应不放行（保守通知）")
+	}
+	if l.InterruptOnlyAfterExecution("com.example.other", "main") {
+		t.Fatal("未加载插件应不放行（保守通知）")
+	}
+
+	// 换版失效：卸载（进程表摘除）后查询面按未加载保守放行——旧判断不残留
+	delete(l.processes, "com.example.plugin_a")
+	if l.InterruptOnlyAfterExecution("com.example.plugin_a", "main") {
+		t.Fatal("插件卸载后应不放行（换版/停用保守通知）")
+	}
+}
+
+// TestApplyManifestDeclarationsCarriesInterruptContract interruptOnlyAfterExecution 声明自清单
+// 原文逐字可达（条目级可选布尔，缺省 false=保守通知）
+func TestApplyManifestDeclarationsCarriesInterruptContract(t *testing.T) {
+	const raw = `{
+	  "id": "com.example.plugin_a", "name": "插件甲", "version": "1.0.0", "contractVersion": 11,
+	  "extensions": {
+	    "workFetch": [
+	      {"id": "main", "name": "主处理器", "interruptOnlyAfterExecution": true},
+	      {"id": "aux", "name": "辅助条目"}
+	    ]
+	  },
+	  "activation": {"type": 1}, "entryFile": "plugin.exe"
+	}`
+	info := &PluginInfo{PublicID: "com.example.plugin_a"}
+	ApplyManifestDeclarations(info, parseManifest(t, raw))
+
+	if len(info.WorkFetch) != 2 {
+		t.Fatalf("workFetch 条目数 = %d, 期望 2", len(info.WorkFetch))
+	}
+	if !info.WorkFetch[0].InterruptOnlyAfterExecution {
+		t.Error("main 条目应携带 interruptOnlyAfterExecution=true")
+	}
+	if info.WorkFetch[1].InterruptOnlyAfterExecution {
+		t.Error("未声明条目应保持缺省 false（保守通知）")
+	}
+}

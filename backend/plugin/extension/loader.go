@@ -152,6 +152,31 @@ func (l *Loader) HasWorkFetchOption(pluginPublicId, extensionId, option string) 
 	return false
 }
 
+// InterruptOnlyAfterExecution 查询插件指定作品拉取条目是否声明了「执行前中断无必需副作用」契约
+// （interruptOnlyAfterExecution）：声明即表示该条目的全部执行前钩子（Create、可选带心跳的
+// CreateWithHeartbeat、CreateWorkInfo、Retry 及任务创建/重试准备）不留下仅依赖 Pause/Stop
+// 才可清理的资源或状态，宿主对「从未实际执行」的任务可跳过暂停/停止的中断通知。
+// 未加载/无该条目/未声明/条目被参与度覆盖表停用均返回 false——契约不可核实时一律保守通知。
+// 声明随已加载清单的当前版本取值，插件换版或卸载后按新清单（或未加载）重新判定
+func (l *Loader) InterruptOnlyAfterExecution(pluginPublicId, extensionId string) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	entry, ok := l.processes[pluginPublicId]
+	if !ok || entry.info == nil {
+		return false
+	}
+	if !l.entryParticipates(pluginPublicId, settingresolver.PointWorkFetch, extensionId) {
+		return false
+	}
+	for _, handler := range entry.info.WorkFetch {
+		if handler.ID != extensionId {
+			continue
+		}
+		return handler.InterruptOnlyAfterExecution
+	}
+	return false
+}
+
 // deriveCapabilities 由插件声明面派生可选能力集合：siteAuthorFetch 数组任一条目在场 →
 // CapabilitySiteAuthorFetch；workFetch 各条目的 options 逐项取用。resourceTypes 段不派生
 // 能力——该段在场即注册自定义资源类型。去重保序（声明序）。

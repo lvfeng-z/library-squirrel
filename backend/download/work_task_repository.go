@@ -8,6 +8,7 @@ import (
 	"github.com/library-squirrel/backend/base/model"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/database"
+	"github.com/library-squirrel/backend/taskManager"
 	"github.com/library-squirrel/backend/util"
 
 	"gorm.io/gorm"
@@ -92,6 +93,45 @@ func (r *WorkTaskRepository) ListByIds(ctx context.Context, ids []int64) (map[in
 	}
 	for _, row := range rows {
 		result[row.GetID()] = row
+	}
+	return result, nil
+}
+
+// pluginIdentityChunkRows 插件身份窄投影的切块行数上限：每行恰一个绑定变量（id），
+// 取值远低于批量状态写入的绑定变量预算口径（task.BatchSetStatusChunkRows 的推导上界
+// 32766，见 backend/task/repository.go），整批 21k 行分 3 块执行
+const pluginIdentityChunkRows = 8192
+
+// ListPluginIdentities 按共享主键集合批量窄投影插件任务身份（仅 id/plugin_public_id/
+// plugin_extension_id 三列，不携带领域载荷）：树装载一次取得任务管理器通知跳过判定的
+// （插件, 条目）寻址键，暂停路径不得为判定逐任务查库。行缺失或身份字段为空的条目不写入
+// 结果映射（身份不确定→判定保守通知）。绑定变量按 pluginIdentityChunkRows 切块顺序执行
+func (r *WorkTaskRepository) ListPluginIdentities(ctx context.Context, ids []int64) (map[int64]taskManager.PluginTaskIdentity, error) {
+	result := make(map[int64]taskManager.PluginTaskIdentity, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(ids); start += pluginIdentityChunkRows {
+		end := min(start+pluginIdentityChunkRows, len(ids))
+		var rows []struct {
+			ID                int64          `gorm:"column:id"`
+			PluginPublicID    sql.NullString `gorm:"column:plugin_public_id"`
+			PluginExtensionID sql.NullString `gorm:"column:plugin_extension_id"`
+		}
+		err := r.dbFromCtx(ctx).WithContext(ctx).
+			Table(entity.WorkTask{}.TableName()).
+			Select("id", "plugin_public_id", "plugin_extension_id").
+			Where("id IN ?", ids[start:end]).
+			Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			result[row.ID] = taskManager.PluginTaskIdentity{
+				PluginPublicId:    row.PluginPublicID.String,
+				PluginExtensionId: row.PluginExtensionID.String,
+			}
+		}
 	}
 	return result, nil
 }

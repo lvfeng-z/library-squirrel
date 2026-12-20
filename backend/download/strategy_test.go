@@ -17,6 +17,7 @@ package download
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/base/probe"
+	"github.com/library-squirrel/backend/migration"
 	"github.com/library-squirrel/backend/taskManager"
 )
 
@@ -243,3 +245,69 @@ var (
 	_ PluginExecFactory          = (*stubExecFactory)(nil)
 	_ taskManager.StrategyHandle = (*fakeHandle)(nil)
 )
+
+// TestWorkTaskRepositoryListPluginIdentities 插件任务身份窄投影：命中行仅回（插件, 条目）
+// 两键、缺失行不入结果映射、身份字段为 NULL 的行投影为空串（身份不确定→判定保守通知）。
+// 分块循环与批量状态写入同构（start/end 切片顺序执行），块间连续性由 21k 实机矩阵的逐 ID
+// 计数复核
+func TestWorkTaskRepositoryListPluginIdentities(t *testing.T) {
+	if testing.Short() {
+		t.Skip("内存 SQLite 依赖 CGO")
+	}
+	db, err := migration.OpenTestDB()
+	if err != nil {
+		t.Skipf("环境无 CGO SQLite，跳过: %v", err)
+	}
+	repo := NewWorkTaskRepository(db)
+	ctx := context.Background()
+
+	seedTasks := func(t *testing.T, ids ...int64) {
+		t.Helper()
+		for _, id := range ids {
+			seed := entity.NewTask()
+			seed.SetID(id)
+			seed.TaskName = sql.NullString{String: fmt.Sprintf("任务 %d", id), Valid: true}
+			if err := db.Create(seed).Error; err != nil {
+				t.Fatalf("建任务核心行 %d 失败: %v", id, err)
+			}
+		}
+	}
+
+	seedTasks(t, 11, 12, 13)
+	wtFull := entity.NewWorkTask(11)
+	wtFull.PluginPublicID = sql.NullString{String: "com.example.a", Valid: true}
+	wtFull.PluginExtensionID = sql.NullString{String: "main", Valid: true}
+	wtNoExt := entity.NewWorkTask(12)
+	wtNoExt.PluginPublicID = sql.NullString{String: "com.example.b", Valid: true}
+	// 任务 13 只建核心行，领域行缺失
+	for _, wt := range []*entity.WorkTask{wtFull, wtNoExt} {
+		if err := repo.CreateForTask(ctx, wt.GetID(), wt); err != nil {
+			t.Fatalf("建领域行 %d 失败: %v", wt.GetID(), err)
+		}
+	}
+
+	got, err := repo.ListPluginIdentities(ctx, []int64{11, 12, 13, 999})
+	if err != nil {
+		t.Fatalf("身份投影失败: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("应恰回 2 条命中行(缺失与不存在行不入映射), 实际 %d: %+v", len(got), got)
+	}
+	full, ok := got[11]
+	if !ok || full.PluginPublicId != "com.example.a" || full.PluginExtensionId != "main" {
+		t.Fatalf("命中行应回完整身份键, 实际 %+v ok=%v", full, ok)
+	}
+	noExt, ok := got[12]
+	if !ok || noExt.PluginPublicId != "com.example.b" || noExt.PluginExtensionId != "" {
+		t.Fatalf("扩展条目 ID 为 NULL 的行应投影为空串, 实际 %+v ok=%v", noExt, ok)
+	}
+	if _, present := got[13]; present {
+		t.Fatal("领域行缺失的任务不应入映射")
+	}
+
+	// 空入参零查询直通
+	empty, err := repo.ListPluginIdentities(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("空入参应返回空映射, 实际 (%v, %v)", empty, err)
+	}
+}

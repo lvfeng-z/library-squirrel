@@ -1218,3 +1218,469 @@ func TestStopAndWaitTerminalTimeoutRefuses(t *testing.T) {
 		t.Fatal("释放后任务 actor 未退出")
 	}
 }
+
+// ============ 执行经历与中断通知跳过（通知跳过判定的三态与契约寻址） ============
+
+// notifProbeStrategy 通知跳过判定探针策略：Execute 阻塞至释放且不上报终态（中断场景），
+// 实现 InterruptNotifier 记录每次通知的 stop 实参，供断言暂停/停止通知的跳过与照发
+type notifProbeStrategy struct {
+	mu      sync.Mutex
+	execs   int
+	entered chan struct{}
+	release chan struct{}
+	notifies []bool // 每次 NotifyInterrupt 的 stop 实参（按调用序）
+}
+
+func newNotifProbeStrategy() *notifProbeStrategy {
+	return &notifProbeStrategy{entered: make(chan struct{}, 8), release: make(chan struct{}, 8)}
+}
+
+func (s *notifProbeStrategy) Execute(h StrategyHandle) {
+	s.mu.Lock()
+	s.execs++
+	s.mu.Unlock()
+	s.entered <- struct{}{}
+	<-s.release
+}
+
+func (s *notifProbeStrategy) NotifyInterrupt(ctx context.Context, taskID int64, stop bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifies = append(s.notifies, stop)
+}
+
+func (s *notifProbeStrategy) execCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.execs
+}
+
+func (s *notifProbeStrategy) notifyStops() []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]bool(nil), s.notifies...)
+}
+
+// fakeInterruptContract 中断通知契约查询桩：allowed 控制放行结果，逐次记录查询身份键
+type fakeInterruptContract struct {
+	mu      sync.Mutex
+	allowed bool
+	lookups [][2]string
+}
+
+func (c *fakeInterruptContract) InterruptOnlyAfterExecution(pluginPublicId, extensionId string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lookups = append(c.lookups, [2]string{pluginPublicId, extensionId})
+	return c.allowed
+}
+
+func (c *fakeInterruptContract) lookupKeys() [][2]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([][2]string(nil), c.lookups...)
+}
+
+// fakeIdentitySource 插件任务身份投影桩：按预置表返回；err 非 nil 时模拟投影失败
+type fakeIdentitySource struct {
+	mu    sync.Mutex
+	rows  map[int64]PluginTaskIdentity
+	err   error
+	calls [][]int64 // 每次投影的入参 id 集（按调用序）
+}
+
+func (s *fakeIdentitySource) ListPluginIdentities(ctx context.Context, ids []int64) (map[int64]PluginTaskIdentity, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, append([]int64(nil), ids...))
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := make(map[int64]PluginTaskIdentity, len(ids))
+	for _, id := range ids {
+		if row, ok := s.rows[id]; ok {
+			out[id] = row
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeIdentitySource) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+// TestBuildOrReuseChildExecHistoryInit 执行经历初始化判据：显式开始/重试装载（skipTerminal=false）
+// 的本次新建对象——Created/终态行=明确新执行轮次置「从未执行」，Paused 行跨会话无法区分
+// 执行前/执行中暂停保守未知；恢复装载（skipTerminal=true）与复用赢家对象一律不动既有经历；
+// 身份投影随本次新建写入
+func TestBuildOrReuseChildExecHistoryInit(t *testing.T) {
+	identityOf := func(pid, ext string) PluginTaskIdentity {
+		return PluginTaskIdentity{PluginPublicId: pid, PluginExtensionId: ext}
+	}
+	identities := map[int64]PluginTaskIdentity{1: identityOf("com.example.a", "main")}
+	strat := newScriptedStrategy("interrupt")
+	mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"demo": strat}, nil, nil)
+	defer func() {
+		mgr.mu.RLock()
+		for _, mt := range mgr.taskMap {
+			mt.cancel()
+		}
+		mgr.mu.RUnlock()
+		close(mgr.closeCh)
+		<-mgr.flushDone
+	}()
+
+	rowWithState := func(id int64, status TaskState) *domain.Task {
+		row := newBuiltinTask(id, "demo")
+		row.Status = int(status)
+		return row
+	}
+
+	// 显式开始装载 Created 行：从未执行 + 身份写入
+	mt, created := mgr.buildOrReuseChild(rowWithState(1, TaskStateCreated), false, identities)
+	if !created {
+		t.Fatal("Created 行首装应新建对象")
+	}
+	if mt.execHistory.Load() != int32(execHistoryNever) {
+		t.Fatalf("显式开始装载的 Created 行应置「从未执行」, 实际 %d", mt.execHistory.Load())
+	}
+	id := mt.pluginIdentity.Load()
+	if id == nil || id.PluginPublicId != "com.example.a" || id.PluginExtensionId != "main" {
+		t.Fatalf("身份投影应随新建写入, 实际 %+v", id)
+	}
+	mt.cancel()
+
+	// 显式重试装载终态行（重试重建）：从未执行
+	mt2, _ := mgr.buildOrReuseChild(rowWithState(2, TaskStateFinished), false, identities)
+	if mt2.execHistory.Load() != int32(execHistoryNever) {
+		t.Fatalf("终态行重试重建应置「从未执行」, 实际 %d", mt2.execHistory.Load())
+	}
+	mt2.cancel()
+
+	// 显式开始装载 Paused 行（跨会话开始）：保守未知
+	mt3, _ := mgr.buildOrReuseChild(rowWithState(3, TaskStatePaused), false, identities)
+	if mt3.execHistory.Load() != int32(execHistoryUnknown) {
+		t.Fatalf("Paused 行装载应保守未知, 实际 %d", mt3.execHistory.Load())
+	}
+	mt3.cancel()
+
+	// 恢复装载（skipTerminal=true）的 Created 行：保守未知
+	mt4, _ := mgr.buildOrReuseChild(rowWithState(4, TaskStateCreated), true, identities)
+	if mt4.execHistory.Load() != int32(execHistoryUnknown) {
+		t.Fatalf("恢复装载应保守未知, 实际 %d", mt4.execHistory.Load())
+	}
+	mt4.cancel()
+
+	// 复用赢家对象（created=false）：既有经历与身份不被覆盖
+	existing := newTestManagedTask()
+	existing.taskId = 5
+	existing.execHistory.Store(int32(execHistoryExecuted))
+	existing.pluginIdentity.Store(&PluginTaskIdentity{PluginPublicId: "com.example.old"})
+	mgr.mu.Lock()
+	mgr.taskMap[5] = existing
+	mgr.mu.Unlock()
+	reused, created := mgr.buildOrReuseChild(rowWithState(5, TaskStateCreated), false, identities)
+	if created {
+		t.Fatal("已装载任务应复用既有对象")
+	}
+	if reused != existing {
+		t.Fatal("复用应返回既有对象")
+	}
+	if reused.execHistory.Load() != int32(execHistoryExecuted) {
+		t.Fatalf("复用对象的「已执行」经历不得被覆盖: history=%d", reused.execHistory.Load())
+	}
+	if id := reused.pluginIdentity.Load(); id == nil || id.PluginPublicId != "com.example.old" {
+		t.Fatalf("复用对象的既有身份不得被覆盖: %+v", id)
+	}
+}
+
+// TestColdLoadExecHistoryMark 冷装载三入口的执行经历与身份投影：开始/重试装载做一次身份
+// 投影并把 Created/终态行置「从未执行」，恢复装载不做投影；全部入口进入执行后置「已执行」
+func TestColdLoadExecHistoryMark(t *testing.T) {
+	cases := []struct {
+		name          string
+		rowStatus     TaskState
+		start         func(mgr *Manager) error
+		wantProjected bool
+	}{
+		{"Created 行经开始入口", TaskStateCreated, func(mgr *Manager) error {
+			return mgr.StartTaskTrees(context.Background(), []int64{1})
+		}, true},
+		{"Finished 行经重试入口", TaskStateFinished, func(mgr *Manager) error {
+			return mgr.RetryTaskTrees(context.Background(), []int64{1})
+		}, true},
+		{"Paused 行经恢复入口", TaskStatePaused, func(mgr *Manager) error {
+			return mgr.ResumeTaskTrees(context.Background(), []int64{1})
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := newBuiltinTask(1, "demo")
+			row.Status = int(tc.rowStatus)
+			repo := newFakeBuiltinRepo(row)
+			strat := newNotifProbeStrategy()
+			identities := &fakeIdentitySource{rows: map[int64]PluginTaskIdentity{
+				1: {PluginPublicId: "com.example.a", PluginExtensionId: "main"},
+			}}
+			contract := &fakeInterruptContract{allowed: true}
+			mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{
+				Pusher:            NewNoopEventPusher(),
+				InterruptContract: contract,
+				PluginIdentity:    identities,
+			}, map[string]ExecutionStrategy{"demo": strat}, nil, nil)
+			defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+			if err := tc.start(mgr); err != nil {
+				t.Fatalf("装载入口失败: %v", err)
+			}
+			select {
+			case <-strat.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("策略未被调度")
+			}
+			mgr.mu.RLock()
+			mt := mgr.taskMap[1]
+			mgr.mu.RUnlock()
+			if mt == nil {
+				t.Fatal("装载后任务应在 taskMap")
+			}
+			if got := mt.execHistory.Load(); got != int32(execHistoryExecuted) {
+				t.Fatalf("进入执行后应置「已执行」, 实际 %d", got)
+			}
+			if got := identities.callCount() > 0; got != tc.wantProjected {
+				t.Fatalf("身份投影调用应=%v, 实际 %v", tc.wantProjected, got)
+			}
+			if tc.wantProjected {
+				if id := mt.pluginIdentity.Load(); id == nil || id.PluginPublicId != "com.example.a" || id.PluginExtensionId != "main" {
+					t.Fatalf("开始/重试装载应写入身份, 实际 %+v", id)
+				}
+			}
+
+			// 收场：释放策略（中断模式）→ 待处理命令收口，防 goroutine 泄漏
+			strat.release <- struct{}{}
+			select {
+			case <-mt.actorDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("释放后任务 actor 未退出")
+			}
+		})
+	}
+}
+
+// TestInterruptNotifySkipMatrix 中断通知跳过判定矩阵：仅「明确新执行轮次且从未执行」且契约
+// 允许才跳过——已执行/未知/契约缺失/契约拒绝均照发；跳过判定按（插件, 条目）向契约源寻址
+func TestInterruptNotifySkipMatrix(t *testing.T) {
+	const pid = "com.example.a"
+	const ext = "main"
+	mkTask := func(t *testing.T, mgr *Manager, id int64, history execHistory, strat ExecutionStrategy, deps *TaskDeps) *ManagedTask {
+		t.Helper()
+		m := newTestManagedTask()
+		m.taskId = id
+		m.manager = mgr
+		m.deps = deps
+		m.strategy = strat
+		m.execHistory.Store(int32(history))
+		m.pluginIdentity.Store(&PluginTaskIdentity{PluginPublicId: pid, PluginExtensionId: ext})
+		return m
+	}
+
+	cases := []struct {
+		name        string
+		history     execHistory
+		contract    *fakeInterruptContract // nil=依赖未装配
+		wantNotify  bool
+		wantLookups int
+	}{
+		{"从未执行+契约允许→跳过", execHistoryNever, &fakeInterruptContract{allowed: true}, false, 1},
+		{"从未执行+契约拒绝→照发", execHistoryNever, &fakeInterruptContract{allowed: false}, true, 1},
+		{"已执行+契约允许→照发", execHistoryExecuted, &fakeInterruptContract{allowed: true}, true, 0},
+		{"未知+契约允许→照发", execHistoryUnknown, &fakeInterruptContract{allowed: true}, true, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+			defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+			deps := &TaskDeps{Pusher: NewNoopEventPusher()}
+			if tc.contract != nil {
+				deps.InterruptContract = tc.contract
+			}
+			strat := newNotifProbeStrategy()
+			m := mkTask(t, mgr, 1, tc.history, strat, deps)
+
+			m.handlePauseCmd(taskCmd{kind: cmdPause})
+
+			if m.GetState() != TaskStatePaused {
+				t.Fatalf("暂停应置 Paused: %s", taskStateName(m.GetState()))
+			}
+			stops := strat.notifyStops()
+			if tc.wantNotify {
+				if len(stops) != 1 || stops[0] {
+					t.Fatalf("应照发一次暂停通知, 实际 %v", stops)
+				}
+			} else if len(stops) != 0 {
+				t.Fatalf("应跳过暂停通知, 实际 %v", stops)
+			}
+			if got := len(tc.contract.lookupKeys()); got != tc.wantLookups {
+				t.Fatalf("契约查询次数应=%d, 实际 %d", tc.wantLookups, got)
+			}
+		})
+	}
+}
+
+// waitExecSplit 轮询等待两个并发 1 竞槽任务完成分化：恰一任务 Processing（持槽执行中）、
+// 另一任务 Waiting（从未执行排队）。返回（执行中 id, 排队中 id）——竞槽胜者不固定，断言
+// 只依赖分化形态不依赖具体 id
+func waitExecSplit(t *testing.T, mgr *Manager, timeout time.Duration) (int64, int64) {
+	t.Helper()
+	var s1, s2 TaskState
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		mgr.mu.RLock()
+		s1 = TaskState(mgr.taskMap[1].state.Load())
+		s2 = TaskState(mgr.taskMap[2].state.Load())
+		mgr.mu.RUnlock()
+		if s1 == TaskStateProcessing && s2 == TaskStateWaiting {
+			return 1, 2
+		}
+		if s2 == TaskStateProcessing && s1 == TaskStateWaiting {
+			return 2, 1
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("等待竞槽分化超时: 任务1=%s 任务2=%s", taskStateName(s1), taskStateName(s2))
+	return 0, 0
+}
+
+// TestInterruptNotifySkipFullFlow 全链路通知跳过：并发 1 下两任务开始，竞槽分化为执行中（已
+// 执行）与等待中（从未执行）。整树暂停时从未执行者按契约跳过（其余暂停仍在途时即已跳过）、
+// 已执行者照发；恢复从未执行者进入执行后再次暂停全部照发；停止对已执行任务照发并完整收口
+// Failed。竞槽胜者不固定，断言只依赖分化形态
+func TestInterruptNotifySkipFullFlow(t *testing.T) {
+	rows := []*domain.Task{newBuiltinTask(1, "demo"), newBuiltinTask(2, "demo")}
+	repo := newFakeBuiltinRepo(rows...)
+	strat := newNotifProbeStrategy()
+	contract := &fakeInterruptContract{allowed: true}
+	identities := &fakeIdentitySource{rows: map[int64]PluginTaskIdentity{
+		1: {PluginPublicId: "com.example.a", PluginExtensionId: "main"},
+		2: {PluginPublicId: "com.example.a", PluginExtensionId: "main"},
+	}}
+	mgr := NewManager(1, repo, NewNoopEventPusher(), &TaskDeps{
+		Pusher:            NewNoopEventPusher(),
+		InterruptContract: contract,
+		PluginIdentity:    identities,
+	}, map[string]ExecutionStrategy{"demo": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	if err := mgr.StartTaskTrees(context.Background(), []int64{1, 2}); err != nil {
+		t.Fatalf("批量启动失败: %v", err)
+	}
+	execId, waitId := waitExecSplit(t, mgr, 3*time.Second)
+	if identities.callCount() != 1 {
+		t.Fatalf("本批装载应恰一次身份投影, 实际 %d 次", identities.callCount())
+	}
+	mgr.mu.RLock()
+	mtExec, mtWait := mgr.taskMap[execId], mgr.taskMap[waitId]
+	mgr.mu.RUnlock()
+	if mtExec.execHistory.Load() != int32(execHistoryExecuted) {
+		t.Fatalf("竞槽胜者应已置「已执行」, 实际 %d", mtExec.execHistory.Load())
+	}
+	if mtWait.execHistory.Load() != int32(execHistoryNever) {
+		t.Fatalf("竞槽败者应保持「从未执行」, 实际 %d", mtWait.execHistory.Load())
+	}
+
+	// 整树暂停（异步——执行中目标的应答在其策略释放后到达）：等待中目标的暂停先处理且
+	// 跳过通知（此时通知数仍为零即证从未执行者跳过），已执行目标随后照发
+	pauseDone := make(chan error, 1)
+	go func() { pauseDone <- mgr.PauseTaskTrees(context.Background(), []int64{1, 2}) }()
+	waitState(t, mgr, waitId, TaskStatePaused, 3*time.Second)
+	if stops := strat.notifyStops(); len(stops) != 0 {
+		t.Fatalf("从未执行目标的暂停应跳过通知, 实际 %v", stops)
+	}
+	strat.release <- struct{}{}
+	select {
+	case err := <-pauseDone:
+		if err != nil {
+			t.Fatalf("批量暂停失败: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("PauseTaskTrees 未返回")
+	}
+	waitState(t, mgr, execId, TaskStatePaused, 3*time.Second)
+	if stops := strat.notifyStops(); len(stops) != 1 || stops[0] {
+		t.Fatalf("首轮暂停应恰一次通知(已执行者), 实际 %v", stops)
+	}
+
+	// 恢复从未执行者：进入首次执行（此后通知保留）；再恢复已执行者——槽位被前者持有，
+	// 后者按既有语义回到等待队列（不触发新执行轮）
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{waitId}); err != nil {
+		t.Fatalf("恢复从未执行者失败: %v", err)
+	}
+	<-strat.entered
+	waitState(t, mgr, waitId, TaskStateProcessing, 3*time.Second)
+	if strat.execCount() != 2 {
+		t.Fatalf("从未执行者应进入首次执行, 实际执行 %d 轮", strat.execCount())
+	}
+	mgr.mu.RLock()
+	historyAfterResume := mgr.taskMap[waitId].execHistory.Load()
+	mgr.mu.RUnlock()
+	if historyAfterResume != int32(execHistoryExecuted) {
+		t.Fatalf("进入执行后应置「已执行」, 实际 %d", historyAfterResume)
+	}
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{execId}); err != nil {
+		t.Fatalf("恢复已执行者失败: %v", err)
+	}
+	waitState(t, mgr, execId, TaskStateWaiting, 3*time.Second)
+
+	// 再次暂停：两任务均已执行（暂停恢复再排队不因执行主体未产出资源而跳过）——等待中
+	// 目标先照发，执行中目标随后照发（异步等待其应答收口）
+	pauseDone2 := make(chan error, 1)
+	go func() { pauseDone2 <- mgr.PauseTaskTrees(context.Background(), []int64{1, 2}) }()
+	waitState(t, mgr, execId, TaskStatePaused, 3*time.Second)
+	if stops := strat.notifyStops(); len(stops) != 2 {
+		t.Fatalf("二次暂停应先照发一次(等待中已执行者), 实际 %v", stops)
+	}
+	strat.release <- struct{}{}
+	select {
+	case err := <-pauseDone2:
+		if err != nil {
+			t.Fatalf("二次暂停失败: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("二次 PauseTaskTrees 未返回")
+	}
+	waitState(t, mgr, waitId, TaskStatePaused, 3*time.Second)
+	if stops := strat.notifyStops(); len(stops) != 3 {
+		t.Fatalf("二次暂停后应累计 3 次通知, 实际 %v", stops)
+	}
+
+	// 整树停止（均处 Paused、无在途执行）：照发并完整收口 Failed 与内存清理
+	if err := mgr.StopTaskTrees(context.Background(), []int64{1, 2}); err != nil {
+		t.Fatalf("批量停止失败: %v", err)
+	}
+	// 终态即时落盘经 repo 留存（停止收口后任务已清理出内存，内存态查询不可用）
+	for _, id := range []int64{1, 2} {
+		if u, ok := repo.statusOf(id); !ok || u.Status != task.TaskStatusFailed {
+			t.Fatalf("任务 %d 停止终态应落盘: %+v ok=%v", id, u, ok)
+		}
+	}
+	stops := strat.notifyStops()
+	if len(stops) != 5 {
+		t.Fatalf("停止后应累计 5 次通知(暂停 3 次 + 停止 2 次), 实际 %v", stops)
+	}
+	for i, stop := range stops[:3] {
+		if stop {
+			t.Fatalf("暂停通知 stop 实参应为假, 第 %d 次 %v", i+1, stops)
+		}
+	}
+	for i, stop := range stops[3:] {
+		if !stop {
+			t.Fatalf("停止通知 stop 实参应为真, 第 %d 次 %v", i+4, stops)
+		}
+	}
+	if !mgr.IsIdle() {
+		t.Fatal("停止后应全部清理(管理器空闲)")
+	}
+}

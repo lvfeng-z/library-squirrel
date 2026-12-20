@@ -184,6 +184,27 @@ func TestInstallFromPathAcceptsValidDeclarations(t *testing.T) {
 	}
 }
 
+// TestInstallFromPathAcceptsInterruptContractDeclaration 中断通知契约声明（workFetch 条目级可选
+// 布尔 interruptOnlyAfterExecution）不在声明面校验的拒收词汇内：声明与缺省两种形态均照常安装，
+// 旧宿主读取与旧插件加载兼容面不因新增可选字段收窄
+func TestInstallFromPathAcceptsInterruptContractDeclaration(t *testing.T) {
+	svc, _ := newCleanupTestService(t)
+	build := func(publicId string) string {
+		return `{"id":"` + publicId + `","name":"契约插件","version":"1.0.0","author":"tester",` +
+			fmt.Sprintf(`"contractVersion":%d,`, pluginsdktransport.ContractVersion) +
+			`"activation":{"type":1},"entryFile":"plugin.exe",` +
+			`"extensions":{"workFetch":[{"id":"main","name":"主处理器","interruptOnlyAfterExecution":true}]}}`
+	}
+	const declared = "com.accept.interrupt.declared"
+	if _, _, err := svc.InstallFromPath(context.Background(), writePluginZip(t, build(declared)), true); err != nil {
+		t.Fatalf("声明 interruptOnlyAfterExecution 的插件应照常安装: %v", err)
+	}
+	const undeclared = "com.accept.interrupt.undeclared"
+	if _, _, err := svc.InstallFromPath(context.Background(), writePluginZip(t, build(undeclared)), true); err != nil {
+		t.Fatalf("未声明该字段的插件应照常安装（缺省 false）: %v", err)
+	}
+}
+
 // pureSiteAuthorFetchManifest 仅声明站点作者拉取能力包的清单（无作品拉取/站点浏览器/前端扩展）
 func pureSiteAuthorFetchManifest(publicId, entryFile string) string {
 	return `{"id":"` + publicId + `","name":"拉取插件","version":"1.0.0","author":"tester",` +

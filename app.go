@@ -1493,6 +1493,12 @@ func (app *App) initAdvancedServices() error {
 			Pusher:          taskManagerPusher,     // 状态/进度/事件推送
 			WorkLockChecker: app.ShareLockRegistry, // 实现 WorkLockChecker 接口(替换确认投递前置作品锁守卫)
 			ReplaceStoreOps: app.ReplaceService,    // 实现 ReplaceStoreOps 接口(终态回滚单点复活)
+			// InterruptContract 实现 InterruptContractSource(清单声明面 interruptOnlyAfterExecution
+			// 契约查询——从未实际执行任务的中断通知跳过判定按(插件,条目)寻址已加载清单)
+			InterruptContract: app.pluginLoader,
+			// PluginIdentity 实现 PluginIdentitySource(树装载一次分块窄投影插件任务身份，
+			// 供通知跳过判定寻址；暂停路径不逐任务查库)
+			PluginIdentity: app.workTaskRepo,
 		},
 		// 任务类型执行面策略表：plugin-download=插件下载（download 模块）、share-receive=分享
 		// 收件拉取（回灌导入，ManifestIngestor 与 import handler 共用同一实例）、export=导出

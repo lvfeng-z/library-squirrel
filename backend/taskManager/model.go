@@ -97,7 +97,29 @@ type TaskDeps struct {
 	Pusher          TaskEventPusher          // 状态/进度/事件推送
 	WorkLockChecker WorkLockChecker          // 替换确认投递前置作品锁守卫（Manager 确认答复面使用）
 	ReplaceStoreOps resource.ReplaceStoreOps // 替换链复活能力（终态回滚单点触发登记的受害者清单）
+	// InterruptContract 中断通知跳过的插件契约查询（extension.Loader 实现，装配注入）：
+	// actor 处理暂停/停止时对「从未实际执行」的任务按（插件, 条目）核实 interruptOnlyAfter
+	// Execution 声明，允许才跳过中断通知；nil=契约源未装配，一律照发通知
+	InterruptContract InterruptContractSource
+	// PluginIdentity 插件任务身份窄投影（work_task 领域行仓储实现，装配注入）：树装载时
+	// 一次分块批量读插件身份供通知跳过判定按条目寻址；nil=身份源未装配，一律保守照发通知
+	PluginIdentity PluginIdentitySource
 }
+
+// execHistory 本次执行经历三态（通知跳过判定依据，语义见 ManagedTask.execHistory）
+type execHistory int
+
+const (
+	// execHistoryUnknown 未知：默认值与保守回退——冷加载（Paused 行/恢复装载/无法证明
+	// 新执行轮次的遗留 Created 行）一律未知，通知照发
+	execHistoryUnknown execHistory = iota
+	// execHistoryNever 明确新执行轮次（显式开始/终态重试装载）且尚未实际执行：
+	// 插件契约允许（interruptOnlyAfterExecution）时暂停/停止可跳过中断通知
+	execHistoryNever
+	// execHistoryExecuted 已实际进入执行面主体（runStrategy 经取消检查后置位）：
+	// 通知一律保留
+	execHistoryExecuted
+)
 
 // ManagedTask 任务运行控制结构体
 type ManagedTask struct {
@@ -163,6 +185,18 @@ type ManagedTask struct {
 
 	// 用户在覆盖确认选择跳过：本会话视为终态参与父聚合（AllChildrenTerminal），不持久化、崩溃重启当作未跳过；仅对本次 Start/Retry 执行有效，Resume 不读
 	skipped bool
+
+	// 本次执行经历三态（暂停/停止中断通知的跳过判定）：execHistoryUnknown 未知（默认/冷加载/
+	// 无法证明新执行轮次）保守通知；execHistoryNever 明确新执行轮次且尚未实际执行，契约允许
+	// 可跳过；execHistoryExecuted 已实际进入执行面主体，通知保留。原子承载——主写方为 actor
+	// （runStrategy 置已执行、此后不变），装载路径在派发前按明确新执行轮次置「从未执行」；
+	// 并发装载下该置位可能晚于另一调用方对同一对象的派发，以 CAS 只在未知态生效，不回退已执行。
+	// 暂停/恢复/再次排队/确认等待均保留；新对象按明确的新执行轮次独立初始化
+	execHistory atomic.Int32
+	// 插件任务身份（装载时自作品任务领域行窄投影取，随任务行落定不变；nil=身份不确定）。
+	// 原子指针承载：装载协程派发前写入一次（并发装载下 CAS 只取先到者，两方写值同源相同），
+	// actor 处理暂停/停止时读取——避免与并发派发后的读取交错
+	pluginIdentity atomic.Pointer[PluginTaskIdentity]
 
 	// 当前错误信息（仅 TaskStateFailed 时有效，通过 onStateChange 回调传递到 Manager）
 	errorMessage string
@@ -643,6 +677,9 @@ func (m *ManagedTask) runStrategy() (result runResult) {
 		// 命令排队竞态（派发前已取消）：按中断处理，不进执行
 		return runResultPaused
 	}
+	// 通过取消检查后、进入执行面前置位「已执行」：此后暂停/停止一律走现行通知路径
+	// （确认等待、暂停恢复再排队等后续中断不因执行主体未产出资源而跳过通知）
+	m.execHistory.Store(int32(execHistoryExecuted))
 	// 恢复信号在进入执行前置位（策略据其分叉续传与全新执行），故先建句柄再置 Processing
 	h := newStrategyHandle(m)
 	m.setState(TaskStateProcessing)
@@ -881,7 +918,9 @@ func (m *ManagedTask) wakeStillValid(token uint64) bool {
 // handlePauseCmd 处理 pause 命令:非终态任务 → Paused(命令队列保证 PauseTaskTree 的 pause 覆盖陈旧 resume)。
 // Processing 状态额外中断在途执行(runCancel,watcher 在长任务期间已触发时此处幂等);
 // 随后经执行面中断通知转发插件暂停 RPC(有上游时关上游 HTTP 保留 validBytes 供 Resume
-// Range 续传;无上游时插件幂等处理)。策略未实现该能力时 RunCtx 取消即中断信号,无额外通知
+// Range 续传;无上游时插件幂等处理)。通知按执行经历与插件契约跳过——从未实际执行且
+// interruptOnlyAfterExecution 声明允许时不调插件(见 notifyInterrupt)。策略未实现该能力时
+// RunCtx 取消即中断信号,无额外通知
 func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 	s := m.GetState()
 	if isTerminalState(s) {
@@ -919,7 +958,8 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 // 停止通知标记（插件即将停止的按插件终止场景,通知无意义且可能拖慢失败）。停止轨的内存
 // 收口在此单点完成——actor 中断收尾（runResultPaused）不清理,叶子/独立任务也无
 // StopTaskTrees 侧的 cleanupStoppedTree 兜底,不清理则对象滞留 taskMap（IsIdle 恒假）
-// 且重试经 claimTask 复用滞留对象后被 dispatch 幂等丢弃
+// 且重试经 claimTask 复用滞留对象后被 dispatch 幂等丢弃。停止通知同受执行经历与插件契约
+// 跳过（见 notifyInterrupt）；无论通知与否,Failed 终态、失败原因与内存清理完整执行
 func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	if isTerminalState(m.GetState()) {
 		// 测点：已终态任务的停止命令幂等应答（与 actor 侧消费时点配对）
@@ -960,10 +1000,20 @@ func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 	}
 }
 
-// notifyInterrupt 暂停/停止的执行面通知：策略实现 InterruptNotifier（可选能力，按类型断言调用）
-// 时转发插件 Pause/Stop RPC。RPC 失败仅由实现方告警——中断的主体信号是运行 ctx 取消，
-// 插件侧通知为尽力而为
+// notifyInterrupt 暂停/停止的执行面通知：仅「明确新执行轮次且尚未实际执行」且插件契约允许
+// （清单声明 interruptOnlyAfterExecution）时跳过，已执行或未知一律照发。策略实现 Interrupt
+// Notifier（可选能力，按类型断言调用）时转发插件 Pause/Stop RPC。RPC 失败仅由实现方告警——
+// 中断的主体信号是运行 ctx 取消，插件侧通知为尽力而为
 func (m *ManagedTask) notifyInterrupt(stop bool) {
+	if !m.shouldNotifyInterrupt() {
+		// 测点：命中跳过的中断通知（逐 ID 计数口径：每个被跳过目标省执行面组装查询与插件 RPC）
+		if probe.On() {
+			probe.Emit("notify_skip", map[string]any{
+				"task_id": m.taskId, "stop": stop,
+			})
+		}
+		return
+	}
 	notifier, ok := m.strategy.(InterruptNotifier)
 	if !ok {
 		return
@@ -984,6 +1034,24 @@ func (m *ManagedTask) notifyInterrupt(stop bool) {
 			"task_id": m.taskId, "stop": stop, "dur_ms": probe.Ms(time.Since(notifyStart)),
 		})
 	}
+}
+
+// shouldNotifyInterrupt 中断通知是否照发：仅「明确新执行轮次且尚未实际执行」且契约允许才
+// 可跳过——已执行或未知（默认/冷加载/身份或契约不可核实）一律照发。标记不能代替状态判定：
+// 已终态/未派发目标仍由命令处理的既有守卫先行处置
+func (m *ManagedTask) shouldNotifyInterrupt() bool {
+	if m.execHistory.Load() != int32(execHistoryNever) {
+		return true
+	}
+	deps := m.deps
+	if deps == nil || deps.InterruptContract == nil {
+		return true
+	}
+	id := m.pluginIdentity.Load()
+	if id == nil {
+		return true
+	}
+	return !deps.InterruptContract.InterruptOnlyAfterExecution(id.PluginPublicId, id.PluginExtensionId)
 }
 
 // Pause 暂停任务(投递 cmdPause + 有界等 actor 处理;仅 Processing 时返回 nil,否则
