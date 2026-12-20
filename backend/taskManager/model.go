@@ -144,11 +144,16 @@ type ManagedTask struct {
 	// 本次排队标识：每次进入等待队列分配新值(0=不在等待队列)。调度器内部唤醒命令携带此
 	// 标识，actor 核对一致才参与本轮抢槽；控制命令拒投恢复等待资格时按同一标识续用本轮排队
 	queueToken atomic.Uint64
-	manager    *Manager        // back-reference:actor 入队/清理需访问 Manager
-	semaphore  chan struct{}   // Manager 信号量(取/释槽位)
-	slotHeld   bool            // 当前是否持信号量槽位(仅 actor goroutine 访问)
-	runCtx     context.Context // 当前 start/resume 命令的子 ctx(中断在途长任务)
-	runCancel  context.CancelFunc
+	// 明确恢复信号（跨队列保留）：显式恢复命令被 actor 接受时置位、冷加载 Paused 行构造时
+	// 置位（该行是上一会话落定的执行前稳态）。信号随等待队列中转不丢失——恢复经队列重新
+	// 排队后进入执行时由执行入口（newStrategyHandle）消费（读取即清除），续传分叉不再依赖
+	// 进入执行前的瞬时状态（此前经队列中转的恢复一律误判为全新执行）
+	resumeIntent atomic.Bool
+	manager      *Manager        // back-reference:actor 入队/清理需访问 Manager
+	semaphore    chan struct{}   // Manager 信号量(取/释槽位)
+	slotHeld     bool            // 当前是否持信号量槽位(仅 actor goroutine 访问)
+	runCtx       context.Context // 当前 start/resume 命令的子 ctx(中断在途长任务)
+	runCancel    context.CancelFunc
 
 	// 可排空阶段标志（执行面经 MarkDrainPhase 上报，进入/离开下载循环时翻转）：命令监听据此
 	// 分流暂停处置——可排空阶段走软暂停（排空在途数据块再停），其余阶段立即取消执行
@@ -182,6 +187,9 @@ type ManagedTask struct {
 	// 本轮等待确认请求标识与冲突明细（当前待确认列表可从主程序按分页重新读取）
 	confirmRequestID string
 	confirmConflicts []ConflictInfo
+	// 确认登记代次（每次进入确认等待递增；原子承载）：登记身份的可比代号——控制侧摘除
+	// 确认登记时记录代次，拒投恢复核对同一代次才恢复（禁止恢复已换轮〔新一轮确认〕的登记）
+	confirmGen atomic.Uint64
 
 	// 用户在覆盖确认选择跳过：本会话视为终态参与父聚合（AllChildrenTerminal），不持久化、崩溃重启当作未跳过；仅对本次 Start/Retry 执行有效，Resume 不读
 	skipped bool
@@ -256,6 +264,10 @@ func NewManagedTask(taskId, parentId int64, task *entity.Task, deps *TaskDeps, m
 	// CAS(false→true) 首派守卫,首次 dispatch 据此投 cmdStart。
 	// 创建期赋 true 会使守卫永远失败、cmdStart 不投递,新任务卡在 Created 永不执行。
 	m.state.Store(int32(TaskState(task.Status)))
+	// 冷加载 Paused 行携带明确恢复信号（跨重启续传分叉可达），与状态一并发布
+	if TaskState(task.Status) == TaskStatePaused {
+		m.resumeIntent.Store(true)
+	}
 	go m.actorLoop()
 	return m
 }
@@ -430,6 +442,9 @@ func (m *ManagedTask) actorLoop() {
 				m.handleStopCmd(cmd)
 			}
 			if isTerminalState(m.GetState()) {
+				// 终态返回前收口命令通道缓冲的带应答命令（确定性回执：迟到命令不得开启
+				// 新一轮，等待方不空等到善后消费/actor 已退出）——与收尾重放路径同一语义
+				m.closeUnreachableQueuedCmds()
 				return
 			}
 		}
@@ -535,6 +550,11 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 		return
 	}
 	m.runAccepted.Store(true)
+	// 显式恢复命令即明确恢复信号：置位后随排队/等待状态中转，执行入口消费——恢复经等待
+	// 队列重新排队后进入执行时续传分叉不丢失（疑点1 修复的置位点）
+	if cmd.kind == cmdResume {
+		m.resumeIntent.Store(true)
+	}
 	// 取信号量槽位(首次进入);取到则出队并核销在途唤醒,取不到入 waitingQueue 等唤醒
 	if !m.slotHeld {
 		select {
@@ -831,14 +851,13 @@ func (m *ManagedTask) enqueueSelf() {
 		enqueueStageHook(enqueueStageBeforeRegister)
 	}
 	m.manager.mu.Lock()
-	for _, t := range m.manager.waitingQueue {
-		if t.taskId == m.taskId {
-			m.manager.mu.Unlock()
-			return // 已在队
-		}
+	if _, queued := m.manager.queuedSet[m.taskId]; queued {
+		m.manager.mu.Unlock()
+		return // 已在队（成员登记 O(1) 核对：保留原排队标识与登记不变）
 	}
 	m.queueToken.Store(m.manager.nextQueueToken())
 	m.manager.waitingQueue = append(m.manager.waitingQueue, m)
+	m.manager.queuedSet[m.taskId] = m
 	queueLen := len(m.manager.waitingQueue)
 	m.manager.mu.Unlock()
 	// 测点：子任务进入信号量等待队列（排队等待段的起点，与 queue_dequeue 配对出等待时长）
@@ -864,15 +883,22 @@ func (m *ManagedTask) dequeueSelf() {
 	}
 	m.manager.mu.Lock()
 	wasQueued := false
-	kept := make([]*ManagedTask, 0, len(m.manager.waitingQueue))
-	for _, t := range m.manager.waitingQueue {
-		if t.taskId != m.taskId {
-			kept = append(kept, t)
-			continue
+	// 成员登记快速路径：无登记（如控制命令已整批摘队）不再扫描队列——批量摘除后离开
+	// Waiting 的空操作出队 O(1) 命中，后续空扫描消失
+	if _, queued := m.manager.queuedSet[m.taskId]; queued {
+		kept := make([]*ManagedTask, 0, len(m.manager.waitingQueue))
+		for _, t := range m.manager.waitingQueue {
+			if t.taskId != m.taskId {
+				kept = append(kept, t)
+				continue
+			}
+			wasQueued = true
 		}
-		wasQueued = true
+		if wasQueued {
+			m.manager.waitingQueue = kept
+			delete(m.manager.queuedSet, m.taskId)
+		}
 	}
-	m.manager.waitingQueue = kept
 	wakeCleared := false
 	if cur, ok := m.manager.pendingWake[m.taskId]; ok && cur == m.queueToken.Load() {
 		delete(m.manager.pendingWake, m.taskId)
@@ -907,12 +933,12 @@ func (m *ManagedTask) wakeStillValid(token uint64) bool {
 	if cur, ok := m.manager.taskMap[m.taskId]; !ok || cur != m {
 		return false
 	}
-	for _, t := range m.manager.waitingQueue {
-		if t.taskId == m.taskId {
-			return true
-		}
+	// 排队登记成员资格（O(1) 核对）：登记对象须仍是本控制对象——对象已替换或已摘队
+	// （如控制命令整批摘除待中断）的排队条目不再具备唤醒资格
+	if cur, ok := m.manager.queuedSet[m.taskId]; !ok || cur != m {
+		return false
 	}
-	return false
+	return true
 }
 
 // handlePauseCmd 处理 pause 命令:非终态任务 → Paused(命令队列保证 PauseTaskTree 的 pause 覆盖陈旧 resume)。
@@ -928,6 +954,11 @@ func (m *ManagedTask) handlePauseCmd(cmd taskCmd) {
 			cmd.ack <- ErrTaskNotProcessing
 		}
 		return
+	}
+	if s == TaskStateWaitingForInput {
+		// 命令被接受即撤销确认登记（登记规则共用：迟到的用户答复不再触发替换）；确认等待
+		// 本体由 RunCtx 取消收尾（cmdWatcher 分流），登记撤销此处兜底收口
+		m.manager.removeWaitingForInput(m.taskId)
 	}
 	if s == TaskStateProcessing {
 		m.setState(TaskStatePausing)
@@ -974,6 +1005,11 @@ func (m *ManagedTask) handleStopCmd(cmd taskCmd) {
 			cmd.ack <- nil
 		}
 		return
+	}
+	if m.GetState() == TaskStateWaitingForInput {
+		// 命令被接受即撤销确认登记（登记规则共用：迟到的用户答复不再触发替换）；等待挂起
+		// 本体由 RunCtx 取消收尾，登记撤销此处兜底收口
+		m.manager.removeWaitingForInput(m.taskId)
 	}
 	m.setState(TaskStateStopping)
 	if m.runCancel != nil {

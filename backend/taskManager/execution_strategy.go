@@ -145,8 +145,9 @@ type StrategyHandle interface {
 	// 不产生终态——区别于 Finish/Fail 的第三种正常收口。errMsg 非空表示非终态板块执行失败
 	// （推送错误通知后回执行前状态），空表示正常收口。控制面据此释放槽位、置收口标志并清理
 	Skip(errMsg string)
-	// ResumeRequested 本次执行是否为暂停恢复：执行进入策略前任务实时状态为 Paused 时置位。
-	// 执行面据此分叉续传（按已落盘偏移续传）与全新执行（重走查重/板块选择/替换链）
+	// ResumeRequested 本次执行是否为暂停恢复：执行进入策略前任务实时状态为 Paused，或跨
+	// 队列保留的明确恢复信号在位（恢复经等待队列重新排队后中转不丢失）。执行面据此分叉
+	// 续传（按已落盘偏移续传）与全新执行（重走查重/板块选择/替换链）
 	ResumeRequested() bool
 }
 
@@ -166,25 +167,30 @@ type strategyHandle struct {
 	stateSeen TaskState
 }
 
-// newStrategyHandle 构建执行句柄。恢复信号按构造时任务的实时内存状态==Paused 置位——
-// 恢复语义=执行前内存态为 Paused。内存态两源合一：同会话操作演化（执行→暂停→恢复均在内存
-// 推进，任务行快照不随暂停更新、DB 行在暂停落库的批量窗口内可能仍是旧值，按行/DB 判定恒漏
-// 续传退化重下）与冷加载构造初始化（进程重启后任务不在内存，构造时按 DB 行 status 初始化——
-// 该行是上一会话落定的执行前稳态，无落库滞后）。首启/重试（执行前 Created/终态）/跳过重跑
-// （回退态）均非 Paused → 全新执行。
+// newStrategyHandle 构建执行句柄。恢复信号两源合一：执行前实时内存状态==Paused（同会话
+// 直恢复——内存态两源合一：同会话操作演化〔执行→暂停→恢复均在内存推进，任务行快照不随暂停
+// 更新、DB 行在暂停落库的批量窗口内可能仍是旧值，按行/DB 判定恒漏续传退化重下〕与冷加载
+// 构造初始化〔进程重启后任务不在内存，构造时按 DB 行 status 初始化——该行是上一会话落定的
+// 执行前稳态，无落库滞后〕），或跨队列保留的明确恢复信号在位（resumeIntent：显式恢复命令
+// 接受/冷加载 Paused 行构造时置位，经等待队列中转后由本次执行消费——读取即清除，信号只归属
+// 一轮执行。此前仅按瞬时状态判定，恢复经队列重新排队后进入执行时实时状态为 Waiting，
+// 续传意图丢失误判全新执行）。首启/重试（执行前 Created/终态）均无信号 → 全新执行。
 // 构造须先于进入执行的状态置位（runStrategy 在置 Processing 前调用本构造）
 func newStrategyHandle(m *ManagedTask) *strategyHandle {
 	seen := m.GetState()
+	// 消费跨队列保留的明确恢复信号（读取即清除）
+	queuedResume := m.resumeIntent.Swap(false)
+	resumeRequested := seen == TaskStatePaused || queuedResume
 	// 测点：策略进入（每次执行主体启动一次，与 runStrategy 收口的 strategy_exit 配对）。
-	// resume_requested 随事件输出——恢复经等待队列重新排队后进入执行时实时状态为 Waiting
-	// 而非 Paused，续传分叉取值在此定格，供恢复链路逐轮取证
+	// resume_requested 随事件输出——直恢复（状态 Paused）与经等待队列中转的恢复（信号在位、
+	// state_seen=Waiting）均取真，续传分叉取值在此定格，供恢复链路逐轮取证
 	if probe.On() {
 		probe.Emit("strategy_enter", map[string]any{
 			"task_id": m.taskId, "round": m.runRound,
-			"resume_requested": seen == TaskStatePaused, "state_seen": taskStateName(seen),
+			"resume_requested": resumeRequested, "state_seen": taskStateName(seen),
 		})
 	}
-	return &strategyHandle{m: m, resumeRequested: seen == TaskStatePaused, stateSeen: seen}
+	return &strategyHandle{m: m, resumeRequested: resumeRequested, stateSeen: seen}
 }
 
 func (h *strategyHandle) Task() *entity.Task { return h.m.task }
@@ -245,6 +251,9 @@ func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDe
 	m := h.m
 	requestID := m.manager.nextConfirmRequestID()
 	m.confirmRequestID = requestID
+	// 确认登记代次递增（先于登记发布）：登记身份的可比代号，控制侧摘除登记时记录、
+	// 拒投恢复核对同一代次——禁止恢复已换轮（新一轮确认）的登记
+	m.confirmGen.Add(1)
 	m.confirmConflicts = cloneConflictInfos(conflicts)
 	m.setState(TaskStateWaitingForInput)
 	// 记录本次等待涉及的冲突作品集合：替换答复投递前 Manager 同步预检作品锁用

@@ -71,6 +71,10 @@ type Manager struct {
 	parentMap map[int64]*ParentTask
 	// 等待信号量的任务队列（FIFO）
 	waitingQueue []*ManagedTask
+	// 等待队列成员登记（taskId → 排队对象，与 waitingQueue 在同一管理器锁内同步维护）：
+	// 入队、出队、批量摘队、拒投恢复、孤立唤醒清理、关闭清空共用登记规则——成员资格
+	// 直接核对 O(1)，离开 Waiting 时无登记即走快速路径，不再全队列扫描
+	queuedSet map[int64]*ManagedTask
 	// 在途唤醒登记：taskId → 本次排队标识。同一排队至多一个在途唤醒；可用空槽数按登记数
 	// 扣减（只约束唤醒发送量，实际槽位仍由信号量决定），投递结果反馈后核销或撤销
 	pendingWake map[int64]uint64
@@ -177,6 +181,7 @@ func NewManager(maxParallel int, repo Repository, pusher TaskEventPusher, deps *
 		parentMap:              make(map[int64]*ParentTask),
 		runtimeIndex:           make(map[int64]any),
 		waitingQueue:           make([]*ManagedTask, 0),
+		queuedSet:              make(map[int64]*ManagedTask),
 		pendingWake:            make(map[int64]uint64),
 		maxParallel:            maxParallel,
 		semaphore:              make(chan struct{}, maxParallel),
@@ -722,6 +727,15 @@ func (s *ctrlProbeStats) addRemoval(removed bool, scanLen int) {
 	s.mu.Unlock()
 }
 
+// addRemovalBatch 批量摘队聚合：一次摘队调用（一次扫描）移除 removedCount 个目标
+func (s *ctrlProbeStats) addRemovalBatch(removedCount int, scanLen int) {
+	s.mu.Lock()
+	s.removalCalls++
+	s.removalScanTotal += scanLen
+	s.removalHit += removedCount
+	s.mu.Unlock()
+}
+
 func (s *ctrlProbeStats) addRejected() {
 	s.mu.Lock()
 	s.rejected++
@@ -815,43 +829,42 @@ func (m *Manager) revokeWake(taskId int64, token uint64) {
 }
 
 // discardOrphanWake 失效内部唤醒的残留清理：控制对象已被摘除（taskMap 不再登记本对象）时，
-// 其排队条目与在途登记一并作废，不继续占据等待队列与在途额度；其余失效形态（摘队待控制、
-// 换轮）的登记归各自路径收口
+// 其排队条目与在途登记一并作废，不继续占据等待队列与在途额度；成员登记缺失时直接走快速
+// 路径（不扫描队列）；其余失效形态（摘队待控制、换轮）的登记归各自路径收口
 func (m *Manager) discardOrphanWake(task *ManagedTask) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cur, ok := m.taskMap[task.taskId]; ok && cur == task {
 		return
 	}
-	kept := make([]*ManagedTask, 0, len(m.waitingQueue))
-	for _, t := range m.waitingQueue {
-		if t.taskId != task.taskId {
-			kept = append(kept, t)
+	if _, queued := m.queuedSet[task.taskId]; queued {
+		kept := make([]*ManagedTask, 0, len(m.waitingQueue))
+		for _, t := range m.waitingQueue {
+			if t.taskId != task.taskId {
+				kept = append(kept, t)
+			}
 		}
+		m.waitingQueue = kept
+		delete(m.queuedSet, task.taskId)
 	}
-	m.waitingQueue = kept
 	delete(m.pendingWake, task.taskId)
 }
 
 // restoreQueueEligibility 控制命令拒投后恢复等待资格：核对同一控制对象（taskMap 仍登记本
-// 对象）与同一排队身份仍有效（仍处等待状态、任务级 ctx 存活）后，按原排队标识重新登记等待
-// 队列并触发一次调度，使被拒投的等待任务不滞留在队列之外
-func (m *Manager) restoreQueueEligibility(task *ManagedTask) bool {
+// 对象）、同一排队轮次（排队标识与摘队时记录一致——已重新排队换轮即由新轮登记负责，本凭据
+// 不再恢复）与未被其他控制操作撤销（登记成员资格与任务级 ctx 仍有效）后，按原排队标识重新
+// 登记等待队列并触发一次调度，使被拒投的等待任务不滞留在队列之外。已登记（含换轮新登记）
+// 时不重复登记，队列先进先出相对顺序保持
+func (m *Manager) restoreQueueEligibility(task *ManagedTask, token uint64) bool {
 	if task.GetState() != TaskStateWaiting || task.ctx.Err() != nil || isTerminalState(task.GetState()) {
 		return false
 	}
 	restored := false
 	m.mu.Lock()
-	if cur, ok := m.taskMap[task.taskId]; ok && cur == task {
-		already := false
-		for _, t := range m.waitingQueue {
-			if t.taskId == task.taskId {
-				already = true
-				break
-			}
-		}
-		if !already {
+	if cur, ok := m.taskMap[task.taskId]; ok && cur == task && token != 0 && task.queueToken.Load() == token {
+		if _, queued := m.queuedSet[task.taskId]; !queued {
 			m.waitingQueue = append(m.waitingQueue, task)
+			m.queuedSet[task.taskId] = task
 			restored = true
 		}
 	}
@@ -954,42 +967,184 @@ func (m *Manager) removeWaitingForInput(taskId int64) {
 	}
 }
 
-// removeFromQueue 从等待队列中移除指定任务并结束其在途唤醒登记（暂停/停止/按插件终止
-// 撤销等待资格的第一段；控制命令拒投时经 restoreQueueEligibility 按同一排队身份恢复）。
-// 返回是否真实移除了队列条目与本次扫描的队列长度——目标不在队列时为无登记的空操作，
-// 与真实移除分开计量（扫描成本与摘队次数按真实移除口径归集）
-func (m *Manager) removeFromQueue(taskId int64) (removed bool, scanLen int) {
-	var start time.Time
+// queueRemoveEvent 一次批量摘队的逐目标测点载荷（removed/wake_cleared 锁内测得，锁外发射）
+type queueRemoveEvent struct {
+	task        *ManagedTask
+	removed     bool
+	wakeCleared bool
+}
+
+// queueRemoveReport 一次批量摘队的锁内计量与处置清单：测点事件由调用方经
+// emitQueueRemoveEvents 在紧急补投之后发射
+type queueRemoveReport struct {
+	removedCount int
+	scanLen      int
+	queueLen     int
+	holdMs       float64
+	noopTargets  []*ManagedTask
+	events       []queueRemoveEvent
+}
+
+// removeFromQueueBatch 批量摘队：管理器锁内一次稳定过滤等待队列，整批移除目标（复杂度
+// O(队列长度+目标数量)，保留未移除项相对顺序），并按对象及排队标识撤销对应在途唤醒登记
+// （暂停/停止/按插件终止撤销等待资格的第一段；控制命令拒投时经 restoreQueueEligibility
+// 按摘队时记录的对象与排队标识恢复）。targets 与 tokens 一一对应（token=摘队前记录的排队
+// 标识）；锁内核对登记对象与当前排队标识均与本轮摘队记录一致才移除——已重新排队换轮的
+// 目标（新排队轮次登记）不受本次迟到摘队影响，未被移出的队列保持先进先出相对顺序。
+// 返回锁内计量与处置清单（含无登记目标与逐目标测点载荷）——无登记（唤醒竞态已自行出队）
+// 的目标此刻可能已在执行，调用方对其优先补投（不等待批量投递队列）；换轮目标（已重新排队，
+// 新轮登记在队）由调用方按其余目标批量投递。测点事件由调用方经 emitQueueRemoveEvents 在
+// 紧急补投之后发射（载荷锁内测得）。目标已不在队列（无登记）的摘队按空操作计量，与真实
+// 移除分开统计（扫描成本与摘队次数按真实移除口径归集）
+func (m *Manager) removeFromQueueBatch(targets []*ManagedTask, tokens []uint64) queueRemoveReport {
+	var holdStart time.Time
 	if probe.On() {
-		start = time.Now()
+		holdStart = time.Now()
 	}
 	m.mu.Lock()
-	scanLen = len(m.waitingQueue)
-	kept := make([]*ManagedTask, 0, len(m.waitingQueue))
-	for _, t := range m.waitingQueue {
-		if t.taskId == taskId {
-			removed = true
+	report := queueRemoveReport{}
+	scanLen := len(m.waitingQueue)
+	// 锁内目标核对：登记成员（queuedSet）与本轮记录的排队标识双双一致才摘除——以实际登记
+	// 和对象身份为准；逐目标三分判定：真实移除 / 无登记空操作 / 换轮保留（新轮登记不触及）
+	removedCount := 0
+	removedFlags := make([]bool, len(targets))
+	roundSkipped := make([]bool, len(targets))
+	removeIDs := make(map[int64]bool, len(targets))
+	noopTargets := make([]*ManagedTask, 0, 2)
+	for i, tgt := range targets {
+		if tgt == nil {
 			continue
 		}
-		kept = append(kept, t)
+		token := uint64(0)
+		if i < len(tokens) {
+			token = tokens[i]
+		}
+		if token != 0 && tgt.queueToken.Load() != token {
+			roundSkipped[i] = true // 已重新排队换轮：新轮登记与在途唤醒均保留，不触及
+			continue
+		}
+		if cur, ok := m.queuedSet[tgt.taskId]; !ok || cur != tgt {
+			noopTargets = append(noopTargets, tgt) // 无登记（不在队列）：唤醒竞态已自行出队
+			continue
+		}
+		removedFlags[i] = true
+		removeIDs[tgt.taskId] = true
 	}
-	m.waitingQueue = kept
-	wakeCleared := false
-	if _, ok := m.pendingWake[taskId]; ok {
-		delete(m.pendingWake, taskId)
-		wakeCleared = true
+	if len(removeIDs) > 0 {
+		kept := make([]*ManagedTask, 0, len(m.waitingQueue)-len(removeIDs))
+		for _, t := range m.waitingQueue {
+			if removeIDs[t.taskId] && t == m.queuedSet[t.taskId] {
+				delete(m.queuedSet, t.taskId)
+				removedCount++
+				continue
+			}
+			kept = append(kept, t)
+		}
+		m.waitingQueue = kept
+	}
+	// 按对象及排队标识撤销在途唤醒登记：本次排队至多一条在途，摘队即核销（登记属于已终止
+	// 的排队轮次，迟到的唤醒命令由消费侧资格核对失效，不触发执行）；换轮目标的新轮在途
+	// 唤醒保留，无登记空操作仅清理残留登记
+	wakeClearedFlags := make([]bool, len(targets))
+	for i, tgt := range targets {
+		if tgt == nil || roundSkipped[i] {
+			continue
+		}
+		if _, ok := m.pendingWake[tgt.taskId]; ok {
+			delete(m.pendingWake, tgt.taskId)
+			wakeClearedFlags[i] = true
+		}
 	}
 	queueLen := len(m.waitingQueue)
-	m.mu.Unlock()
-	// 测点：控制侧队列摘除（removed=false 即空操作摘队调用；hold_ms=摘队扫描的管理器锁持有时长）
+	var hold time.Duration
 	if probe.On() {
-		probe.Emit("queue_remove", map[string]any{
-			"task_id": taskId, "removed": removed, "scan_len": scanLen,
-			"queue_len": queueLen, "wake_cleared": wakeCleared,
-			"hold_ms": probe.Ms(time.Since(start)),
-		})
+		hold = time.Since(holdStart)
 	}
-	return removed, scanLen
+	m.mu.Unlock()
+	// 测点载荷锁内测得、由调用方在紧急补投之后发射：逐目标 queue_remove 事件若在本函数
+	// 内同步发射（数万条 × 单条发射成本）会把无登记目标的优先补投推迟到任务完成之后，
+	// 令唤醒竞态目标失去被中断窗口
+	events := make([]queueRemoveEvent, 0, len(targets))
+	for i, tgt := range targets {
+		if tgt == nil {
+			continue
+		}
+		events = append(events, queueRemoveEvent{task: tgt, removed: removedFlags[i], wakeCleared: wakeClearedFlags[i]})
+	}
+	report.removedCount = removedCount
+	report.scanLen = scanLen
+	report.queueLen = queueLen
+	if probe.On() {
+		report.holdMs = probe.Ms(hold)
+	}
+	report.noopTargets = noopTargets
+	report.events = events
+	return report
+}
+
+// emitQueueRemoveEvents 发射批量摘队的逐目标测点事件（removed=false 即空操作摘队；批量
+// 摘队整批一次扫描，scan_len 记一次扫描的队列长度于首条事件，hold_ms=整批共享的锁持有
+// 时长——扫描成本从逐目标 O(目标×队列) 降为单次 O(队列+目标) 的对照锚）
+func emitQueueRemoveEvents(report queueRemoveReport) {
+	if !probe.On() || len(report.events) == 0 {
+		return
+	}
+	for i, e := range report.events {
+		fields := map[string]any{
+			"task_id": e.task.taskId, "removed": e.removed,
+			"scan_len":  0,
+			"queue_len": report.queueLen, "wake_cleared": e.wakeCleared,
+			"hold_ms": report.holdMs,
+			"batch":   true, "batch_size": len(report.events), "batch_removed": report.removedCount,
+		}
+		if i == 0 {
+			fields["scan_len"] = report.scanLen
+		}
+		probe.Emit("queue_remove", fields)
+	}
+}
+
+// ctrlTargetRecord 批量控制目标的摘队凭据：排队标识与确认登记身份在摘队/登记撤销时一并
+// 锁定，供拒投恢复在锁内核对同一状态、同一对象与同一排队/登记轮次——未被摘除命中的目标
+// 凭据为零值，拒投恢复按状态守卫自然跳过
+type ctrlTargetRecord struct {
+	task       *ManagedTask
+	token      uint64 // 摘队前记录的排队标识（等待队列目标；其余目标零值）
+	confirmID  string // 确认请求标识（等待确认目标；观测与日志用）
+	confirmGen uint64 // 确认登记代次（等待确认目标；拒投恢复核对同一登记轮次）
+}
+
+// detachWaitingForInput 撤销确认等待登记（确认锁内）：核对登记身份（同 taskId 登记的仍是
+// 本控制对象）后摘除条目，返回登记的确认请求标识与代次供拒投时原子恢复同一登记。登记不在
+// （已答复、未登记或已换轮）时为无登记空操作
+func (m *Manager) detachWaitingForInput(task *ManagedTask) (string, uint64, bool) {
+	m.waitingForInputMu.Lock()
+	cur, ok := m.waitingForInputMap[task.taskId]
+	if !ok || cur != task {
+		m.waitingForInputMu.Unlock()
+		return "", 0, false
+	}
+	delete(m.waitingForInputMap, task.taskId)
+	reqID := cur.confirmRequestID
+	gen := cur.confirmGen.Load()
+	m.waitingForInputMu.Unlock()
+	return reqID, gen, true
+}
+
+// restoreWaitingForInput 控制命令拒投后原子恢复确认登记：核对同一状态（仍处等待确认）、
+// 同一登记轮次（确认登记代次与摘除时记录一致——已换轮即新一轮确认，禁止恢复）且确认表中
+// 无本任务新登记（答复未被消费、未被新一轮覆盖）后，按摘除前的同一登记恢复答复资格；
+// 条件不满足（已答复、已换轮、状态已推进）不恢复——迟到命令不开启新一轮
+func (m *Manager) restoreWaitingForInput(task *ManagedTask, requestID string, confirmGen uint64) {
+	if task == nil || confirmGen == 0 {
+		return
+	}
+	m.waitingForInputMu.Lock()
+	_, exists := m.waitingForInputMap[task.taskId]
+	if !exists && task.GetState() == TaskStateWaitingForInput && task.confirmGen.Load() == confirmGen {
+		m.waitingForInputMap[task.taskId] = task
+	}
+	m.waitingForInputMu.Unlock()
 }
 
 // PauseTaskTrees 批量暂停任务:对每个 taskId 的目标(父→整树、叶子→自身、独立→自身)投 cmdPause
@@ -1021,6 +1176,17 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 	var ackErrs []error
 	considered := 0 // 命中且去重后的目标数（含因终态/未派发被跳过者）
 	posted := 0     // 实际投递并等待应答的目标数
+	// ack 应答等待条目（投递全部内联完成后再统一并行等待）
+	type ackWait struct {
+		task *ManagedTask
+		ack  chan error
+	}
+	waits := make([]ackWait, 0, 16)
+	// 目标收集（先解析去重并记录摘队凭据，整批一次摘队后再统一投递其余目标——摘队与
+	// 命令投递具有明确先后关系）
+	records := make([]ctrlTargetRecord, 0, 8)
+	waitingObjs := make([]*ManagedTask, 0, 8)
+	waitingTokens := make([]uint64, 0, 8)
 	for _, taskId := range taskIds {
 		targets, _, ok := m.resolveTargets(taskId)
 		if !ok {
@@ -1046,43 +1212,96 @@ func (m *Manager) PauseTaskTrees(ctx context.Context, taskIds []int64) error {
 			if isTerminalState(child.GetState()) {
 				continue
 			}
-			// Waiting:先出队,避免 dispatchFromQueue 再投 cmdResume(命令队列仍保证 pause 覆盖,出队减少干扰)
-			if child.GetState() == TaskStateWaiting {
-				removed, scanLen := m.removeFromQueue(child.taskId)
-				if probe.On() {
-					probeStats.addRemoval(removed, scanLen)
-				}
-				// 测点：暂停链三时点之二（内存摘队，管理器侧摘等待队列）
-				probe.Emit("pause_mem", map[string]any{"task_id": child.taskId, "at": "queue_removed"})
-			}
-			// WaitingForInput:从确认 map 移除,避免 ConfirmReplace 再投答复
-			if child.GetState() == TaskStateWaitingForInput {
-				m.waitingForInputMu.Lock()
-				delete(m.waitingForInputMap, child.taskId)
-				m.waitingForInputMu.Unlock()
-			}
-			posted++
-			wg.Add(1)
-			go func(c *ManagedTask) {
-				defer wg.Done()
+			// 已取得执行资格的目标（处理中/暂停中/停止中）：分类即内联投递——暂停命令微秒级
+			// 到达、由 actor 正常中断在途执行；该目标不在等待队列（摘队与其无关），不等待
+			// 整批摘队与其余目标的批量投递（迟到命令不开启新一轮）
+			if s := child.GetState(); s == TaskStateProcessing || s == TaskStatePausing || s == TaskStateStopping {
 				ack := make(chan error, 1)
-				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
-				// 恢复等待资格并触发调度，不使该任务滞留队列之外
-				if !c.postCmd(taskCmd{kind: cmdPause, ack: ack, req: probeReq}) {
+				if !child.postCmd(taskCmd{kind: cmdPause, ack: ack, req: probeReq}) {
 					if probe.On() {
 						probeStats.addRejected()
 					}
-					m.restoreQueueEligibility(c)
+					// 该类目标无排队/确认凭据，拒投恢复按状态守卫自然跳过
 				}
-				// 有界等待:命令被队列满丢弃、actor 已退出或应答超时即返回,不无限等待
-				if err := c.probeWaitAck(cmdPause, probeReq, ack); err != nil {
-					logger.Log.Warnf("[TaskManager] 批量暂停:任务 %d 暂停应答异常: %v", c.taskId, err)
-					ackMu.Lock()
-					ackErrs = append(ackErrs, err)
-					ackMu.Unlock()
-				}
-			}(child)
+				waits = append(waits, ackWait{task: child, ack: ack})
+				posted++
+				continue
+			}
+			rec := ctrlTargetRecord{task: child}
+			// Waiting:登记排队凭据入批量摘队集（锁内一次稳定过滤，避免 dispatchFromQueue
+			// 再投 cmdResume 干扰——命令队列仍保证 pause 覆盖，摘队减少干扰）
+			if child.GetState() == TaskStateWaiting {
+				rec.token = child.queueToken.Load()
+				waitingObjs = append(waitingObjs, child)
+				waitingTokens = append(waitingTokens, rec.token)
+			}
+			// WaitingForInput:确认锁内摘除登记（记录确认请求标识与代次供拒投恢复），迟到的
+			// ConfirmReplace 不再投答复
+			if child.GetState() == TaskStateWaitingForInput {
+				rec.confirmID, rec.confirmGen, _ = m.detachWaitingForInput(child)
+			}
+			records = append(records, rec)
+			posted++
 		}
+	}
+	// 批量摘队（一次锁内稳定过滤）：O(队列长度+目标数量)，保留未移除项相对顺序，按对象及
+	// 排队标识撤销在途唤醒登记；换轮目标按新轮登记保留、无登记目标（唤醒竞态已自行出队，
+	// 此刻已在执行）单列优先补投——它们的暂停命令不等待批量投递队列
+	noopRunning := make(map[int64]bool)
+	if len(waitingObjs) > 0 {
+		report := m.removeFromQueueBatch(waitingObjs, waitingTokens)
+		if probe.On() {
+			probeStats.addRemovalBatch(report.removedCount, report.scanLen)
+		}
+		// 无登记目标（唤醒竞态已自行出队、此刻已在执行）优先补投——先于测点发射与
+		// 其余目标批量投递，其暂停命令微秒级到达、由 actor 正常中断在途执行
+		for _, obj := range report.noopTargets {
+			noopRunning[obj.taskId] = true
+			ack := make(chan error, 1)
+			if !obj.postCmd(taskCmd{kind: cmdPause, ack: ack, req: probeReq}) {
+				if probe.On() {
+					probeStats.addRejected()
+				}
+			}
+			waits = append(waits, ackWait{task: obj, ack: ack})
+		}
+		// 测点发射（载荷锁内测得，此处锁外发射：暂停链三时点之二——管理器侧整批摘等待队列）
+		emitQueueRemoveEvents(report)
+		for _, obj := range waitingObjs {
+			probe.Emit("pause_mem", map[string]any{"task_id": obj.taskId, "at": "queue_removed"})
+		}
+	}
+	// 锁外投递其余目标（已摘队/确认摘除目标）：postCmd 非阻塞、不持任何 Manager 锁；
+	// 应答等待按任务并行（有界等待，不因单任务异常无限等待）
+	for _, rec := range records {
+		if noopRunning[rec.task.taskId] {
+			continue // 唤醒竞态目标已随批量摘队优先补投，不重复投递
+		}
+		ack := make(chan error, 1)
+		// 拒投（命令通道满）＝命令未被接受：等待资格撤销未完成，按摘队时记录的对象与
+		// 排队/登记凭据核对后恢复（等待队列资格或确认登记），不使该任务滞留队列/确认
+		// 表之外；应答超时属命令已接受，不盲目恢复，后续状态仍由 actor 处理
+		if !rec.task.postCmd(taskCmd{kind: cmdPause, ack: ack, req: probeReq}) {
+			if probe.On() {
+				probeStats.addRejected()
+			}
+			m.restoreQueueEligibility(rec.task, rec.token)
+			m.restoreWaitingForInput(rec.task, rec.confirmID, rec.confirmGen)
+		}
+		waits = append(waits, ackWait{task: rec.task, ack: ack})
+	}
+	for _, w := range waits {
+		wg.Add(1)
+		go func(c *ManagedTask, ack chan error) {
+			defer wg.Done()
+			// 有界等待:命令被队列满丢弃、actor 已退出或应答超时即返回,不无限等待
+			if err := c.probeWaitAck(cmdPause, probeReq, ack); err != nil {
+				logger.Log.Warnf("[TaskManager] 批量暂停:任务 %d 暂停应答异常: %v", c.taskId, err)
+				ackMu.Lock()
+				ackErrs = append(ackErrs, err)
+				ackMu.Unlock()
+			}
+		}(w.task, w.ack)
 	}
 	wg.Wait()
 	// 测点：暂停链三时点之一收口（接口返回时点与结果、目标分类与摘队/拒投聚合）
@@ -1178,6 +1397,17 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	seenParents := make(map[int64]*ParentTask)
 	// 并行投 cmdStop(各 actor 独立处理,setFailed 终态);wg.Wait 等全部完成再 cleanup
 	var wg sync.WaitGroup
+	// ack 应答等待条目（投递全部内联完成后再统一并行等待）
+	type ackWait struct {
+		task *ManagedTask
+		ack  chan error
+	}
+	waits := make([]ackWait, 0, 16)
+	// 目标收集（先解析去重并记录摘队凭据，整批一次摘队后再统一投递其余目标——摘队与
+	// 命令投递具有明确先后关系）
+	records := make([]ctrlTargetRecord, 0, 8)
+	waitingObjs := make([]*ManagedTask, 0, 8)
+	waitingTokens := make([]uint64, 0, 8)
 	for _, taskId := range taskIds {
 		targets, parent, ok := m.resolveTargets(taskId)
 		if !ok {
@@ -1205,35 +1435,81 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 			if state == TaskStateFinished || state == TaskStateFailed || state == TaskStatePartlyFinished {
 				continue
 			}
-			if state == TaskStateWaiting {
-				removed, scanLen := m.removeFromQueue(child.taskId)
-				if probe.On() {
-					probeStats.addRemoval(removed, scanLen)
-				}
-			}
-			if state == TaskStateWaitingForInput {
-				m.waitingForInputMu.Lock()
-				delete(m.waitingForInputMap, child.taskId)
-				m.waitingForInputMu.Unlock()
-			}
-			wg.Add(1)
-			go func(c *ManagedTask) {
-				defer wg.Done()
+			// 已取得执行资格的目标（处理中/暂停中/停止中）：分类即内联投递，停止命令微秒级
+			// 到达、由 actor 正常中断在途执行
+			if state == TaskStateProcessing || state == TaskStatePausing || state == TaskStateStopping {
 				ack := make(chan error, 1)
-				// 拒投（命令通道满）时等待资格撤销未完成：核对同一控制对象与排队身份仍有效后
-				// 恢复等待资格并触发调度，不使该任务滞留队列之外
-				if !c.postCmd(taskCmd{kind: cmdStop, ack: ack, req: probeReq}) {
+				if !child.postCmd(taskCmd{kind: cmdStop, ack: ack, req: probeReq}) {
 					if probe.On() {
 						probeStats.addRejected()
 					}
-					m.restoreQueueEligibility(c)
 				}
-				// 有界等待:命令被丢弃、actor 已退出或应答超时即返回,批量停止不因单任务异常无限等待
-				if err := c.probeWaitAck(cmdStop, probeReq, ack); err != nil {
-					logger.Log.Warnf("[TaskManager] 批量停止:任务 %d 停止应答异常: %v", c.taskId, err)
-				}
-			}(child)
+				waits = append(waits, ackWait{task: child, ack: ack})
+				continue
+			}
+			rec := ctrlTargetRecord{task: child}
+			if state == TaskStateWaiting {
+				rec.token = child.queueToken.Load()
+				waitingObjs = append(waitingObjs, child)
+				waitingTokens = append(waitingTokens, rec.token)
+			}
+			if state == TaskStateWaitingForInput {
+				// 确认锁内摘除登记（记录确认请求标识与代次供拒投恢复），迟到的 ConfirmReplace 不再投答复
+				rec.confirmID, rec.confirmGen, _ = m.detachWaitingForInput(child)
+			}
+			records = append(records, rec)
 		}
+	}
+	// 批量摘队（一次锁内稳定过滤）：O(队列长度+目标数量)，保留未移除项相对顺序，按对象及
+	// 排队标识撤销在途唤醒登记；无登记目标（唤醒竞态已自行出队，此刻已在执行）优先补投
+	noopRunning := make(map[int64]bool)
+	if len(waitingObjs) > 0 {
+		report := m.removeFromQueueBatch(waitingObjs, waitingTokens)
+		if probe.On() {
+			probeStats.addRemovalBatch(report.removedCount, report.scanLen)
+		}
+		// 无登记目标（唤醒竞态已自行出队、此刻已在执行）优先补投，先于其余目标批量投递
+		for _, obj := range report.noopTargets {
+			noopRunning[obj.taskId] = true
+			ack := make(chan error, 1)
+			if !obj.postCmd(taskCmd{kind: cmdStop, ack: ack, req: probeReq}) {
+				if probe.On() {
+					probeStats.addRejected()
+				}
+			}
+			waits = append(waits, ackWait{task: obj, ack: ack})
+		}
+		// 测点发射（载荷锁内测得，此处锁外发射）
+		emitQueueRemoveEvents(report)
+	}
+	// 锁外投递其余目标（已摘队/确认摘除目标）：postCmd 非阻塞、不持任何 Manager 锁；
+	// 应答等待按任务并行（有界等待）
+	for _, rec := range records {
+		if noopRunning[rec.task.taskId] {
+			continue // 唤醒竞态目标已随批量摘队优先补投，不重复投递
+		}
+		ack := make(chan error, 1)
+		// 拒投（命令通道满）＝命令未被接受：等待资格撤销未完成，按摘队时记录的对象与
+		// 排队/登记凭据核对后恢复（等待队列资格或确认登记）；应答超时属命令已接受，
+		// 不盲目恢复，后续状态仍由 actor 处理
+		if !rec.task.postCmd(taskCmd{kind: cmdStop, ack: ack, req: probeReq}) {
+			if probe.On() {
+				probeStats.addRejected()
+			}
+			m.restoreQueueEligibility(rec.task, rec.token)
+			m.restoreWaitingForInput(rec.task, rec.confirmID, rec.confirmGen)
+		}
+		waits = append(waits, ackWait{task: rec.task, ack: ack})
+	}
+	for _, w := range waits {
+		wg.Add(1)
+		go func(c *ManagedTask, ack chan error) {
+			defer wg.Done()
+			// 有界等待:命令被丢弃、actor 已退出或应答超时即返回,批量停止不因单任务异常无限等待
+			if err := c.probeWaitAck(cmdStop, probeReq, ack); err != nil {
+				logger.Log.Warnf("[TaskManager] 批量停止:任务 %d 停止应答异常: %v", c.taskId, err)
+			}
+		}(w.task, w.ack)
 	}
 	wg.Wait()
 
@@ -1497,28 +1773,45 @@ func (m *Manager) StopTasksByPlugin(ctx context.Context, pluginPublicId string, 
 		return nil
 	}
 
-	// 第一步：摘除排队与确认条目（按处置时刻的实时状态判定，条目可能已随状态推进消失）
+	// 第一步：摘除排队与确认条目（等待队列整批一次稳定过滤；确认条目逐个在确认锁内核对
+	// 登记身份后摘除并记录确认请求标识——被终止的运行中任务释放并发名额唤醒队首时，已唤
+	// 不醒本次要终止的等待中任务）
 	probeReq := m.nextProbeReq("stop_plugin")
 	probeStats := newCtrlProbeStats()
+	records := make([]ctrlTargetRecord, 0, len(targets))
+	waitingObjs := make([]*ManagedTask, 0, len(targets))
+	waitingTokens := make([]uint64, 0, len(targets))
 	for _, mt := range targets {
+		rec := ctrlTargetRecord{task: mt}
 		switch mt.GetState() {
 		case TaskStateWaiting:
-			removed, scanLen := m.removeFromQueue(mt.taskId)
-			if probe.On() {
-				probeStats.addRemoval(removed, scanLen)
-			}
+			rec.token = mt.queueToken.Load()
+			waitingObjs = append(waitingObjs, mt)
+			waitingTokens = append(waitingTokens, rec.token)
 		case TaskStateWaitingForInput:
-			m.removeWaitingForInput(mt.taskId)
+			rec.confirmID, rec.confirmGen, _ = m.detachWaitingForInput(mt)
+		default:
 		}
+		records = append(records, rec)
 	}
-	// 第二步：投递停止命令，fire-and-forget；拒投（命令通道满）时按同一控制对象与排队身份
-	// 恢复等待资格并触发调度，不使该任务滞留队列之外
-	for _, mt := range targets {
-		if !mt.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true, req: probeReq}) {
+	if len(waitingObjs) > 0 {
+		report := m.removeFromQueueBatch(waitingObjs, waitingTokens)
+		if probe.On() {
+			probeStats.addRemovalBatch(report.removedCount, report.scanLen)
+		}
+		// 测点发射（载荷锁内测得，此处锁外发射）
+		emitQueueRemoveEvents(report)
+	}
+	// 第二步：锁外投递停止命令，fire-and-forget；拒投（命令通道满）＝命令未被接受，按摘队
+	// 时记录的对象与排队/登记凭据核对后恢复等待资格或确认登记并触发调度，不使该任务滞留
+	// 队列/确认表之外
+	for _, rec := range records {
+		if !rec.task.postCmd(taskCmd{kind: cmdStop, failReason: failReason, noInterruptNotify: true, req: probeReq}) {
 			if probe.On() {
 				probeStats.addRejected()
 			}
-			m.restoreQueueEligibility(mt)
+			m.restoreQueueEligibility(rec.task, rec.token)
+			m.restoreWaitingForInput(rec.task, rec.confirmID, rec.confirmGen)
 		}
 	}
 	// 测点：按插件终止的圈定规模与摘队/拒投聚合（不等应答——终止与收口由各 actor 异步完成）
@@ -1629,6 +1922,7 @@ func (m *Manager) GracefulShutdown(ctx context.Context) error {
 		t.cancel()
 	}
 	m.waitingQueue = nil
+	m.queuedSet = make(map[int64]*ManagedTask)
 	m.pendingWake = make(map[int64]uint64)
 	tasks := make([]*ManagedTask, 0, len(m.taskMap))
 	for _, t := range m.taskMap {

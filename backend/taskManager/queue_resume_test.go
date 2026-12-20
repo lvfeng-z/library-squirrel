@@ -16,6 +16,7 @@ import (
 	"time"
 
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/task"
 )
 
@@ -1444,6 +1445,459 @@ func TestStopAndPluginStopPostRejectedKeepWaitingAdvancing(t *testing.T) {
 		waitQueueClean(t, mgr, 3*time.Second)
 		if got := strat.execCount(2); got != 1 {
 			t.Fatalf("任务 2 应恰好执行一轮, 实际 %d 次", got)
+		}
+	})
+}
+
+// ==== 阶段3 批量队列移除测试：同步登记、批量摘队、拒投凭据与确认登记协调 ====
+
+// queueSnapshot 读取等待队列的任务 ID 快照（锁内一致性视图，供顺序断言）
+func queueSnapshot(mgr *Manager) []int64 {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	ids := make([]int64, 0, len(mgr.waitingQueue))
+	for _, t := range mgr.waitingQueue {
+		ids = append(ids, t.taskId)
+	}
+	return ids
+}
+
+// queuedSetOf 读取成员登记快照（taskId → 排队对象指针是否为本对象）
+func queuedSetOf(mgr *Manager, taskId int64) (*ManagedTask, bool) {
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	t, ok := mgr.queuedSet[taskId]
+	return t, ok
+}
+
+// newRegistryTask 构造挂接到 mgr 的最小托管任务（不启动 actor），指定排队标识与状态
+func newRegistryTask(mgr *Manager, id int64, token uint64, state TaskState) *ManagedTask {
+	mt := newTestManagedTask()
+	mt.taskId = id
+	mt.manager = mgr
+	mt.queueToken.Store(token)
+	mt.state.Store(int32(state))
+	return mt
+}
+
+// registerQueued 把任务登记进等待队列与成员登记（模拟已发布的排队资格）
+func registerQueued(mgr *Manager, mt *ManagedTask) {
+	mgr.mu.Lock()
+	mgr.waitingQueue = append(mgr.waitingQueue, mt)
+	mgr.queuedSet[mt.taskId] = mt
+	mgr.mu.Unlock()
+}
+
+// TestResumeSignalSurvivesQueueRequeue 疑点1 修复回归：恢复经等待队列重新排队后进入执行
+// 必须保住明确恢复信号（续传分叉）。任务占满槽位→恢复重排队（新排队标识）→槽位释放唤醒
+// 进入执行：恢复信号为真；对照的全新排队任务（从未暂停/恢复）恢复信号为假
+func TestResumeSignalSurvivesQueueRequeue(t *testing.T) {
+	repo := newFakeBuiltinRepo(newBuiltinTask(1, "demo"), newBuiltinTask(2, "demo"), newBuiltinTask(3, "demo"))
+	strat := newScriptedStrategy("finish")
+	mgr := NewManager(1, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"demo": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	// 任务 1 占住唯一槽位（阻塞在 release）
+	if err := mgr.StartTaskTrees(context.Background(), []int64{1}); err != nil {
+		t.Fatalf("启动任务 1 失败: %v", err)
+	}
+	<-strat.entered
+	// 任务 2 抢槽失败入等待队列
+	if err := mgr.StartTaskTrees(context.Background(), []int64{2}); err != nil {
+		t.Fatalf("启动任务 2 失败: %v", err)
+	}
+	waitState(t, mgr, 2, TaskStateWaiting, 3*time.Second)
+
+	// 批量暂停任务 2（真实入口：整批摘队）→ Paused
+	if err := mgr.PauseTaskTrees(context.Background(), []int64{2}); err != nil {
+		t.Fatalf("暂停任务 2 应成功: %v", err)
+	}
+	waitState(t, mgr, 2, TaskStatePaused, 3*time.Second)
+
+	// 恢复任务 2：显式恢复命令接受 → 槽位满重新排队（经等待队列中转，新排队标识）
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{2}); err != nil {
+		t.Fatalf("恢复任务 2 应成功: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !queueContains(mgr, 2) {
+		if time.Now().After(deadline) {
+			t.Fatal("恢复后任务 2 应重新排队")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 任务 1 完成 → 槽位释放 → 唤醒任务 2 经队列进入执行
+	strat.release <- struct{}{}
+	select {
+	case <-strat.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务 2 未被唤醒进入执行")
+	}
+	var h2 StrategyHandle
+	for _, h := range strat.allHandles() {
+		if h.Task().GetID() == 2 {
+			h2 = h
+		}
+	}
+	if h2 == nil {
+		t.Fatal("任务 2 应有执行句柄")
+	}
+	// 疑点1 断言：经等待队列中转的恢复不得丢失续传意图（修复前 state_seen=Waiting → false）
+	if !h2.ResumeRequested() {
+		t.Fatal("经等待队列重新排队的恢复应置恢复信号（续传分叉不得丢失）")
+	}
+
+	// 对照：任务 3 全新排队（从未暂停/恢复）→ 恢复信号为假（全新执行）
+	if err := mgr.StartTaskTrees(context.Background(), []int64{3}); err != nil {
+		t.Fatalf("启动任务 3 失败: %v", err)
+	}
+	waitState(t, mgr, 3, TaskStateWaiting, 3*time.Second)
+	strat.release <- struct{}{} // 任务 2 完成 → 唤醒任务 3
+	select {
+	case <-strat.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务 3 未被唤醒进入执行")
+	}
+	var h3 StrategyHandle
+	for _, h := range strat.allHandles() {
+		if h.Task().GetID() == 3 {
+			h3 = h
+		}
+	}
+	if h3 == nil {
+		t.Fatal("任务 3 应有执行句柄")
+	}
+	if h3.ResumeRequested() {
+		t.Fatal("全新排队任务进入执行应为全新执行（恢复信号假）")
+	}
+
+	strat.release <- struct{}{}
+	waitIdle(t, mgr, 3*time.Second)
+	waitQueueClean(t, mgr, 3*time.Second)
+}
+
+// TestBatchDequeueKeepsOrderClearsWakes 批量摘队整批语义：一次批量暂停摘除多个等待目标，
+// 未移除项保持先进先出相对顺序，在途唤醒登记按对象核销，队列与成员登记一致；其余树顺序
+// 推进正确（队首先于队尾）
+func TestBatchDequeueKeepsOrderClearsWakes(t *testing.T) {
+	repo := newFakeBuiltinRepo(newBuiltinTask(1, "queueProbe"), newBuiltinTask(2, "queueProbe"),
+		newBuiltinTask(3, "queueProbe"), newBuiltinTask(4, "queueProbe"))
+	strat := newQueueProbeStrategy()
+	for id := int64(1); id <= 4; id++ {
+		strat.regGate(id)
+	}
+	mgr := NewManager(1, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()},
+		map[string]ExecutionStrategy{"queueProbe": strat}, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+
+	// 任务 1 占住唯一槽位；任务 2/3/4 依次入队保证 FIFO
+	startProbeTask(t, mgr, strat, 1)
+	for _, id := range []int64{2, 3, 4} {
+		if err := mgr.StartTaskTrees(context.Background(), []int64{id}); err != nil {
+			t.Fatalf("启动任务 %d 失败: %v", id, err)
+		}
+		waitState(t, mgr, id, TaskStateWaiting, 3*time.Second)
+	}
+	if got := queueSnapshot(mgr); len(got) != 3 || got[0] != 2 || got[1] != 3 || got[2] != 4 {
+		t.Fatalf("入队顺序应为 [2 3 4], 实际 %v", got)
+	}
+	mt3 := managedTaskOf(mgr, 3)
+	mt4 := managedTaskOf(mgr, 4)
+	// 预置在途唤醒登记（模拟调度已登记）：批量摘队应按对象核销
+	mgr.mu.Lock()
+	mgr.pendingWake[3] = mt3.queueToken.Load()
+	mgr.pendingWake[4] = mt4.queueToken.Load()
+	mgr.mu.Unlock()
+
+	// 一次批量暂停摘除 3/4：队列只剩队首 2（相对顺序保持），登记与在途清零，目标 Paused
+	if err := mgr.PauseTaskTrees(context.Background(), []int64{3, 4}); err != nil {
+		t.Fatalf("批量暂停应成功: %v", err)
+	}
+	waitTaskStatePtr(t, mt3, TaskStatePaused, "任务 3 应暂停")
+	waitTaskStatePtr(t, mt4, TaskStatePaused, "任务 4 应暂停")
+	if got := queueSnapshot(mgr); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("批量摘队后队列应为 [2], 实际 %v", got)
+	}
+	if _, ok := queuedSetOf(mgr, 3); ok {
+		t.Fatal("任务 3 成员登记应已摘除")
+	}
+	if _, ok := queuedSetOf(mgr, 4); ok {
+		t.Fatal("任务 4 成员登记应已摘除")
+	}
+	if _, ok := wakeRecordOf(mgr, 3); ok {
+		t.Fatal("任务 3 在途唤醒应已核销")
+	}
+	if _, ok := wakeRecordOf(mgr, 4); ok {
+		t.Fatal("任务 4 在途唤醒应已核销")
+	}
+
+	// 推进：任务 1 完成后队首 2 先被唤醒；恢复暂停的 3/4（槽位已释放）并放行收口
+	strat.releaseGate(1)
+	select {
+	case got := <-strat.enteredIDs:
+		if got != 2 {
+			t.Fatalf("应轮到队首任务 2 执行, 实际 %d", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("队首任务 2 未被唤醒进入执行")
+	}
+	strat.releaseGate(2)
+	if err := mgr.ResumeTaskTrees(context.Background(), []int64{3, 4}); err != nil {
+		t.Fatalf("恢复暂停任务应成功: %v", err)
+	}
+	// 放行两任务闸门：争得槽位者先执行收尾，另一任务随后获得释放的槽位进入
+	strat.releaseGate(3)
+	strat.releaseGate(4)
+	entered := make(map[int64]bool, 2)
+	for len(entered) < 2 {
+		select {
+		case got := <-strat.enteredIDs:
+			entered[got] = true
+		case <-time.After(3 * time.Second):
+			t.Fatalf("恢复任务未全部进入执行, 已进入 %v", entered)
+		}
+	}
+	waitIdle(t, mgr, 3*time.Second)
+	waitQueueClean(t, mgr, 3*time.Second)
+}
+
+// TestRemoveFromQueueBatchRoundGuard 批量摘队锁内核对：排队标识与本轮摘队记录不一致的目标
+// （已重新排队换轮）登记与在途唤醒均保留不触及；无登记目标按空操作计量；token 匹配目标
+// 真实移除并核销在途唤醒
+func TestRemoveFromQueueBatchRoundGuard(t *testing.T) {
+	mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+	t1 := newRegistryTask(mgr, 1, 11, TaskStateWaiting)
+	t2 := newRegistryTask(mgr, 2, 12, TaskStateWaiting)
+	t3 := newRegistryTask(mgr, 3, 13, TaskStateWaiting)
+	registerQueued(mgr, t1)
+	registerQueued(mgr, t2)
+	registerQueued(mgr, t3)
+	mgr.mu.Lock()
+	mgr.pendingWake[2] = 12
+	mgr.mu.Unlock()
+
+	// 换轮目标（凭据 token=99 ≠ 当前 12）：登记与在途唤醒保留
+	report := mgr.removeFromQueueBatch([]*ManagedTask{t2}, []uint64{99})
+	if report.removedCount != 0 || report.scanLen != 3 || len(report.noopTargets) != 0 {
+		t.Fatalf("换轮目标不应被移除, removed=%d scanLen=%d noop=%d", report.removedCount, report.scanLen, len(report.noopTargets))
+	}
+	if got := queueSnapshot(mgr); len(got) != 3 {
+		t.Fatalf("换轮目标登记应保留, 队列 %v", got)
+	}
+	if token, ok := wakeRecordOf(mgr, 2); !ok || token != 12 {
+		t.Fatal("换轮目标的新轮在途唤醒应保留")
+	}
+
+	// 正常摘除 t1/t3 + 无登记空操作目标 ghost：真实移除 2、空操作目标单列返回
+	ghost := newRegistryTask(mgr, 9, 19, TaskStateWaiting)
+	report = mgr.removeFromQueueBatch([]*ManagedTask{t1, t3, ghost}, []uint64{11, 13, 19})
+	if report.removedCount != 2 || len(report.noopTargets) != 1 || report.noopTargets[0].taskId != 9 {
+		t.Fatalf("真实移除数应为 2 且无登记目标单列, 实际 removed=%d noop=%v", report.removedCount, report.noopTargets)
+	}
+	if got := queueSnapshot(mgr); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("摘除后队列应为 [2], 实际 %v", got)
+	}
+	if token, ok := wakeRecordOf(mgr, 2); !ok || token != 12 {
+		t.Fatal("未摘除目标的在途唤醒应保留")
+	}
+
+	// token 匹配摘除 t2：登记与在途唤醒一并核销
+	report = mgr.removeFromQueueBatch([]*ManagedTask{t2}, []uint64{12})
+	if report.removedCount != 1 {
+		t.Fatalf("token 匹配目标应真实移除, 实际 %d", report.removedCount)
+	}
+	if got := queueSnapshot(mgr); len(got) != 0 {
+		t.Fatalf("队列应清空, 实际 %v", got)
+	}
+	if _, ok := queuedSetOf(mgr, 2); ok {
+		t.Fatal("成员登记应已摘除")
+	}
+	if _, ok := wakeRecordOf(mgr, 2); ok {
+		t.Fatal("在途唤醒应已核销")
+	}
+}
+
+// TestRestoreQueueEligibilityRoundGuardNoDup 拒投恢复凭据核对：同一对象与同一排队轮次
+// （token 一致）才恢复登记；已登记（含换轮新登记）不重复登记；token=0 或状态已推进不恢复
+func TestRestoreQueueEligibilityRoundGuardNoDup(t *testing.T) {
+	mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+	mt := newRegistryTask(mgr, 1, 7, TaskStateWaiting)
+	mgr.mu.Lock()
+	mgr.taskMap[1] = mt
+	mgr.mu.Unlock()
+	registerQueued(mgr, mt)
+
+	// 已登记：不重复登记
+	if mgr.restoreQueueEligibility(mt, 7) {
+		t.Fatal("已登记任务不应重复恢复登记")
+	}
+	if got := queueSnapshot(mgr); len(got) != 1 {
+		t.Fatalf("队列不应出现重复条目, 实际 %v", got)
+	}
+
+	// 摘除后按同一凭据恢复：恢复登记并保持原排队标识
+	if report := mgr.removeFromQueueBatch([]*ManagedTask{mt}, []uint64{7}); report.removedCount != 1 {
+		t.Fatal("token 匹配目标应真实移除")
+	}
+	if !mgr.restoreQueueEligibility(mt, 7) {
+		t.Fatal("同一对象同一排队轮次应恢复等待资格")
+	}
+	if got := queueSnapshot(mgr); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("恢复后队列应为 [1], 实际 %v", got)
+	}
+	if cur, ok := queuedSetOf(mgr, 1); !ok || cur != mt {
+		t.Fatal("恢复后成员登记应指回本对象")
+	}
+
+	// 换轮后按旧凭据恢复：拒绝（排队轮次已推进，旧凭据不恢复；新轮登记保持唯一）
+	if report := mgr.removeFromQueueBatch([]*ManagedTask{mt}, []uint64{7}); report.removedCount != 1 {
+		t.Fatal("token 匹配目标应真实移除")
+	}
+	mt.queueToken.Store(8)
+	registerQueued(mgr, mt) // 模拟新一轮自行排队（token=8）
+	if mgr.restoreQueueEligibility(mt, 7) {
+		t.Fatal("排队轮次已换轮时旧凭据不应恢复登记")
+	}
+	if got := queueSnapshot(mgr); len(got) != 1 {
+		t.Fatalf("换轮新登记应保持唯一, 实际 %v", got)
+	}
+
+	// token=0（无凭据）不恢复
+	if report := mgr.removeFromQueueBatch([]*ManagedTask{mt}, []uint64{8}); report.removedCount != 1 {
+		t.Fatal("token 匹配目标应真实移除")
+	}
+	if mgr.restoreQueueEligibility(mt, 0) {
+		t.Fatal("零凭据不应恢复登记")
+	}
+
+	// 状态已推进（actor 已离开等待）不恢复
+	mt.state.Store(int32(TaskStateProcessing))
+	if mgr.restoreQueueEligibility(mt, 8) {
+		t.Fatal("状态非 Waiting 不应恢复登记")
+	}
+}
+
+// TestConfirmRegistrationDetachRestoreRound 确认登记协调：核对登记身份摘除并锁定登记代次；
+// 同一代次且未被消费/未换轮时原子恢复；换轮（新一轮确认代次）与状态推进均不恢复——
+// 迟到命令不开启新一轮
+func TestConfirmRegistrationDetachRestoreRound(t *testing.T) {
+	mgr := NewManager(2, nil, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher()}, nil, nil, nil)
+	defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+	mt := newRegistryTask(mgr, 5, 0, TaskStateWaitingForInput)
+	mt.confirmRequestID = "confirm-3"
+	mt.confirmGen.Store(3)
+
+	// 未登记：detach 空操作
+	if _, _, ok := mgr.detachWaitingForInput(mt); ok {
+		t.Fatal("未登记任务的摘除应为空操作")
+	}
+	// 登记身份核对：同 taskId 登记的不是本对象 → 不触及
+	other := newRegistryTask(mgr, 5, 0, TaskStateWaitingForInput)
+	mgr.waitingForInputMu.Lock()
+	mgr.waitingForInputMap[5] = other
+	mgr.waitingForInputMu.Unlock()
+	if _, _, ok := mgr.detachWaitingForInput(mt); ok {
+		t.Fatal("登记身份不一致时不应摘除他人登记")
+	}
+	mgr.waitingForInputMu.Lock()
+	mgr.waitingForInputMap[5] = mt
+	mgr.waitingForInputMu.Unlock()
+
+	// 摘除并锁定登记身份（确认请求标识+代次）
+	id, gen, ok := mgr.detachWaitingForInput(mt)
+	if !ok || id != "confirm-3" || gen != 3 {
+		t.Fatalf("摘除应返回登记身份, ok=%v id=%q gen=%d", ok, id, gen)
+	}
+	mgr.waitingForInputMu.Lock()
+	_, exists := mgr.waitingForInputMap[5]
+	mgr.waitingForInputMu.Unlock()
+	if exists {
+		t.Fatal("登记应已摘除")
+	}
+
+	// 同一代次原子恢复（答复未被消费）
+	mgr.restoreWaitingForInput(mt, id, gen)
+	mgr.waitingForInputMu.Lock()
+	cur, restored := mgr.waitingForInputMap[5]
+	mgr.waitingForInputMu.Unlock()
+	if !restored || cur != mt {
+		t.Fatal("同一登记代次应原子恢复答复资格")
+	}
+
+	// 换轮（新一轮确认代次已递增、登记已摘除）：旧凭据不恢复
+	if _, _, ok := mgr.detachWaitingForInput(mt); !ok {
+		t.Fatal("二次摘除应成功")
+	}
+	mt.confirmGen.Store(4)
+	mgr.restoreWaitingForInput(mt, id, gen)
+	mgr.waitingForInputMu.Lock()
+	_, exists = mgr.waitingForInputMap[5]
+	mgr.waitingForInputMu.Unlock()
+	if exists {
+		t.Fatal("已换轮（新一轮确认）的登记不得恢复")
+	}
+
+	// 状态推进：不恢复
+	mt.state.Store(int32(TaskStatePaused))
+	mgr.restoreWaitingForInput(mt, id, 4)
+	mgr.waitingForInputMu.Lock()
+	_, exists = mgr.waitingForInputMap[5]
+	mgr.waitingForInputMu.Unlock()
+	if exists {
+		t.Fatal("状态已推进的登记不得恢复")
+	}
+}
+
+// TestConfirmCoordinationWithBatchPause 确认等待与批量暂停的协调时序：控制先接受则迟到
+// 答复不得触发替换（登记已撤销，答复被拒）；用户答复先取得资格则正常提交一次，暂停依
+// actor 顺序随后收口
+func TestConfirmCoordinationWithBatchPause(t *testing.T) {
+	t.Run("控制先接受_迟到答复被拒", func(t *testing.T) {
+		repo := newFakeBuiltinRepo(newBuiltinTask(1, "demo"))
+		strategy := newConfirmStrategy([]ConflictInfo{{WorkID: 100}})
+		mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher(), WorkLockChecker: shareLock.NewShareLockRegistry()},
+			map[string]ExecutionStrategy{"demo": strategy}, nil, nil)
+		defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+		if err := mgr.StartTaskTrees(context.Background(), []int64{1}); err != nil {
+			t.Fatalf("启动失败: %v", err)
+		}
+		waitState(t, mgr, 1, TaskStateWaitingForInput, 3*time.Second)
+		if err := mgr.PauseTaskTrees(context.Background(), []int64{1}); err != nil {
+			t.Fatalf("批量暂停确认等待任务应成功: %v", err)
+		}
+		// 控制先接受：确认登记已撤销，迟到的答复不得触发替换
+		if err := mgr.ConfirmReplace(1, "replace"); !errors.Is(err, ErrTaskTreeNotFound) {
+			t.Fatalf("控制接受后迟到答复应被拒, 实际 %v", err)
+		}
+		waitState(t, mgr, 1, TaskStatePaused, 3*time.Second)
+		if _, ok := waitingForInputEntry(mgr, 1); ok {
+			t.Fatal("暂停接受后确认登记应保持摘除")
+		}
+	})
+	t.Run("答复先取得资格_恰一次提交", func(t *testing.T) {
+		repo := newFakeBuiltinRepo(newBuiltinTask(1, "demo"))
+		strategy := newConfirmStrategy([]ConflictInfo{{WorkID: 100}})
+		mgr := NewManager(2, repo, NewNoopEventPusher(), &TaskDeps{Pusher: NewNoopEventPusher(), WorkLockChecker: shareLock.NewShareLockRegistry()},
+			map[string]ExecutionStrategy{"demo": strategy}, nil, nil)
+		defer func() { close(mgr.closeCh); <-mgr.flushDone }()
+		if err := mgr.StartTaskTrees(context.Background(), []int64{1}); err != nil {
+			t.Fatalf("启动失败: %v", err)
+		}
+		waitState(t, mgr, 1, TaskStateWaitingForInput, 3*time.Second)
+		// 用户答复先取得资格：正常提交一次（策略收到决策后收口终态，Processing 窗口过窄
+		// 不作轮询断言，以策略结果与终态落盘为准）
+		if err := mgr.ConfirmReplace(1, "replace"); err != nil {
+			t.Fatalf("先到的答复应正常提交: %v", err)
+		}
+		waitIdle(t, mgr, 3*time.Second)
+		if d, c := strategy.outcome(); d != ReplaceDecisionReplace || c {
+			t.Fatalf("先到的答复应恰好提交一次, 实际 decision=%v canceled=%v", d, c)
+		}
+		if u, ok := repo.statusOf(1); !ok || u.Status != task.TaskStatusFinished {
+			t.Fatalf("答复后的任务应正常完成落盘: %+v ok=%v", u, ok)
 		}
 	})
 }
