@@ -3051,7 +3051,6 @@ func (m *Manager) doFlush() flushOutcome {
 		// 显著放大），逐 ID 面由 task_flush 测点的 paused_ids 载荷承载
 		logger.Log.Infof("[TaskManager] doFlush: 批量状态写入 %d 行（Paused %d 行）", len(statusOnly), pausedCount)
 		writeStart := time.Now()
-		writeErr = m.repo.BatchSetStatus(context.Background(), statusOnly)
 		// 失败行清单：仓储按绑定参数预算切块、块为单语句整块提交，部分失败错误携带
 		// 未落库行；其他仓储实现整批失败无清单时按全批兜底——重试按行 id 幂等覆盖，
 		// 已落库行重写同值无害
