@@ -8,12 +8,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/library-squirrel/backend/base/probe"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -330,5 +334,181 @@ func TestPoolRWSplitSmoke(t *testing.T) {
 	}
 	if !poolErrR {
 		t.Fatalf("事件流应含只读池 err=true 的拦截证据\n%s", string(b))
+	}
+}
+
+// TestSQLClassProbeRouterPath「统一访问代理开 + 测点开」的启动/分类路径回归（阶段5
+// 实机 RC1a 缺陷：测点包装连接 *database.probeConn 未解包直接断言 *sqlite3.SQLiteConn，
+// 分类编译池启动 FATAL「分类连接驱动类型不符」）：按生产装配形态（DriverName 留空，
+// newSQLClassifier 按 probe.On() 门控选 probeDriverCName）断言启动验证通过、探针
+// 包装连接上编译判定读写正确、边界契约不变、pool:"c"/sql_classify 计量事件齐备
+func TestSQLClassProbeRouterPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("SQLite 驱动依赖 CGO")
+	}
+	outDir := t.TempDir()
+	probe.ResetForTest(outDir)
+	t.Cleanup(func() { probe.ResetForTest("") })
+
+	// 生产装配形态（统一入口 sqlClassifierConfigFromEnv）：DriverName 留空由门控选择
+	fixture := newSQLClassFixture(t, func(cfg *sqlClassifierConfig) { cfg.DriverName = "" })
+	if fixture.classifier.cfg.DriverName != probeDriverCName {
+		t.Fatalf("测点启用时编译池驱动应为 %s，实际 %s", probeDriverCName, fixture.classifier.cfg.DriverName)
+	}
+	// 统一入口装配同款（ActivateAccessRouter 测点分支）：装入编译池统计源
+	probeSetClassStatsSource(fixture.classifier.CompilePool())
+	t.Cleanup(func() { probeClassStatsSource.Store(nil) })
+
+	// 启动面读回：探针包装连接经解包后逐连接只读保护生效（钩子强制不受包装影响）
+	ctxRB, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	poolConn, err := fixture.classifier.CompilePool().Conn(ctxRB)
+	if err != nil {
+		t.Fatalf("借编译池连接失败: %v", err)
+	}
+	if err := poolConn.Raw(func(driverConn any) error {
+		sc, err := classifyPoolSQLiteConn(driverConn)
+		if err != nil {
+			return err
+		}
+		ro, err := pragmaReadbackInt64(sc, "PRAGMA query_only")
+		if err != nil {
+			return err
+		}
+		if ro != 1 {
+			return fmt.Errorf("query_only 读回值 %d，非只读模式(1)", ro)
+		}
+		store, err := pragmaReadbackInt64(sc, "PRAGMA temp_store")
+		if err != nil {
+			return err
+		}
+		if store != 2 {
+			return fmt.Errorf("temp_store 读回值 %d，非内存模式(2)", store)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("探针包装连接解包读回失败: %v", err)
+	}
+	_ = poolConn.Close()
+
+	classify := func(sqlText string) (SQLKind, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return fixture.classifier.Classify(ctx, sqlText)
+	}
+
+	// 编译判定：探针包装连接上预编译判定读写正确（互异模板未命中缓存均走真实编译段）
+	kind, err := classify("SELECT name FROM class_items WHERE id = ?")
+	if err != nil || kind != SQLKindRead {
+		t.Fatalf("SELECT 应判定只读，实际 kind=%v err=%v", kind, err)
+	}
+	kind, err = classify("INSERT INTO class_items (name) VALUES (?)")
+	if err != nil || kind != SQLKindWrite {
+		t.Fatalf("INSERT 应判定可能写入，实际 kind=%v err=%v", kind, err)
+	}
+	kind, err = classify("WITH given AS (SELECT ? AS nm) INSERT INTO class_items (name) SELECT nm FROM given RETURNING id")
+	if err != nil || kind != SQLKindWrite {
+		t.Fatalf("WITH 写入应判定可能写入，实际 kind=%v err=%v", kind, err)
+	}
+
+	// 对外契约不变：边界拒绝形态保持（错误分类不受测点包装影响）
+	if _, err := classify("PRAGMA query_only"); !errors.Is(err, ErrNativeSQLRejected) {
+		t.Fatalf("PRAGMA 应边界拒绝 ErrNativeSQLRejected，实际 %v", err)
+	}
+
+	// 计量面：包装层 pool:"c" 连接事件与 sql_classify 分类事件齐备（计量语义不变）
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("读事件目录失败: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("应恰好一个事件文件，实际 %d 个", len(entries))
+	}
+	b, err := os.ReadFile(filepath.Join(outDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("读事件文件失败: %v", err)
+	}
+	connOpenC := false
+	classifyKinds := map[string]bool{}
+	boundaryReject := false
+	lastSeq := float64(0)
+	for i, ln := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("第 %d 行非合法 JSON: %v", i+1, err)
+		}
+		s, ok := rec["seq"].(float64)
+		if !ok || s <= lastSeq {
+			t.Fatalf("seq 应单调递增: 行 %d seq=%v", i+1, rec["seq"])
+		}
+		lastSeq = s
+		switch rec["event"] {
+		case "db_conn_open":
+			if rec["pool"] == poolClass {
+				connOpenC = true
+			}
+		case "sql_classify":
+			if k, ok := rec["kind"].(string); ok {
+				classifyKinds[k] = true
+			}
+			if e, ok := rec["err"].(bool); ok && e {
+				if msg, ok := rec["err_msg"].(string); ok && strings.Contains(msg, "边界") {
+					boundaryReject = true
+				}
+			}
+		}
+	}
+	if !connOpenC {
+		t.Fatalf("事件流应含 pool=%s 的 db_conn_open（编译池计量线）\n%s", poolClass, string(b))
+	}
+	if !classifyKinds["read"] || !classifyKinds["write"] {
+		t.Fatalf("sql_classify 事件应覆盖 read/write（实际 %v）\n%s", classifyKinds, string(b))
+	}
+	if !boundaryReject {
+		t.Fatalf("边界拒绝应产生 err=true 的 sql_classify 事件\n%s", string(b))
+	}
+}
+
+// TestClassifyPoolSQLiteConnUnwrap 解包通道契约单元断言：真实连接零解包直达、
+// 探针包装连接逐层解包到同一底层连接、异型驱动保持既有错误形态（分类器错误分类不变）
+func TestClassifyPoolSQLiteConnUnwrap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("SQLite 驱动依赖 CGO")
+	}
+	db, err := sql.Open(sqliteMemoryTempDriverName, sqliteDSN(filepath.Join(t.TempDir(), "unwrap.db")))
+	if err != nil {
+		t.Fatalf("打开真实连接池失败: %v", err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("借真实连接失败: %v", err)
+	}
+	defer conn.Close()
+	var real *sqlite3.SQLiteConn
+	if err := conn.Raw(func(driverConn any) error {
+		sc, err := classifyPoolSQLiteConn(driverConn)
+		real = sc
+		return err
+	}); err != nil {
+		t.Fatalf("真实连接零解包应直达: %v", err)
+	}
+	if real == nil {
+		t.Fatalf("真实连接应解析出 *sqlite3.SQLiteConn")
+	}
+
+	// 探针包装一层/多层：均解包到同一底层连接
+	wrapped := &probeConn{Conn: real, pool: poolClass}
+	if got, err := classifyPoolSQLiteConn(wrapped); err != nil || got != real {
+		t.Fatalf("探针包装连接应解包到同一底层连接，实际 %v err=%v", got, err)
+	}
+	nested := &probeConn{Conn: wrapped}
+	if got, err := classifyPoolSQLiteConn(nested); err != nil || got != real {
+		t.Fatalf("多层包装应逐层解包到同一底层连接，实际 %v err=%v", got, err)
+	}
+
+	// 异型驱动：保持既有错误形态
+	if _, err := classifyPoolSQLiteConn(struct{}{}); err == nil || !strings.Contains(err.Error(), "分类连接驱动类型不符") {
+		t.Fatalf("异型连接应报分类连接驱动类型不符，实际 %v", err)
 	}
 }

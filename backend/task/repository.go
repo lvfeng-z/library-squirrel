@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -131,35 +132,39 @@ func (r *TaskRepository) QueryParentPage(ctx context.Context, opt *database.Page
 // 仅命中有子行的父任务（has_child=1 且子行数>0）——叶子/独立任务无子行不可聚合，
 // 无分支命中时保持原状态（不写 NULL）
 func (r *TaskRepository) RefreshTaskStatus(ctx context.Context, taskId int64) (int64, error) {
-	statement := fmt.Sprintf(`
+	// 模板固定：6 处任务 ID + 10 处状态常量全部走绑定参数（决策5）——任意
+	// taskId 共享同一 SQL 模板，分类缓存按完整文本命中；聚合 CASE 分支次序与
+	// 命中条件语义同原内嵌文本逐字等价
+	statement := `
 			WITH total AS (
-				SELECT COUNT(1) AS num FROM task WHERE pid = %d
+				SELECT COUNT(1) AS num FROM task WHERE pid = ?
 			),
 			finished AS (
-				SELECT COUNT(1) AS num FROM task WHERE pid = %d AND status = %d
+				SELECT COUNT(1) AS num FROM task WHERE pid = ? AND status = ?
 			),
 			failed AS (
-				SELECT COUNT(1) AS num FROM task WHERE pid = %d AND status = %d
+				SELECT COUNT(1) AS num FROM task WHERE pid = ? AND status = ?
 			),
 			processing AS (
-				SELECT COUNT(1) AS num FROM task WHERE pid = %d AND status IN (%d, %d)
+				SELECT COUNT(1) AS num FROM task WHERE pid = ? AND status IN (?, ?)
 			),
 			paused AS (
-				SELECT COUNT(1) AS num FROM task WHERE pid = %d AND status = %d
+				SELECT COUNT(1) AS num FROM task WHERE pid = ? AND status = ?
 			)
 			UPDATE task SET status = (
 				CASE
-					WHEN (SELECT num FROM processing) > 0 THEN %d
-					WHEN (SELECT num FROM paused) > 0 THEN %d
-					WHEN (SELECT num FROM finished) = (SELECT num FROM total) THEN %d
-					WHEN (SELECT num FROM failed) = (SELECT num FROM total) THEN %d
-					WHEN (SELECT num FROM total) > (SELECT num FROM finished) AND (SELECT num FROM finished) > 0 THEN %d
+					WHEN (SELECT num FROM processing) > 0 THEN ?
+					WHEN (SELECT num FROM paused) > 0 THEN ?
+					WHEN (SELECT num FROM finished) = (SELECT num FROM total) THEN ?
+					WHEN (SELECT num FROM failed) = (SELECT num FROM total) THEN ?
+					WHEN (SELECT num FROM total) > (SELECT num FROM finished) AND (SELECT num FROM finished) > 0 THEN ?
 					ELSE status
 				END
 			)
-			WHERE id = %d
+			WHERE id = ?
 				AND has_child = 1
-				AND (SELECT num FROM total) > 0`,
+				AND (SELECT num FROM total) > 0`
+	args := []any{
 		taskId,
 		taskId, TaskStatusFinished,
 		taskId, TaskStatusFailed,
@@ -170,9 +175,10 @@ func (r *TaskRepository) RefreshTaskStatus(ctx context.Context, taskId int64) (i
 		TaskStatusFinished,
 		TaskStatusFailed,
 		TaskStatusPartlyFinished,
-		taskId)
+		taskId,
+	}
 
-	result := r.GORM().WithContext(ctx).Exec(statement)
+	result := r.dbFromCtx(ctx).Exec(statement, args...)
 	if result.Error != nil {
 		return 0, result.Error
 	}
@@ -219,37 +225,52 @@ func (r *TaskRepository) SetTaskTreeStatus(ctx context.Context, taskIds []int64,
 		return 0, nil
 	}
 
-	idsStr := int64ArrayToString(taskIds)
+	// 目标 ID 集一次绑定：json_each 展开为 target 集合，children/parent 两个 CTE
+	// 复用同一集合——任意长度 ID 集共享同一固定模板（决策5），且不再受双份 IN
+	// 展开的绑定变量上限约束（方案 3.3：21,000 集双展开=42,005>32,766，单绑定后
+	// 每形态仅 2/6 个变量）。json_each 由 SQLite ≥3.38 内建 JSON 提供（go-sqlite3
+	// 捆绑运行时已随测取证，repository_sql_params_test.go）
+	idsJSON, err := json.Marshal(taskIds)
+	if err != nil {
+		return 0, fmt.Errorf("任务 ID 列表 JSON 序列化失败: %w", err)
+	}
 
 	var statement string
+	var args []any
 	if len(includeStatus) > 0 {
-		includeStatusStr := intArrayToString(intStatusToArray(includeStatus[0]))
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT id, has_child FROM task WHERE id IN (%s) AND has_child = 0
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT id, has_child FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0
 				),
 				parent AS (
-					SELECT id, has_child FROM task WHERE id IN (%s) AND has_child = 1
+					SELECT id, has_child FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
 				)
-				UPDATE task SET status = %d, error_message = NULL WHERE id IN (
-					SELECT id FROM children WHERE status IN (%s)
+				UPDATE task SET status = ?, error_message = NULL WHERE id IN (
+					SELECT id FROM children WHERE status IN (?)
 					UNION
-					SELECT id FROM parent WHERE status IN (%s)
+					SELECT id FROM parent WHERE status IN (?)
 					UNION
-					SELECT id FROM task WHERE id IN (SELECT pid FROM children) AND status IN (%s)
+					SELECT id FROM task WHERE id IN (SELECT pid FROM children) AND status IN (?)
 					UNION
-					SELECT id FROM task WHERE pid IN (SELECT id FROM parent) AND status IN (%s)
-				)`,
-			idsStr, idsStr, status, includeStatusStr, includeStatusStr, includeStatusStr, includeStatusStr)
+					SELECT id FROM task WHERE pid IN (SELECT id FROM parent) AND status IN (?)
+				)`
+		args = []any{string(idsJSON), status,
+			includeStatus[0], includeStatus[0], includeStatus[0], includeStatus[0]}
 	} else {
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT id, has_child FROM task WHERE id IN (%s) AND has_child = 0
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT id, has_child FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0
 				),
 				parent AS (
-					SELECT id, has_child FROM task WHERE id IN (%s) AND has_child = 1
+					SELECT id, has_child FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
 				)
-				UPDATE task SET status = %d, error_message = NULL WHERE id IN (
+				UPDATE task SET status = ?, error_message = NULL WHERE id IN (
 					SELECT id FROM children
 					UNION
 					SELECT id FROM parent
@@ -257,11 +278,11 @@ func (r *TaskRepository) SetTaskTreeStatus(ctx context.Context, taskIds []int64,
 					SELECT id FROM task WHERE id IN (SELECT pid FROM children)
 					UNION
 					SELECT id FROM task WHERE pid IN (SELECT id FROM parent)
-				)`,
-			idsStr, idsStr, status)
+				)`
+		args = []any{string(idsJSON), status}
 	}
 
-	result := r.GORM().WithContext(ctx).Exec(statement)
+	result := r.dbFromCtx(ctx).Exec(statement, args...)
 	if result.Error != nil {
 		return 0, result.Error
 	}
@@ -379,7 +400,7 @@ func (r *TaskRepository) execBatchSetStatusChunk(ctx context.Context, ids []int6
 	}
 
 	statement := "UPDATE task SET status = CASE " + statusCases.String() + "END, error_message = CASE " + errMsgCases.String() + "END WHERE id IN (" + strings.Repeat("?,", len(ids)-1) + "?) RETURNING id"
-	rows, err := r.GORM().WithContext(ctx).Raw(statement, args...).Rows()
+	rows, err := r.dbFromCtx(ctx).Raw(statement, args...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -418,45 +439,57 @@ func (r *TaskRepository) ListTaskTree(ctx context.Context, taskIds []int64, incl
 		return rows, nil
 	}
 
-	idsStr := int64ArrayToString(taskIds)
-
-	var statement string
-	if len(includeStatus) > 0 {
-		statusStr := intArrayToString(intStatusToArray(includeStatus[0]))
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 0 AND status IN (%s)
-				),
-				parent AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 1
-				)
-				SELECT * FROM children
-				UNION
-				SELECT * FROM parent
-				UNION
-				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
-				UNION
-				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent) AND t.status IN (%s)`,
-			idsStr, statusStr, idsStr, statusStr)
-	} else {
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 0
-				),
-				parent AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 1
-				)
-				SELECT * FROM children
-				UNION
-				SELECT * FROM parent
-				UNION
-				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
-				UNION
-				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent)`,
-			idsStr, idsStr)
+	// 目标 ID 集一次绑定（json_each 展开为 target 集合，children/parent 两个 CTE
+	// 复用同一集合）+ 状态值绑定：任意长度 ID 集共享同一固定模板（决策5），不再
+	// 受双份 IN 展开的绑定变量上限约束（同 SetTaskTreeStatus 注）
+	idsJSON, err := json.Marshal(taskIds)
+	if err != nil {
+		return nil, fmt.Errorf("任务 ID 列表 JSON 序列化失败: %w", err)
 	}
 
-	if err := r.GORM().WithContext(ctx).Raw(statement).Scan(&rows.Tasks).Error; err != nil {
+	var statement string
+	var args []any
+	if len(includeStatus) > 0 {
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0 AND status IN (?)
+				),
+				parent AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
+				)
+				SELECT * FROM children
+				UNION
+				SELECT * FROM parent
+				UNION
+				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
+				UNION
+				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent) AND t.status IN (?)`
+		args = []any{string(idsJSON), includeStatus[0], includeStatus[0]}
+	} else {
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0
+				),
+				parent AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
+				)
+				SELECT * FROM children
+				UNION
+				SELECT * FROM parent
+				UNION
+				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
+				UNION
+				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent)`
+		args = []any{string(idsJSON)}
+	}
+
+	if err := r.dbFromCtx(ctx).Raw(statement, args...).Scan(&rows.Tasks).Error; err != nil {
 		return nil, err
 	}
 	if len(rows.Tasks) == 0 {
@@ -489,17 +522,25 @@ func (r *TaskRepository) ListTaskTreeCore(ctx context.Context, taskIds []int64, 
 		return make([]*domain.Task, 0), nil
 	}
 
-	idsStr := int64ArrayToString(taskIds)
+	// 目标 ID 集一次绑定 + 状态值绑定：任意长度 ID 集共享同一固定模板（决策5，
+	// 同 SetTaskTreeStatus/ListTaskTree 注——json_each 单绑定不随 ID 集长度变化）
+	idsJSON, err := json.Marshal(taskIds)
+	if err != nil {
+		return nil, fmt.Errorf("任务 ID 列表 JSON 序列化失败: %w", err)
+	}
 
 	var statement string
+	var args []any
 	if len(includeStatus) > 0 {
-		statusStr := intArrayToString(intStatusToArray(includeStatus[0]))
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 0 AND status IN (%s)
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0 AND status IN (?)
 				),
 				parent AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 1
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
 				)
 				SELECT * FROM children
 				UNION
@@ -507,15 +548,18 @@ func (r *TaskRepository) ListTaskTreeCore(ctx context.Context, taskIds []int64, 
 				UNION
 				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
 				UNION
-				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent) AND t.status IN (%s)`,
-			idsStr, statusStr, idsStr, statusStr)
+				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent) AND t.status IN (?)`
+		args = []any{string(idsJSON), includeStatus[0], includeStatus[0]}
 	} else {
-		statement = fmt.Sprintf(`
-				WITH children AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 0
+		statement = `
+				WITH target(id) AS (
+					SELECT value FROM json_each(?)
+				),
+				children AS (
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 0
 				),
 				parent AS (
-					SELECT * FROM task WHERE id IN (%s) AND has_child = 1
+					SELECT * FROM task WHERE id IN (SELECT id FROM target) AND has_child = 1
 				)
 				SELECT * FROM children
 				UNION
@@ -523,12 +567,12 @@ func (r *TaskRepository) ListTaskTreeCore(ctx context.Context, taskIds []int64, 
 				UNION
 				SELECT t.* FROM task t WHERE t.id IN (SELECT pid FROM children)
 				UNION
-				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent)`,
-			idsStr, idsStr)
+				SELECT t.* FROM task t WHERE t.pid IN (SELECT id FROM parent)`
+		args = []any{string(idsJSON)}
 	}
 
 	var tasks []*domain.Task
-	if err := r.GORM().WithContext(ctx).Raw(statement).Scan(&tasks).Error; err != nil {
+	if err := r.dbFromCtx(ctx).Raw(statement, args...).Scan(&tasks).Error; err != nil {
 		return nil, err
 	}
 	return tasks, nil
@@ -652,11 +696,14 @@ func (r *TaskRepository) ListCreationGuardRows(ctx context.Context, taskIds []in
 	seen := make(map[int64]struct{}, len(taskIds))
 	rows := make([]*domain.Task, 0, len(taskIds))
 	for _, shard := range shardInt64IDs(taskIds, deleteIDShardSize) {
-		idsStr := int64ArrayToString(shard)
 		var shardRows []*domain.Task
-		if err := db.Raw(fmt.Sprintf(
-			`SELECT * FROM task WHERE id IN (%[1]s) OR id IN (SELECT pid FROM task WHERE id IN (%[1]s))`,
-			idsStr)).Scan(&shardRows).Error; err != nil {
+		if err := db.Raw(
+			// id 集与 pid 子查询两份 IN 列表绑定参数展开（同片复用同一切片），
+			// 单语句 2×片长 ≤ 8000 变量，保持远低于 SQLite 上限；执行期 GORM 展开
+			// 为逐位占位符，模板随片长分化（整片/余数片各一=可变长占位符模板类，
+			// 同删除链既有批长纪律）
+			`SELECT * FROM task WHERE id IN ? OR id IN (SELECT pid FROM task WHERE id IN ?)`,
+			shard, shard).Scan(&shardRows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range shardRows {
@@ -816,27 +863,4 @@ func (r *TaskRepository) DeleteTask(ctx context.Context, ids []int64) ([]int64, 
 		}
 	}
 	return allIds, nil
-}
-
-// 辅助函数：将int64数组转换为逗号分隔的字符串
-func int64ArrayToString(ids []int64) string {
-	strs := make([]string, len(ids))
-	for i, id := range ids {
-		strs[i] = fmt.Sprintf("%d", id)
-	}
-	return strings.Join(strs, ",")
-}
-
-// 辅助函数：将int数组转换为逗号分隔的字符串
-func intArrayToString(ids []int) string {
-	strs := make([]string, len(ids))
-	for i, id := range ids {
-		strs[i] = fmt.Sprintf("%d", id)
-	}
-	return strings.Join(strs, ",")
-}
-
-// 辅助函数：将TaskStatusEnum数组转换为int数组
-func intStatusToArray(status TaskStatusEnum) []int {
-	return []int{int(status)}
 }

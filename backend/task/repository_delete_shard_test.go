@@ -48,7 +48,7 @@ func TestShardInt64IDs(t *testing.T) {
 }
 
 // TestDeleteTaskBeyondSQLiteVariableLimit 真上限规模回归（缺陷 7 锚）：父+33,000 子
-//（>SQLITE_MAX_VARIABLE_NUMBER=32766）按生产分片 4000 循环删除——UI 全选子行批量删除的
+// （>SQLITE_MAX_VARIABLE_NUMBER=32766）按生产分片 4000 循环删除——UI 全选子行批量删除的
 // 实测形态（净室 C：68,389 子行 IN 列表超限失败）。断言 task/work_task 零残留；
 // 修复前该规模在 work_task 领域行删除语句即报「too many SQL variables」必红。
 func TestDeleteTaskBeyondSQLiteVariableLimit(t *testing.T) {

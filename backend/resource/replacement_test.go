@@ -3,6 +3,7 @@ package resource
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,10 +11,12 @@ import (
 
 	"github.com/library-squirrel/backend/backup"
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/database"
 	"github.com/library-squirrel/backend/migration"
 	"github.com/library-squirrel/backend/persistentStore"
 	"github.com/library-squirrel/backend/shareLock"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/library-squirrel/backend/base/logger"
 )
@@ -345,4 +348,213 @@ func TestRestoreReplacedStoresDiscardsNewGenerationBeforeRevive(t *testing.T) {
 	if backupCount != 0 {
 		t.Fatalf("备份清单行应随还原删除，实际残留 %d 行", backupCount)
 	}
+}
+
+// ==== 阶段5 业务链B：替换链能力两态等价（基线 × 统一代理） ====
+
+// TestReplacementServiceRouterOnEquivalence 替换链能力（软删分派→失败回滚复活→锁拒绝）
+// 在原访问规则（OpenTestDB）与统一代理（LIBSQ_ACCESS_ROUTER=1 经 ActivateAccessRouter
+// 激活的统一入口）两态下的等价取证：真实仓储 + 真实 persistentStore/backup 服务经统一
+// 入口执行，同判据断言——已完成行走备份软删（文件移 backup、行内 backup_id）、未完成行
+// 废弃软删、复活双列同清 + 文件还原 + 备份行随删、作品锁拒绝（ErrWorkLocked、零行触碰）。
+// 同一并入口下仓储查询（ListByWorkId/ListByResourceIds/ListByIdsIncludeDeleted/GetById）
+// 与结构化写（SoftDeleteWithBackup/RestoreByIds）全部经代理自动选池/事务恢复
+func TestReplacementServiceRouterOnEquivalence(t *testing.T) {
+	scenario := func(t *testing.T, routerOn bool) {
+		ctx := context.Background()
+		var db *gorm.DB
+		if routerOn {
+			if testing.Short() {
+				t.Skip("统一入口依赖 CGO SQLite")
+			}
+			t.Setenv(database.EnvAccessRouter, "1")
+			dbPath := filepath.Join(t.TempDir(), "resource-repl-router-on.db")
+			if err := database.Init(dbPath); err != nil {
+				t.Fatalf("初始化统一入口底层库失败: %v", err)
+			}
+			if err := migration.AutoMigrate(database.GetDB()); err != nil {
+				t.Fatalf("测试库迁移失败: %v", err)
+			}
+			if err := database.ActivateAccessRouter(); err != nil {
+				t.Fatalf("激活统一访问代理失败: %v", err)
+			}
+			defer func() { _ = database.Close() }()
+			db = database.GetDB()
+		} else {
+			var err error
+			db, err = migration.OpenTestDB()
+			if err != nil {
+				t.Skipf("环境无 CGO SQLite，跳过: %v", err)
+			}
+		}
+		workDir := t.TempDir()
+		imageRel := "store/work/z/image.png"
+		thumbRel := "store/work/z/thumb.jpg"
+		imageAbs := filepath.Join(workDir, filepath.FromSlash(imageRel))
+		thumbAbs := filepath.Join(workDir, filepath.FromSlash(thumbRel))
+		if err := os.MkdirAll(filepath.Dir(imageAbs), 0o755); err != nil {
+			t.Fatalf("建 store 目录失败: %v", err)
+		}
+		if err := os.WriteFile(imageAbs, []byte("image-content"), 0o644); err != nil {
+			t.Fatalf("造已完成文件失败: %v", err)
+		}
+		if err := os.WriteFile(thumbAbs, []byte("partial"), 0o644); err != nil {
+			t.Fatalf("造未完成文件失败: %v", err)
+		}
+
+		// 铺行：work 500 → resource 700 → image(已完成) / thumbnail(未完成) 两活行 + 挂载
+		if err := db.Exec("INSERT INTO work (id, create_time, update_time, deleted_at) VALUES (500, 0, 0, 0)").Error; err != nil {
+			t.Fatalf("铺 work 行失败: %v", err)
+		}
+		if err := db.Exec("INSERT INTO resource (id, work_id, resource_type, create_time, update_time) VALUES (700, 500, 'image', 0, 0)").Error; err != nil {
+			t.Fatalf("铺 resource 行失败: %v", err)
+		}
+		psRepo := persistentStore.NewRepository(db)
+		assocRepo := NewResourceStoreRepository(db)
+		imageRow := domain.NewPersistentStore()
+		imageRow.FilePath = sql.NullString{String: imageRel, Valid: true}
+		imageRow.CompletedAt = 1
+		if err := psRepo.Create(ctx, imageRow); err != nil {
+			t.Fatalf("铺已完成行失败: %v", err)
+		}
+		thumbRow := domain.NewPersistentStore()
+		thumbRow.FilePath = sql.NullString{String: thumbRel, Valid: true}
+		thumbRow.CompletedAt = 0
+		if err := psRepo.Create(ctx, thumbRow); err != nil {
+			t.Fatalf("铺未完成行失败: %v", err)
+		}
+		for _, a := range []struct {
+			role    string
+			storeId int64
+		}{{domain.StoreTypeImage, imageRow.GetID()}, {domain.StoreTypeThumbnail, thumbRow.GetID()}} {
+			assoc := domain.NewResourceStore()
+			assoc.ResourceID = 700
+			assoc.StoreType = a.role
+			assoc.StoreSeq = 0
+			assoc.StoreID = a.storeId
+			if err := assocRepo.Create(ctx, assoc); err != nil {
+				t.Fatalf("铺挂载关联失败: %v", err)
+			}
+		}
+
+		// 装配（生产 app.go 形态）：真实仓储 + 真实 persistentStore/backup 服务，
+		// 作品活性/重算经同库真实查询（no-op 桩仅用于显式 Victims 清单不触达的依赖）
+		backupSvc := backup.NewService(backup.NewRepository(db), func() string { return workDir })
+		ps := persistentStore.NewService(psRepo, backupSvc, func() string { return workDir })
+		resSvc := NewService(NewRepository(db), assocRepo, ps)
+		svc := NewReplacementService(
+			resSvc, assocRepo, ps, ps, backupSvc,
+			noopReplaceWorkLiveness{}, resSvc,
+			replaceWorkDir{workDir: workDir},
+			shareLock.NewShareLockRegistry(),
+			assocRepo, ps,
+		)
+
+		// 阶段1 软删分派：已完成→备份软删、未完成→废弃软删
+		victims, err := svc.SoftDeleteWorkStoreRoles(ctx, 500, []string{domain.StoreTypeImage, domain.StoreTypeThumbnail})
+		if err != nil {
+			t.Fatalf("软删失败: %v", err)
+		}
+		if len(victims) != 2 {
+			t.Fatalf("应软删两行，实际 %v", victims)
+		}
+		var withBackup, withoutBackup int
+		for _, v := range victims {
+			if v.BackupID > 0 && v.FilePath == imageRel {
+				withBackup++
+			}
+			if v.BackupID == 0 && v.FilePath == thumbRel {
+				withoutBackup++
+			}
+		}
+		if withBackup != 1 || withoutBackup != 1 {
+			t.Fatalf("软删分派应已完成→备份/未完成→废弃各一，实际 %+v", victims)
+		}
+		if _, err := os.Stat(imageAbs); !os.IsNotExist(err) {
+			t.Fatalf("已完成文件应移入备份目录: %v", err)
+		}
+		if _, err := os.Stat(thumbAbs); !os.IsNotExist(err) {
+			t.Fatalf("未完成文件应废弃: %v", err)
+		}
+		var imgDeleted sql.NullInt64
+		var imgBackup sql.NullInt64
+		if err := db.Raw("SELECT deleted_at, backup_id FROM persistent_store WHERE id = ?", imageRow.GetID()).Row().Scan(&imgDeleted, &imgBackup); err != nil {
+			t.Fatalf("读已完成行失败: %v", err)
+		}
+		if imgDeleted.Int64 == 0 || !imgBackup.Valid || imgBackup.Int64 == 0 {
+			t.Fatalf("已完成行应软删且行内备份引用在位，实际 deleted_at=%d backup_id=%+v", imgDeleted.Int64, imgBackup)
+		}
+		var thumbDeleted int64
+		if err := db.Raw("SELECT deleted_at FROM persistent_store WHERE id = ?", thumbRow.GetID()).Row().Scan(&thumbDeleted); err != nil {
+			t.Fatalf("读未完成行失败: %v", err)
+		}
+		if thumbDeleted == 0 {
+			t.Fatalf("未完成行应软删，实际 deleted_at=%d", thumbDeleted)
+		}
+		var backupCount int64
+		if err := db.Raw("SELECT COUNT(*) FROM backup").Scan(&backupCount).Error; err != nil {
+			t.Fatalf("查备份清单失败: %v", err)
+		}
+		if backupCount != 1 {
+			t.Fatalf("备份清单应恰一条（已完成行备份），实际 %d", backupCount)
+		}
+
+		// 阶段2 失败回滚复活：复活双列同清、文件还原、备份行随删
+		if err := svc.RestoreReplacedStores(ctx, RestoreScope{Victims: victims}); err != nil {
+			t.Fatalf("回滚复活失败: %v", err)
+		}
+		restored, err := os.ReadFile(imageAbs)
+		if err != nil || string(restored) != "image-content" {
+			t.Fatalf("已完成文件应从备份还原到 store/ 路径: err=%v got=%q", err, restored)
+		}
+		var imgRevived sql.NullInt64
+		var imgBackup2 sql.NullInt64
+		if err := db.Raw("SELECT deleted_at, backup_id FROM persistent_store WHERE id = ?", imageRow.GetID()).Row().Scan(&imgRevived, &imgBackup2); err != nil {
+			t.Fatalf("读复活行失败: %v", err)
+		}
+		if imgRevived.Int64 != 0 || imgBackup2.Valid {
+			t.Fatalf("复活应双列同清，实际 deleted_at=%d backup_id=%+v", imgRevived.Int64, imgBackup2)
+		}
+		var thumbRevived int64
+		if err := db.Raw("SELECT deleted_at FROM persistent_store WHERE id = ?", thumbRow.GetID()).Row().Scan(&thumbRevived); err != nil {
+			t.Fatalf("读复活未完成行失败: %v", err)
+		}
+		if thumbRevived != 0 {
+			t.Fatalf("未完成行应复活（无备份分支），实际 deleted_at=%d", thumbRevived)
+		}
+		var backupCount2 int64
+		if err := db.Raw("SELECT COUNT(*) FROM backup").Scan(&backupCount2).Error; err != nil {
+			t.Fatalf("查备份清单失败: %v", err)
+		}
+		if backupCount2 != 0 {
+			t.Fatalf("备份清单行应随还原删除，实际残留 %d", backupCount2)
+		}
+
+		// 阶段3 锁拒绝：作品被分享拉取持有时软删被拒、零行触碰
+		lock := shareLock.NewShareLockRegistry()
+		lock.Register(ctx, []int64{500}, "session-x")
+		lockedSvc := NewReplacementService(
+			resSvc, assocRepo, ps, ps, backupSvc,
+			noopReplaceWorkLiveness{}, resSvc,
+			replaceWorkDir{workDir: workDir},
+			lock,
+			assocRepo, ps,
+		)
+		victims2, err := lockedSvc.SoftDeleteWorkStoreRoles(ctx, 500, []string{domain.StoreTypeImage, domain.StoreTypeThumbnail})
+		if !errors.Is(err, shareLock.ErrWorkLocked) {
+			t.Fatalf("锁命中应返回 ErrWorkLocked，实际 victims=%v err=%v", victims2, err)
+		}
+		if victims2 != nil {
+			t.Fatalf("锁拒绝不应产生软删清单，实际 %v", victims2)
+		}
+		var liveCount int64
+		if err := db.Raw("SELECT COUNT(*) FROM persistent_store WHERE deleted_at = 0").Scan(&liveCount).Error; err != nil {
+			t.Fatalf("查活行失败: %v", err)
+		}
+		if liveCount != 2 {
+			t.Fatalf("锁拒绝不应触碰 store 行（复活态两活行应保持），实际 %d", liveCount)
+		}
+	}
+	t.Run("基线", func(t *testing.T) { scenario(t, false) })
+	t.Run("RouterOn", func(t *testing.T) { scenario(t, true) })
 }

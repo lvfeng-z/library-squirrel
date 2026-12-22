@@ -37,6 +37,9 @@ var probeSplitOn atomic.Bool
 const (
 	poolWrite = "w"
 	poolRead  = "r"
+	// poolClass SQL 分类独立编译池（阶段2/3）：与业务读写池分开归因——编译连接
+	// 等待只进 pool:"c" 统计线，不得计入业务读写池等待（方案 5.1）
+	poolClass = "c"
 )
 
 var (
@@ -62,6 +65,20 @@ func probeSetReadStatsSource(db *sql.DB) {
 
 // probeReadPool 只读池的直取校准源（与统计源独立存储，连接等待诊断用）
 var probeReadPool atomic.Pointer[sql.DB]
+
+// probeClassStatsSource 分类编译池统计源：统一入口装配分类器时装入（阶段3）；
+// nil=未装配，db_pool_stats 不输出 pool:"c" 线
+var probeClassStatsSource atomic.Pointer[sql.DB]
+
+var (
+	probeLastClassWaitCount atomic.Int64 // 编译池排队增量锚点
+	probeLastClassWaitNanos atomic.Int64
+)
+
+// probeSetClassStatsSource 装入分类编译池连接池统计源（统一入口装配时调用）
+func probeSetClassStatsSource(db *sql.DB) {
+	probeClassStatsSource.Store(db)
+}
 
 // connWaitEnv 直取校准的触发间隔环境变量名（毫秒；仅在 LIBSQ_PROBE_DIR 已启用测点时生效）。
 // 校准语义：诊断 goroutine 显式从池取得连接测 Conn 获取墙钟后立即归还——取样本身占用一个
@@ -145,6 +162,9 @@ func probeEmitPoolStats() {
 	if db := probeReadStatsSource.Load(); db != nil {
 		probeEmitPoolStatsFor(db, poolRead, &probeLastRoWaitCount, &probeLastRoWaitNanos)
 	}
+	if db := probeClassStatsSource.Load(); db != nil {
+		probeEmitPoolStatsFor(db, poolClass, &probeLastClassWaitCount, &probeLastClassWaitNanos)
+	}
 }
 
 // probeEmitPoolStatsFor 单池排队增量输出：poolLabel 非空时附 pool 字段（分流显式关闭时
@@ -212,6 +232,14 @@ var (
 	_ driver.ConnBeginTx        = (*probeConn)(nil)
 	_ driver.Pinger             = (*probeConn)(nil)
 )
+
+// Unwrap 解包通道：暴露包装的底层物理连接（探针包装层唯一的解包出口）。分类编译
+// 池等需要直接驱动实例的调用方经 database/sql.Conn.Raw 拿到的是本包装，按鸭子类型
+// 接口 interface{ Unwrap() driver.Conn } 解包后再断言具体驱动连接类型。只读暴露、
+// 不改写计量语义——对 Open/Exec/Query/BeginTx 的观测均在包装面完成，解包不绕开
+func (c *probeConn) Unwrap() driver.Conn {
+	return c.Conn
+}
 
 // PrepareContext 透传预编译（语句级执行不经本层——go-sqlite3 连接实现
 // QueryerContext/ExecerContext，默认路径全部走下方 ExecContext/QueryContext）

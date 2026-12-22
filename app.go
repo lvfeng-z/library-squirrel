@@ -289,15 +289,23 @@ func NewApp() (*App, error) {
 		logger.Log.Errorf("初始化数据库失败: %v", err)
 		return nil, err
 	}
-	app.db = database.GetDB()
 	logger.Log.Infof("数据库已初始化: %s", dbPath)
 
-	// 自动迁移数据库表结构
-	if err := migration.AutoMigrate(app.db); err != nil {
+	// 自动迁移数据库表结构。迁移先于业务路由启用（方案 2.3）：迁移及外键舞步走
+	// 代理接管前的独立写 GORM 入口，由基础设施显式持有指定物理连接
+	if err := migration.AutoMigrate(database.GetDB()); err != nil {
 		logger.Log.Errorf("数据库迁移失败: %v", err)
 		return nil, err
 	}
 	logger.Log.Infof("数据库迁移完成")
+
+	// 激活统一数据库访问入口（启动迁移成功后；开关关闭时零动作恢复旧分流路径）。
+	// 失败按启动期既有错误规则明确报告（含新旧开关配置冲突）
+	if err := database.ActivateAccessRouter(); err != nil {
+		logger.Log.Errorf("激活统一数据库访问入口失败: %v", err)
+		return nil, err
+	}
+	app.db = database.GetDB()
 
 	// 3. 初始化扩展注册中心
 	app.WorkFetchRegistry = extension2.NewWorkFetchRegistry()

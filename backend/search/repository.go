@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -143,9 +142,11 @@ func (r *SearchRepository) QuerySearchConditionPage(ctx context.Context, page, p
 
 	// 分页查询
 	offset := (page - 1) * pageSize
-	query := fmt.Sprintf("SELECT value, label, extraData FROM (%s ORDER BY lastUse DESC LIMIT %d OFFSET %d)", unionStatement, pageSize, offset)
+	// LIMIT/OFFSET 绑定参数（决策5）：同条件不同页码/页大小共享同一模板
+	query := fmt.Sprintf("SELECT value, label, extraData FROM (%s ORDER BY lastUse DESC LIMIT ? OFFSET ?)", unionStatement)
+	queryArgs := append(params, pageSize, offset)
 
-	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, queryArgs...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -229,11 +230,12 @@ func (r *SearchRepository) QueryWorkIdPage(ctx context.Context, page, pageSize i
 		FROM work t1
 		%s
 		ORDER BY t1.update_time DESC, t1.id DESC
-		LIMIT %d OFFSET %d
-	`, whereClause, pageSize, offset)
+		LIMIT ? OFFSET ?
+	`, whereClause)
+	queryArgs := append(params, pageSize, offset)
 
 	var ids []int64
-	if err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Scan(&ids).Error; err != nil {
+	if err := r.readDb(ctx).WithContext(ctx).Raw(query, queryArgs...).Scan(&ids).Error; err != nil {
 		return nil, 0, err
 	}
 	return ids, total, nil
@@ -458,8 +460,9 @@ func (r *SearchRepository) QueryWorkSetPageByConditions(ctx context.Context, pag
 		"FROM work_set " +
 		whereClause + " " +
 		"ORDER BY work_set.update_time DESC " +
-		fmt.Sprintf("LIMIT %d OFFSET %d", pageSize, offset)
-	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
+		"LIMIT ? OFFSET ?"
+	queryArgs := append(params, pageSize, offset)
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, queryArgs...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -564,10 +567,11 @@ func (r *SearchRepository) QueryRecycleStorePage(ctx context.Context, page, page
 		FROM persistent_store ps
 		%s
 		ORDER BY %s
-		LIMIT %d OFFSET %d
-	`, whereClause, orderBy, pageSize, offset)
+		LIMIT ? OFFSET ?
+	`, whereClause, orderBy)
+	queryArgs := append(params, pageSize, offset)
 
-	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, queryArgs...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -677,12 +681,22 @@ func (r *SearchRepository) GetRecycleStoreMount(ctx context.Context, storeId int
 		FROM resource_store rs
 		WHERE rs.store_id = ?
 		LIMIT 1`
-	row := r.db.WithContext(ctx).Raw(querySQL, storeId).Row()
+	// Rows/Scan 路径（非 Row()）：统一入口连接选择失败（边界拒绝/分类失败）经 Rows
+	// 错误面保真上抛——Row() 的空 *sql.Row 会把该类失败 Scan 成 ErrNoRows，
+	// 误判为「无挂载」。无行 → 零值挂载，现行业务对外错误契约保持
+	rows, err := r.db.WithContext(ctx).Raw(querySQL, storeId).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	mount := &dto2.StoreMountDTO{}
-	if err := row.Scan(&mount.ResourceId, &mount.Role, &mount.Seq, &mount.WorkAlive); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, sql.ErrNoRows) {
-			return &dto2.StoreMountDTO{}, nil
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
+		return &dto2.StoreMountDTO{}, nil
+	}
+	if err := rows.Scan(&mount.ResourceId, &mount.Role, &mount.Seq, &mount.WorkAlive); err != nil {
 		return nil, err
 	}
 	return mount, nil
@@ -773,10 +787,11 @@ func (r *SearchRepository) QueryRecycleWorkSetPage(ctx context.Context, page, pa
 		LEFT JOIN site s ON ws.site_id = s.id
 		%s
 		ORDER BY %s
-		LIMIT %d OFFSET %d
-	`, whereClause, orderBy, pageSize, offset)
+		LIMIT ? OFFSET ?
+	`, whereClause, orderBy)
+	queryArgs := append(params, pageSize, offset)
 
-	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(querySQL, queryArgs...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -863,10 +878,11 @@ func (r *SearchRepository) QueryRecycleWorkPage(ctx context.Context, page, pageS
 		LEFT JOIN site s ON t1.site_id = s.id
 		%s
 		ORDER BY %s
-		LIMIT %d OFFSET %d
-	`, whereClause, orderBy, pageSize, offset)
+		LIMIT ? OFFSET ?
+	`, whereClause, orderBy)
+	queryArgs := append(params, pageSize, offset)
 
-	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, params...).Rows()
+	rows, err := r.readDb(ctx).WithContext(ctx).Raw(query, queryArgs...).Rows()
 	if err != nil {
 		return nil, 0, err
 	}

@@ -45,6 +45,15 @@
 - **任务暂存基建**（`staging.go`）：任务属主暂存作用域（下载/收件/导入任务）的派生、创建与清理薄封装，底层经 staging 能力包——`DownloadStagingPath`/`ReceiveStagingPath`/`ImportStagingPath` 派生 `{workDir}/staging/{download|share-receive|import}/{taskID}/`（absPath 域，workDir 未配置由调用侧守卫链拦截）；`ReceiveManifestRelPath`/`ImportManifestRelPath` 派生共享清单相对路径（`manifest_path`/`manifest_rel` 列值）；`EnsureDownloadScope`/`EnsureReceiveScope`/`EnsureImportScope` 确保作用域存在（首建经 staging 原子入口写 scope.json 自证描述，恢复场景复用既有目录）；`StagingFileName(role, storeSeq, ext)` 生成 `role_seq` 派生键暂存文件名（续传定位不依赖元数据重解析，最终名由下载执行面在执行前解析派生）；`CleanupStagingByTaskIds(workDir, taskIds)` 按任务 ID 集合对三属主根各回收一次（任务删除链 `Service.DeleteTask` 提交后即调——被删全量 ID 含子任务；work 删除链治理经 taskManager `StagingCleaner` 注入适配）；`NewStagingOwnerAlive` 构造启动清扫的归属判活谓词（task 表全量 ID 一次装载，逐作用域 O(1) 判定，app.go 装配注入 staging 包统一清扫）。作用域键恒为任务 ID，各根按属主承载内容形态——下载根为 `role_seq` 键暂存文件，收件/导入根父作用域含共享 manifest.json、子作用域为按清单路径镜像命名的暂存文件（形态说明见 `staging.go` 头注）；暂存总根不在 store/ 白名单与 backup/ 域内，fsmonitor 零感知。
 - **leaf/独立任务（pid=NULL 根级）创建高回归区**：无 Children 响应 → 独立 leaf、有 Children → parent+children（不折叠），统一经 `planCreateResponse` 单点判定（stream/array 共用，消除双路径不对称）。根级任务 pid 落 NULL（外键引用 task.id，无 id=0 行，写 0 必违约），子任务 pid=父 ID。改创建路径须保 leaf(pid=NULL) 覆盖，回归测试 `backend/task/service_create_test.go`（fakeRepo 8 例 + OpenTestDB 外键库落盘锚定 1 例）。契约见 `doc/plugin-dev-guide.md`「Create 返回的任务结构契约」。
 
+## 仓储原生 SQL 模板纪律
+
+本模块仓储原生 SQL 按「结构固定、值全绑定」构造，使同一业务形态复用同一模板文本（统一入口按完整模板文本复用读写分类结果，连接池与路由见 `backend/database/README.md`）：
+
+- **数值不内嵌**：任务 ID、状态值等一律绑定参数，禁止 `fmt.Sprintf` 拼进 SQL 文本——`RefreshTaskStatus`（repository.go:134）聚合 CTE 的 6 处 ID + 10 处状态常量全绑定，任意 taskId 共享同一模板。
+- **大 ID 集单绑定**：`SetTaskTreeStatus`/`ListTaskTree`/`ListTaskTreeCore` 的目标 ID 集经 `WITH target AS (SELECT value FROM json_each(?))` 一次绑定、children/parent 两个子查询复用同一集合（repository.go:243,:265,:455,:474,:537,:556）——不再受双份 IN 展开的变量上限约束（21,000 ID 双展开 = 42,005 > SQLite 上限 32766），模板也不随 ID 集长度变化（json_each 为 SQLite 内建 JSON，go-sqlite3 捆绑运行时已实测支持）。
+- **分片上限依据**：可变长 IN 批查按 SQLite 绑定变量上限预算——批量状态写切块上限 `BatchSetStatusChunkRows`（repository.go:307）= (32766−64)/5 = 6540 行/块（`SQLITE_MAX_VARIABLE_NUMBER=32766`、每行 5 个绑定变量）；`ListCreationGuardRows`（repository.go:691）沿用 `deleteIDShardSize` 4000 分片 + 片内绑定（单语句 2×片长 ≤ 8000 变量），剩余批次合并去重语义不变。
+- **批量 RETURNING 保留**：`execBatchSetStatusChunk`（repository.go:402）的 `UPDATE ... RETURNING id` 形态保留——返回 ID 是「逐行受影响并提交」的持久化应答证明（消费方逐 id 核对语义见 taskManager README「状态落盘」），统一入口按写分类将其落写池。
+
 ## 依赖关系
 
 - 依赖：URL 监听派生索引（`urlListener.ListListener`，派生源为插件清单 `extensions.workFetch[].urlPatterns`，宿主激活期按清单条目派生登记、条目级粒度＝插件公开 ID + 条目 id）、多候选路由基座（`backend/route`，URL 监听器候选经其按全键字典序逐个尝试）、粘性记忆（`DisambiguationMemory` 窄接口，`stickymemory.Service` 实现，app.go 装配；交互面冲突的免问直路由与显选落记忆）、站点 / 作品集查询、事务执行器（Transactor，删除链编排用）、workDir 读取（`workDirGetter func() string`，删除链清下载暂存目录用）、resource.task_id 引用清理（repository 层原生 UPDATE，删任务前置义务）

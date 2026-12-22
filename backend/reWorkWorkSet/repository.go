@@ -230,13 +230,16 @@ func (r *ReWorkWorkSetRepository) SaveBatchOnConflict(ctx context.Context, reWor
 // MaxSortOrderByWorkSetId 查询作品集下最大的 sort_order（无作品返回 0），物理纳入续排起点用
 func (r *ReWorkWorkSetRepository) MaxSortOrderByWorkSetId(ctx context.Context, workSetId int64) (int64, error) {
 	var maxSort sql.NullInt64
-	row := r.dbFromCtx(ctx).
+	// Scan 路径（非 Row()）：统一入口连接选择失败（边界拒绝/分类失败）经 Error 保真
+	// 上抛——Row() 的空 *sql.Row 会把该类失败 Scan 成 ErrNoRows，掩盖真实原因。
+	// MAX 聚合恒返单行（空集为 NULL → 0），无行/NULL/错误的原返回契约不变
+	err := r.dbFromCtx(ctx).
 		WithContext(ctx).
 		Model(new(domain.ReWorkWorkSet)).
 		Where("work_set_id = ?", workSetId).
 		Select("MAX(sort_order)").
-		Row()
-	if err := row.Scan(&maxSort); err != nil {
+		Scan(&maxSort).Error
+	if err != nil {
 		return 0, err
 	}
 	if maxSort.Valid {

@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,10 @@ var (
 	gormDB *gorm.DB
 	once   sync.Once
 )
+
+// initDBPath Init 记录的数据库文件路径：统一入口激活时按其派生分类编译池 DSN
+// （与业务库同文件同构，见 sqliteDSN）；测试可直接赋值驱动 ActivateAccessRouter
+var initDBPath string
 
 // sqliteMemoryTempDriverName 自定义 SQLite 驱动注册名：默认驱动挂连接钩子后以独立
 // 名称注册，经本包打开的每条物理连接（含连接池重建出的连接）都执行钩子内的
@@ -39,6 +44,16 @@ const (
 	probeDriverRName   = "sqlite3-probe-instrumented-r"
 	sqliteRoDriverName = "sqlite3-ro-memory-temp"
 )
+
+// SQL 语句分类独立编译池的驱动注册名（阶段3 统一入口装配时选用）：连接钩子与
+// 只读池同构（temp_store=MEMORY + query_only=ON 逐连接强制并读回验证）——编译池
+// 连接只做语句预编译与只读性判定，物理只读防线保证任何误用该连接的执行都会
+// fail-fast 暴露；连接池重建出的新连接经同一钩子自动恢复保护
+const sqliteClassDriverName = "sqlite3-class-memory-temp"
+
+// probeDriverCName 编译池带标注的测点包装驱动名：分类事件带 pool:"c"，与业务
+// 读写池（pool:"w"/"r"）分开归因（方案 5.1：编译连接等待不得计入业务读写池等待）
+const probeDriverCName = "sqlite3-probe-instrumented-c"
 
 func init() {
 	sql.Register(sqliteMemoryTempDriverName, &sqlite3.SQLiteDriver{
@@ -61,6 +76,22 @@ func init() {
 	sql.Register(sqliteRoDriverName, &sqlite3.SQLiteDriver{
 		ConnectHook: applyReadOnlyMode,
 	})
+	// SQL 分类独立编译池驱动：裸驱动（无测点）与带 pool:"c" 标注的测点包装驱动
+	//（LIBSQ_PROBE_DIR 启用时由分类器按门控选用），连接钩子均为只读强制
+	sql.Register(sqliteClassDriverName, &sqlite3.SQLiteDriver{
+		ConnectHook: applyReadOnlyMode,
+	})
+	sql.Register(probeDriverCName, &probeDriver{
+		inner: &sqlite3.SQLiteDriver{ConnectHook: applyReadOnlyMode},
+		pool:  poolClass,
+	})
+}
+
+// sqliteDSN 生产 SQLite 连接 DSN：业务写池/只读池/SQL 分类编译池共用同一形态——
+// WAL、NORMAL 同步、5s 忙等待、外键强制（外键按连接生效，DSN 级设置天然全池
+// 覆盖；DSN 参数在连接钩子之前执行，不受 query_only 影响）
+func sqliteDSN(path string) string {
+	return path + "?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=on"
 }
 
 // applyMemoryTempStore 单条物理连接的临时存储内存化：SQLite 临时存储默认落宿主
@@ -162,6 +193,8 @@ func Init(path string) error {
 
 	var err error
 	once.Do(func() {
+		// 记录库文件路径：统一入口激活（ActivateAccessRouter）按其派生分类编译池 DSN
+		initDBPath = path
 		// 连接池读写分流门控（方案阶段3实验二/三引入；阶段4 终验通过并经用户批准
 		// 默认启用）：写池保持单连接（SetMaxOpenConns(1) 不变），另开有限只读池承接
 		// 分配清单内的独立读语义调用（路由见 ReadDBFromContext；只读连接数
@@ -182,7 +215,7 @@ func Init(path string) error {
 				driverName = probeDriverWName
 			}
 		}
-		sqlDB, openErr := sql.Open(driverName, path+"?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=on")
+		sqlDB, openErr := sql.Open(driverName, sqliteDSN(path))
 		if openErr != nil {
 			err = fmt.Errorf("failed to open database: %w", openErr)
 			return
@@ -226,7 +259,7 @@ func Init(path string) error {
 			if probe.On() {
 				roDriverName = probeDriverRName
 			}
-			roSQLDB, roOpenErr := sql.Open(roDriverName, path+"?_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_foreign_keys=on")
+			roSQLDB, roOpenErr := sql.Open(roDriverName, sqliteDSN(path))
 			if roOpenErr != nil {
 				err = fmt.Errorf("failed to open read-only database pool: %w", roOpenErr)
 				return
@@ -276,27 +309,51 @@ func GetDB() *gorm.DB {
 	return gormDB
 }
 
-// Close 关闭数据库连接。分流启用时先关只读池再关写池：读连接全部退出后，写池
-// 最后一条关闭的连接才是进程内最后一条 SQLite 连接，SQLite 在其上完成收尾
-// checkpoint 并清理 WAL/shm——顺序颠倒会让收尾检查点因残余读者跳过，留下
-// 未合并的 WAL 文件待下次启动合并
+// Close 关闭数据库连接。统一入口激活时按方案 2.3 顺序收尾：先关分类编译池，再关
+// 只读池，最后关写池——读连接全部退出后，写池最后一条关闭的连接才是进程内最后一条
+// SQLite 连接，SQLite 在其上完成收尾 checkpoint 并清理 WAL/shm——顺序颠倒会让收尾
+// 检查点因残余读者跳过，留下未合并的 WAL 文件待下次启动合并。即使某池关闭报错也
+// 尝试完成其他池的收尾并汇总错误（errors.Join）。统一入口关闭即停止新业务访问
+// （activeAccessRouter 清零，残余调用拿到已关闭池如实报错）
 func Close() error {
+	var errs []error
+	if st := activeAccessRouter.Load(); st != nil {
+		activeAccessRouter.Store(nil)
+		if err := st.classifier.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		if st.readPool != nil {
+			if err := st.readPool.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if st.writePool != nil {
+			if err := st.writePool.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		gormReadDB = nil // 关闭后兼容入口回退 fallback 语义，防残余调用拿到已关闭池
+		return errors.Join(errs...)
+	}
+	// 代理未激活：原两池路径（只读池先关、写池最后），同样不因单池报错跳过其余收尾
 	if gormReadDB != nil {
 		roSQLDB, roErr := gormReadDB.DB()
 		if roErr != nil {
 			return roErr
 		}
 		if roErr := roSQLDB.Close(); roErr != nil {
-			return roErr
+			errs = append(errs, roErr)
 		}
 		gormReadDB = nil // 关闭后路由立即回退写池语义，防残余调用拿到已关闭池
 	}
 	if gormDB != nil {
 		sqlDB, err := gormDB.DB()
 		if err != nil {
-			return err
+			return errors.Join(append(errs, err)...)
 		}
-		return sqlDB.Close()
+		if err := sqlDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
