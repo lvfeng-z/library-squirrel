@@ -215,7 +215,7 @@ func (env *l1Env) buildL1HandleForWork(t *testing.T, manifestID, taskID int64) (
 	task.ID = taskID
 	task.TaskType = sql.NullString{String: TaskTypeReceive, Valid: true}
 	h, cancel := newReceiveHandle(task)
-	exec := NewReceiveExecution(env.recvSvc, store, env.ingestor, nil, nil, nil)
+	exec := NewReceiveExecution(env.recvSvc, store, env.ingestor, nil, nil, nil, nil)
 	return h, cancel, exec
 }
 

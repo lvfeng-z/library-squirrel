@@ -30,3 +30,4 @@
 - **文件落位冲突消解**：落位目标路径与库内既有活行（`GetByFilePath`）及本次导入已占用路径均不重叠才采用原路径，命中冲突保留目录与扩展名派生 `_import<n>` 变体——不改写既有作品文件（RECORD_STATE_TRUTHFUL）。
 - **结构校验前置**：ResourceType/StoreType/Generation 严格识别（RESOURCE_TYPE_STRICT）在解包相位开头完成，非法产物零副作用失败；包内文件 sha256 随解包读流边读边算校验（manifest 声明才比对）。
 - **幂等**：重复导入同产物 → 作品/作品集全量查重跳过 + 主数据全量复用，任何表不增行。
+- **受保护提交窗口（联合治理方案阶段5）**：替换导入的实际软删**推迟**至回灌提交相位前——`ReplacePlanner.PlanReplace` 只查重/确认/内容判定并圈定软删目标，执行器经 `IngestOptions.CommitWindow` 钩子在相位二完成后调 `OpenCommitWindow`：作品复合键+受害者文件键+目标文件键整体互斥（共享 `resourceMutation.Mutex` 单例，生产 app.go 装配）→ 锁内重新核对（目标已删/自动并入新增冲突可判定失败）→ `SoftDeleteTargets` 持锁原语软删并登记回滚清单；窗口互斥持有至 Ingest 返回后 `Close`。软删窗口内暂停/停止：回滚已登记、零提交，交控制面接管。

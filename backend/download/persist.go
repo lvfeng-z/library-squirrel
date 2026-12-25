@@ -8,6 +8,7 @@ package download
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,11 +16,18 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/base/probe"
+	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/persistentStore"
+	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/taskManager"
 
 	sdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
 )
+
+// commitWindowProbe 提交窗重验测点标识（进入受保护提交窗口一次）
+const commitWindowProbe = "commit_window_revalidate"
 
 // softDeleteReplacedStores 提交窗口首步（替换场景）：软删作品资源下所选角色的活行 store
 // （委派 resource 替换能力，显式角色集合语义），完成后把被软删行清单登记进控制面——提交
@@ -34,8 +42,17 @@ func (sess *execSession) softDeleteReplacedStores() error {
 		return fmt.Errorf("替换链能力未注入")
 	}
 	// 提交窗口不随执行 ctx 中断：序列一旦进入须走完（成功提交或同步补偿收口），
-	// 软删/建行不受暂停/停止打断留下半提交态
-	victims, err := sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRoles(context.Background(), sess.workId, sess.replaceSoftDeleteRoles())
+	// 软删/建行不受暂停/停止打断留下半提交态。受害者文件互斥已在窗口入口取得时
+	// 经持锁原语软删（锁凭据显式传递——锁不可重入，持锁上下文走自取锁原语会自我等待）；
+	// 提交窗未启用（CommitLocks 未装配的退化链）走自取锁原语
+	roles := sess.replaceSoftDeleteRoles()
+	var victims []resource.StoreRef
+	var err error
+	if sess.commitFileGuard != nil {
+		victims, err = sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRolesLocked(context.Background(), sess.workId, roles, sess.commitVictimPaths)
+	} else {
+		victims, err = sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRoles(context.Background(), sess.workId, roles)
+	}
 	if len(victims) > 0 {
 		sess.handle.SetTerminalRollback(taskManager.TerminalRollback{Victims: victims})
 	}
@@ -171,18 +188,260 @@ func (sess *execSession) allStreamsCompleted() bool {
 	return true
 }
 
-// commitAndFinish 提交点+成功收口：全部暂存写满后单点执行（详见 commitStaged），随后重算
-// 资源完整度、上报成功终态（成功即软删受害者进入被替换终态，Finish 清回滚登记）。
-// 提交失败按任务失败收口：已落位文件由撤回按登记声明收口（可续传轨退回暂存），软删受害者
-// 经 Fail 上报由控制面 setFailed 单点复活（同步触发，与失败收口同一调用栈完成）
+// commitAndFinish 提交点+成功收口：提交窗保护先行（阶段4 K——作品互斥+锁内重验+授权重验，
+// 见 enterCommitWindow），通过后执行提交序列（commitStaged），随后重算资源完整度、上报成功
+// 终态（成功即软删受害者进入被替换终态，Finish 清回滚登记）。提交失败按任务失败收口：已落
+// 位文件由撤回按登记声明收口（可续传轨退回暂存），软删受害者经 Fail 上报由控制面 setFailed
+// 单点复活（同步触发，与失败收口同一调用栈完成）——补偿全程仍在提交窗内（互斥与槽位到
+// exitCommitWindow 才释放，计划 §4.3「补偿完成或持久化待恢复状态协调终态发布」）
 func (sess *execSession) commitAndFinish() comboResult {
+	if !sess.enterCommitWindow() {
+		return sess.windowExit
+	}
+	defer sess.exitCommitWindow()
 	if err := sess.commitStaged(); err != nil {
 		logger.Log.Errorf("[Download] 任务 %d 提交资源失败: %v", sess.taskId, err)
 		return sess.comboFail(fmt.Sprintf("提交资源失败: %v", err))
 	}
+	// 阶段6 终验专用确定性故障注入（kp3 语义：业务事务〔含 CommitIngest 建行删登记〕已提交
+	// 成功、任务收尾/终态发布〔完整度重算+Finish〕之前崩溃）。仅 LIBSQ_TEST_FAULT 设置时生效，
+	// 未设置环境变量时本行零行为差异
+	crashPointAfterCommit()
 	sess.markResourceComplete(sess.runCtx(), sess.currentResourceId)
 	sess.handle.Finish()
 	return comboFinished
+}
+
+// enterCommitWindow 进入受保护提交窗口（计划 §4.1/§4.2，图点 ✚1/✚2/✚3）：
+// 取得作品互斥（冲突时经提交等待流程释放槽位，不占执行槽位）→ 锁内重新查重并核对授权
+// （新增未授权冲突才确认；查重/待恢复查询错误可判定失败）→ 新增冲突释放锁、经既有确认
+// 机制展示（等待期间其他任务可推进）→ 替换答复重新取锁再次重验（授权并集只增不减）；
+// 跳过按决策3清理暂存、回执行前状态并取消该次执行。持锁阶段尚无资源库变更。
+// 返回是否继续提交；false 时 sess.windowExit 已置（comboFinished=跳过/失败已收口、
+// comboInterrupted=中断交控制面）
+func (sess *execSession) enterCommitWindow() bool {
+	if sess.deps.CommitLocks == nil {
+		// 未装配提交窗保护（测试/独立使用退化）：按原链路提交，生产装配必须注入
+		return true
+	}
+	workKey := sess.commitWorkKey()
+	waitPreCommitTestBarrier(sess.runCtx(), sess.taskId)
+	for {
+		guard, err := sess.acquireWindowLock(workKey)
+		if err != nil {
+			if errors.Is(err, taskManager.ErrCommitWaitCanceled) || errors.Is(err, context.Canceled) {
+				// 提交互斥等待被取消（暂停/停止）：交控制面接管，零资源库变更
+				sess.windowExit = comboInterrupted
+				return false
+			}
+			return sess.failWindowExit(fmt.Errorf("提交互斥获取失败: %w", err))
+		}
+		sess.commitWorkGuard = guard
+		conflicts, workGone, rerr := sess.revalidateCommitWindow()
+		if rerr == nil && workGone {
+			rerr = fmt.Errorf("作品已删除，无法继续替换提交（可重新执行走新建）")
+		}
+		if rerr != nil {
+			sess.exitCommitWindow()
+			return sess.failWindowExit(rerr)
+		}
+		if len(conflicts) == 0 {
+			// 阶段5 受害者键连续覆盖：文件互斥（目标+受害者）在软删之前整体取得——
+			// 受害者预读派生锁键，软删经持锁原语衔接（原形态「软删自取锁→释放→再取
+			// 受害者键」存在软删后~取锁前的空窗，他方可插入同路径复原/置换）。文件锁
+			// 获取失败时重验可判定失败（此刻仍零资源库变更）
+			if err := sess.acquireWindowFileLocks(); err != nil {
+				sess.exitCommitWindow()
+				if sess.runCtx().Err() != nil {
+					sess.windowExit = comboInterrupted
+					return false
+				}
+				return sess.failWindowExit(err)
+			}
+			// 阶段6补验专用等锁屏障（K「等待及控制」定点取证，修订 R2，仅
+			// LIBSQ_TEST_LOCK_BARRIER 设置时生效）：完整锁集合（作品锁+文件锁）已在持、
+			// 零 SQLite 写连接（重验读取已收束、提交序列未开事务）、非用户确认路径
+			// （conflicts==0 分支）——屏障文件出现前保持持锁等待，使同作品任务稳定处于
+			// 「已登记等锁+已释放执行槽位」（提交等待语义）供驱动发送暂停并取证；未设置
+			// 环境变量时本行零行为差异
+			waitLockBarrierForCommitWindowTest(sess.taskId)
+			return true
+		}
+		// 新增未授权冲突：释放锁（图点 ✚2 前置）并经既有确认机制展示当前新增冲突——
+		// 确认等待期间其他任务可推进（WaitReplaceConfirm 内释放槽位）
+		sess.exitCommitWindow()
+		span := probe.Start(commitWindowProbe, map[string]any{
+			"task_id": sess.taskId, "conflict_works": len(conflicts),
+		})
+		decision, canceled := sess.handle.WaitReplaceConfirm(conflicts)
+		if span != nil {
+			span.End(map[string]any{"canceled": canceled, "skip": decision == taskManager.ReplaceDecisionSkip})
+		}
+		if canceled {
+			sess.windowExit = comboInterrupted
+			return false
+		}
+		if decision == taskManager.ReplaceDecisionSkip {
+			// 二次确认跳过（图点 ✚3）：清理本任务暂存并核对、回执行前状态、释放槽位、
+			// 取消该次执行（Skip 内完成）——资源/挂载/备份零变更
+			sess.skipAfterWindowConfirm()
+			sess.windowExit = comboFinished
+			return false
+		}
+		// 替换答复：授权已并入记忆（WaitReplaceConfirm 并集只增不减），重新取锁再次重验
+	}
+}
+
+// failWindowExit 提交窗重验可判定失败收口（零资源库变更——软删尚未发生）：失败终态 +
+// 同步回滚登记（此刻为空，复活为无操作），返回 false 交 commitAndFinish 提前返回
+func (sess *execSession) failWindowExit(err error) bool {
+	logger.Log.Errorf("[Download] 任务 %d 提交窗重验失败: %v", sess.taskId, err)
+	sess.windowExit = sess.comboFail(fmt.Sprintf("提交资源失败: %v", err))
+	return false
+}
+
+// exitCommitWindow 释放提交窗互斥（先文件后作品；幂等——未持有即跳过）。失败补偿在
+// comboFail 内同步完成后才走到本释放（补偿全程在窗内）
+func (sess *execSession) exitCommitWindow() {
+	if sess.commitFileGuard != nil {
+		sess.commitFileGuard.Release()
+		sess.commitFileGuard = nil
+	}
+	if sess.commitWorkGuard != nil {
+		sess.commitWorkGuard.Release()
+		sess.commitWorkGuard = nil
+	}
+}
+
+// acquireWindowLock 取得作品互斥（一把键）：生产句柄走提交窗等待（冲突时登记等待资格、
+// 释放槽位转「等待中」、事件驱动唤醒）；测试柄等未实现 CommitWindowWaiter 的句柄回退
+// 直连互斥的阻塞获取（runCtx 可取消——锁等待期间不持数据库连接）。空键集返回 nil 凭据
+// （无稳定锁身份，无作品维度竞争面）
+func (sess *execSession) acquireWindowLock(workKey string) (CommitLockGuard, error) {
+	if workKey == "" {
+		return nil, nil
+	}
+	if w, ok := sess.handle.(taskManager.CommitWindowWaiter); ok {
+		return w.WaitCommitWindow([]string{workKey})
+	}
+	guard, err := sess.deps.CommitLocks.Acquire(sess.runCtx(), workKey)
+	if err != nil {
+		return nil, err
+	}
+	return guard, nil
+}
+
+// commitWorkKey 作品复合锁键（阶段1手记 §2：复合键为权威身份，WorkLockKey）；复合键缺失
+// 或站点键解析失败返回空串（无作品锁——阶段1手记 §2.4 无稳定身份不进入替换链）
+func (sess *execSession) commitWorkKey() string {
+	if !sess.workTask.SiteID.Valid || !sess.workTask.SiteWorkID.Valid || sess.workTask.SiteWorkID.String == "" {
+		return ""
+	}
+	siteKey, ok := sess.resolveSiteKey(sess.runCtx(), sess.workTask.SiteID.Int64)
+	if !ok {
+		return ""
+	}
+	return resourceMutation.WorkLockKey(siteKey, sess.workTask.SiteWorkID.String)
+}
+
+// revalidateCommitWindow 锁内重验（§4.2）：重新读取作品活性（查重命中分类内含活行集合）、
+// 角色交集与待恢复操作，依据实际现状确定旧文件受害者清单（软删链锁内自读）。返回需确认
+// 的新增未授权冲突（空=允许提交）；workGone=替换目标作品已删除（受控失败，不以已删 ID
+// 继续挂载）；错误为可判定失败（查重/待恢复查询错误不得误当无冲突继续覆写）
+func (sess *execSession) revalidateCommitWindow() (conflicts []taskManager.ConflictInfo, workGone bool, err error) {
+	if !sess.mode.storeScope.coversStores() || sess.deps.DuplicateChecker == nil ||
+		!sess.workTask.SiteID.Valid || !sess.workTask.SiteWorkID.Valid || sess.workTask.SiteWorkID.String == "" {
+		// 无资源板块/无查重能力/无复合键：无冲突可判定面（复合键缺失本就不进入替换链，
+		// 阶段1手记 §2.4）
+		return nil, false, nil
+	}
+	siteKey, err := sess.resolveSiteKeyStrict()
+	if err != nil {
+		return nil, false, err
+	}
+	// 待恢复操作重验（自决：失败恢复尚未完成的身份暂缓后续修改——按目标文件路径命中）
+	if sess.deps.PendingMutationReader != nil {
+		pending, perr := sess.deps.PendingMutationReader.HasPendingMutationForPaths(sess.runCtx(), sess.commitTargetRelPaths())
+		if perr != nil {
+			return nil, false, fmt.Errorf("查询未收口操作记录失败: %w", perr)
+		}
+		if pending {
+			return nil, false, fmt.Errorf("同身份存在未收口的失败恢复操作，暂缓本次修改（待恢复完成后重试）")
+		}
+	}
+	results, err := sess.deps.DuplicateChecker.Check(sess.runCtx(), []duplicate.DuplicateCheckItem{{
+		SiteKey: siteKey, SiteWorkID: sess.workTask.SiteWorkID.String, Roles: sess.mode.storeScope.roles,
+	}})
+	if err != nil || len(results) != 1 {
+		// 查重查询错误可判定失败（§4.2：不能误当无冲突并继续覆写）
+		if err == nil {
+			err = fmt.Errorf("查重结果缺失(%d)", len(results))
+		}
+		return nil, false, fmt.Errorf("提交窗查重失败: %w", err)
+	}
+	res := results[0]
+	switch res.Class {
+	case duplicate.DuplicateMiss:
+		// 作品不存在：替换目标已删除（等待/确认期间被删）——受控中断，不以已删 ID 挂载；
+		// 全新执行（isReplace=false）的未命中是正常形态
+		return nil, sess.isReplace, nil
+	case duplicate.DuplicateHitNoConflict:
+		return nil, false, nil
+	case duplicate.DuplicateHitConflict:
+		// 授权核对（§4.2）：只对未授权的新增冲突确认；已授权板块的代次变化沿用原授权
+		conflicts = []taskManager.ConflictInfo{{
+			WorkID:        res.WorkID,
+			WorkName:      res.WorkName,
+			ConflictRoles: res.ConflictRoles,
+		}}
+		return sess.handle.ConfirmMemo().UnauthorizedConflicts(conflicts), false, nil
+	default:
+		return nil, false, fmt.Errorf("查重分类不可判定(%d)", res.Class)
+	}
+}
+
+// resolveSiteKeyStrict 站点键严格解析（提交窗重验用）：站点行查询失败可判定失败（区别于
+// 下载前查重的未命中降级——重验错误不得吞成无冲突）
+func (sess *execSession) resolveSiteKeyStrict() (string, error) {
+	if sess.deps.SiteKeyResolver == nil {
+		return "", fmt.Errorf("站点键解析能力未注入")
+	}
+	sites, err := sess.deps.SiteKeyResolver.ListByIds(sess.runCtx(), []int64{sess.workTask.SiteID.Int64})
+	if err != nil {
+		return "", fmt.Errorf("查询站点行失败: %w", err)
+	}
+	if len(sites) == 0 || sites[0].SiteKey == "" {
+		return "", fmt.Errorf("站点行缺失(siteId=%d)，无法核验作品身份", sess.workTask.SiteID.Int64)
+	}
+	return sites[0].SiteKey, nil
+}
+
+// commitTargetRelPaths 提交窗目标文件路径集（流最终落盘路径，relPath 域正斜杠；
+// 待恢复操作重验的命中面）
+func (sess *execSession) commitTargetRelPaths() []string {
+	paths := make([]string, 0, len(sess.streams))
+	for _, s := range sess.streams {
+		paths = append(paths, s.finalRel)
+	}
+	return paths
+}
+
+// skipAfterWindowConfirm 二次确认跳过收口（决策3，图点 ✚3）：持锁阶段尚无资源库变更；
+// 清理本任务暂存目录并核对结果（staging.RemoveScope 锚点，staging.go:82——下载经暂存基建
+// 接口取路径后同址回收），回执行前状态（首次通常 Created）、释放执行槽位、取消该次执行
+// （Skip 上报内完成）。清理失败可诊断并留可重试记录：暂存作用域留存即重试清理记录，
+// 下一次执行必须丢弃该批暂存（全新写入器逐轨截断覆盖 + 提交点整目录回收），重新查重重下
+func (sess *execSession) skipAfterWindowConfirm() {
+	sess.closeStreamWriters()
+	workDir := sess.deps.WorkDirProvider.GetWorkDir()
+	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
+	if err := os.RemoveAll(stagingDir); err != nil {
+		logger.Log.Errorf("[Download] 任务 %d 二次跳过清理暂存失败（暂存保留可重试，下次执行整批丢弃重下）: dir=%s err=%v",
+			sess.taskId, stagingDir, err)
+	} else if _, statErr := os.Stat(stagingDir); !os.IsNotExist(statErr) {
+		logger.Log.Errorf("[Download] 任务 %d 二次跳过清理核对失败：暂存目录仍存在 dir=%s", sess.taskId, stagingDir)
+	}
+	sess.handle.Skip("")
 }
 
 // commitStaged 提交点序列：替换软删（首步，腾空落位目标并登记回滚清单）→ 登记入库意图
@@ -203,7 +462,8 @@ func (sess *execSession) commitStaged() error {
 	workDir := sess.deps.WorkDirProvider.GetWorkDir()
 
 	// 替换场景首步：软删所选板块对应的旧 store（下载窗口零 DB 副作用的坍缩落点——
-	// 软删延后至此，全部暂存写满、提交开始才触碰旧 store）
+	// 软删延后至此，全部暂存写满、提交开始才触碰旧 store）。受害者文件互斥已在窗口
+	// 入口整体取得（阶段5 连续覆盖），软删经持锁原语衔接不再重复取锁
 	if sess.isReplace && sess.mode.storeScope.coversStores() {
 		if err := sess.softDeleteReplacedStores(); err != nil {
 			return err
@@ -211,6 +471,19 @@ func (sess *execSession) commitStaged() error {
 	}
 
 	// 登记入库意图：崩溃后据此收口（文件已落位而行未建时按声明退回/丢弃）
+	// 跨作品同路径占用识别（计划 §4.2）：替换场景受害者已软删、新建场景确认环保证同键
+	// 无活行——此刻目标路径上任何活行都不属于本操作（相同路径不同作品的真实占用），
+	// 按越权覆盖拒绝（持久层同路径活行复用会把他方行改写并越权挂载），保留现场交既有
+	// 冲突处理。文件互斥在持（窗内检查无 TOCTOU）
+	for _, s := range sess.streams {
+		holder, herr := sess.deps.StoreIngestor.GetByFilePath(context.Background(), s.finalRel)
+		if herr != nil {
+			return fmt.Errorf("提交窗目标占用核查失败(%s): %w", s.finalRel, herr)
+		}
+		if holder != nil {
+			return fmt.Errorf("目标路径 %s 已被其他资源活行(storeId=%d)占用（跨作品同路径越权），拒绝覆盖", s.finalRel, holder.GetID())
+		}
+	}
 	items := make([]persistentStore.IngestItem, 0, len(sess.streams))
 	for _, s := range sess.streams {
 		s.closeWriter() // 防御：Windows 句柄未关会令 rename 失败（正常路径 finalize 已关）
@@ -285,6 +558,47 @@ func (s *streamController) ingestAbortAction() entity.IngestAbortAction {
 		return entity.AbortActionReturnToStaging
 	}
 	return entity.AbortActionDiscard
+}
+
+// acquireWindowFileLocks 提交窗文件互斥（阶段4 K 建面，阶段5 前移）：目标路径（流最终
+// 落盘路径）+ 受害者路径（替换软删受害者预读，撤回复活目标与软删保护对象）经
+// resourceMutation.FileLockKey 规范化构造后整体获取（NormalizeKeys 排序去重防死锁）。
+// 在重验通过之后、软删之前取得——受害者文件互斥连续覆盖「预读→软删→落位→建行→撤回
+// 复活」全窗口，消除软删链自取自放造成的空窗。受害者预读与锁获取用 runCtx（可取消；
+// 取消按中断收口——此刻仍零资源库变更）；提交窗未启用（CommitLocks 未装配）时为无操作
+func (sess *execSession) acquireWindowFileLocks() error {
+	if sess.deps.CommitLocks == nil {
+		return nil
+	}
+	workDir := sess.deps.WorkDirProvider.GetWorkDir()
+	keys := make([]string, 0, len(sess.streams)+8)
+	for _, s := range sess.streams {
+		keys = append(keys, resourceMutation.FileLockKey(workDir, s.finalRel))
+	}
+	sess.commitVictimPaths = nil
+	if sess.isReplace && sess.mode.storeScope.coversStores() && sess.deps.ReplaceStoreOps != nil {
+		victims, verr := sess.deps.ReplaceStoreOps.PlanReplaceVictims(sess.runCtx(), sess.workId, sess.replaceSoftDeleteRoles())
+		if verr != nil {
+			return fmt.Errorf("提交窗受害者预读失败: %w", verr)
+		}
+		// 受害者文件路径记录（软删衔接的锁凭据 + 撤回复活目标）
+		for _, v := range victims {
+			if v.FilePath == "" {
+				continue
+			}
+			sess.commitVictimPaths = append(sess.commitVictimPaths, v.FilePath)
+			keys = append(keys, resourceMutation.FileLockKey(workDir, v.FilePath))
+		}
+	}
+	if len(resourceMutation.NormalizeKeys(keys)) == 0 {
+		return nil
+	}
+	guard, err := sess.deps.CommitLocks.Acquire(sess.runCtx(), keys...)
+	if err != nil {
+		return fmt.Errorf("提交窗文件互斥获取失败: %w", err)
+	}
+	sess.commitFileGuard = guard
+	return nil
 }
 
 // stagingRelPath 暂存文件的 workDir 相对路径（relPath 域，正斜杠）：暂存绝对路径由

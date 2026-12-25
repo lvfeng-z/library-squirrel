@@ -95,6 +95,9 @@ type StoreIngestor interface {
 	// AbortIngest 按各行登记时声明的处置撤回（退回暂存/丢弃文件）并删登记行，幂等；未落位的
 	// 登记行仅收口登记
 	AbortIngest(ctx context.Context, intentIds []int64) error
+	// GetByFilePath 按最终落位路径查活行记录（nil=无活行占用）——提交窗的跨作品同路径
+	// 占用识别面（计划 §4.2：相同路径不同作品按真实占用拒绝越权覆盖）
+	GetByFilePath(ctx context.Context, filePath string) (*entity.PersistentStore, error)
 }
 
 // WorkLocator 续传会话定位任务所属作品（由 work.Service 实现）：暂存模式下暂停任务零 DB
@@ -125,6 +128,32 @@ type ResourceStoreWriter interface {
 // Transactor 事务执行器接口
 type Transactor interface {
 	ExecInTransaction(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+// CommitLockGuard 提交窗互斥持有凭据（Release 幂等）
+type CommitLockGuard interface {
+	Release()
+}
+
+// CommitLocks 提交窗资源变更互斥（阶段4 K，决策6/计划 §3.2）：进程内共享单例（app.go
+// 装配，与 backup/persistentStore 软删链同一实例）的窄消费面。接口由本模块定义、装配层
+// 适配注入。锁等待期间不持数据库连接（database.md 事务连接约束）
+type CommitLocks interface {
+	// TryAcquire 非阻塞尝试取得键集完整互斥（键集经 resourceMutation.FileLockKey/
+	// WorkLockKey 构造、NormalizeKeys 规范化排序去重）；成功返回凭据，失败返回 nil
+	TryAcquire(keys ...string) (CommitLockGuard, bool)
+	// Acquire 阻塞取得键集完整互斥（提交序列内的文件锁阶段用 Background——提交开始后
+	// 不随暂停/停止中断）；ctx 取消返回错误
+	Acquire(ctx context.Context, keys ...string) (CommitLockGuard, error)
+}
+
+// PendingMutationReader 未收口资源变更操作记录查询（阶段4 §4.2「待恢复操作」重验——自决
+// 项「失败恢复尚未完成的资源暂缓后续修改」）。接口由本模块定义、装配层适配
+// resourceMutation journal 注入
+type PendingMutationReader interface {
+	// HasPendingMutationForPaths 查询是否有未收口操作记录声明拥有给定 relPath 集中的路径
+	// （受害者文件路径交 intersect 即命中）；真实查询错误传播（不误判为无）
+	HasPendingMutationForPaths(ctx context.Context, relPaths []string) (bool, error)
 }
 
 // TaskCoreReader 任务核心控制行查询（由 task 模块仓储实现，装配层注入）：
@@ -161,4 +190,9 @@ type Deps struct {
 	Transactor          Transactor                 // 事务执行
 	TaskCoreReader      TaskCoreReader             // 任务核心行查询（中断通知组装 TaskResParam）
 	StagingPaths        StagingPaths               // 暂存目录派生与暂存文件命名（task 基建适配）
+	// CommitLocks 提交窗资源变更互斥（阶段4 K；nil=未装配，提交窗保护退化跳过——仅限
+	// 测试与独立使用，生产装配必须注入）
+	CommitLocks CommitLocks
+	// PendingMutationReader 未收口操作记录查询（阶段4 提交窗重验；nil=跳过该项重验）
+	PendingMutationReader PendingMutationReader
 }

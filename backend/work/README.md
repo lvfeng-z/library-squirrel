@@ -35,6 +35,7 @@
 - **物理删除内部**：`DeleteWorkAndSurroundingData`（首步清 work_set.cover_work_id 指向本作品的封面引用——外键删除防线前置，经 CoverReferenceClearer 由 workSet 仓储实现、覆盖含软删集行 + 级联删从属行 + store 记录行 + work 行）为内部方法，供 recycleBin 彻底删除链调用；对已删行操作须走 `DeleteUnscoped`（GORM 软删 scope 会挡住普通 Delete）。store 记录行在事务内经 `StoreDeleter.DeleteUnscopedByIds` 批量物理删——purge 目标行全为软删行，`HardDelete` 的 GetById 受软删 scope 保护会静默跳过（NotFound 提前返回），早期版本事务后走 HardDelete 曾致每次 Purge 遗留离链孤儿行；原路径文件已移 backup/，文件清理由调用方按行内 backup_id 承担。
 - **WorkRestorer**：work 实现 recycleBin 的 WorkRestorer 接口（`SoftDeleteWork` / `GetDeletedWork` / `RestoreDeletedWork` / `ListRevivableWorkStores` / `ListDeletedBefore` / `DeleteWorkAndSurroundingData` / `GetBySiteAndSiteWorkID`），回收站复原/彻底删除/TTL 的原子能力提供方。
 - **复活集=同键最新死代**：`RestoreWorkStores`/`ListRevivableWorkStores`（内部 `deriveRevivableStores`）按挂载键 (resource_id, store_type, store_seq) 取最新死代（argmax deleted_at）——关联保留形态下同键多代（替换/merge 残留）无差别复活会令双活行同 file_path 撞部分唯一索引、备份文件还原互相覆盖；作品软删链最后处置的一代即删除时活代，更早代保持死态归回收站文件条目。`ListWorkStoresIncludeDeleted`（全量含删）保留给彻底删除链的备份收集。
+- **软删除资源互斥（联合治理方案阶段5）**：`SoftDeleteWork` 在受害者预读之后取得 作品复合键（`WorkLockKeyOf`，resourceMutation.WorkLockKey）+ 受害者文件键 的整体互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationLocks`/`SetWorkDirGetter` 装配），锁内重读派生后经持锁原语（`StoreLockedDeleter.DeleteWithBackupSourceLocked`，persistentStore 实现）软删并覆盖到 work 软删事务完成——与下载/导入提交窗、回收站、合并对同一作品/路径的变更依次执行。互斥未装配（nil）退化无互斥链（仅限测试）；回收站覆盖转移在外层锁内软删占位作品走 `SoftDeleteWorkSourceLocked` 凭据传递。
 
 ## 依赖关系
 

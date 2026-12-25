@@ -148,6 +148,53 @@ func (r *PersistentStoreRepository) SoftDeleteWithBackup(ctx context.Context, id
 		}).Error
 }
 
+// SoftDeleteWithBackupRows 软删并写备份引用，返回受影响行数（CAS 行数核验，计划 §5.1
+// 「软删更新检查受影响行数」）：0 = 行已被其他操作软删（或物理清除）——调用方按操作
+// 所有权判定归属，不得把他人完成的资源行纳入自己的回滚清单。dbFromCtx 模式可入事务
+func (r *PersistentStoreRepository) SoftDeleteWithBackupRows(ctx context.Context, id int64, backupId int64) (int64, error) {
+	backupRef := any(backupId)
+	if backupId <= 0 {
+		backupRef = nil
+	}
+	result := r.dbFromCtx(ctx).WithContext(ctx).
+		Unscoped().
+		Model(new(domain.PersistentStore)).
+		Where("id = ? AND deleted_at = 0", id).
+		Updates(map[string]any{
+			"deleted_at": util.GetCurrentTimestamp(),
+			"backup_id":  backupRef,
+		})
+	return result.RowsAffected, result.Error
+}
+
+// SoftDeleteAliveRowWithBackup 软删活行并写备份引用（启动恢复自动收口专用，路径守卫）：
+// 行活（deleted_at=0）且行内路径与操作记录受害路径一致才写——守卫把「核验→更新」窗口内
+// 的换代/路径漂移一并拒绝（计划 §6.2「数据库唯一索引和文件存在检查均不能独立证明归属」
+// 的收口侧防线）。返回受影响行数（0=守卫未命中，调用方保全待决）。dbFromCtx 模式可入事务
+func (r *PersistentStoreRepository) SoftDeleteAliveRowWithBackup(ctx context.Context, id int64, filePath string, backupId int64) (int64, error) {
+	result := r.dbFromCtx(ctx).WithContext(ctx).
+		Unscoped().
+		Model(new(domain.PersistentStore)).
+		Where("id = ? AND deleted_at = 0 AND file_path = ?", id, filePath).
+		Updates(map[string]any{
+			"deleted_at": util.GetCurrentTimestamp(),
+			"backup_id":  backupId,
+		})
+	return result.RowsAffected, result.Error
+}
+
+// LinkBackupToDeletedRow 已删行补写备份引用（启动恢复「完成已能确认的软删」）：守卫式
+// 单条 UPDATE——行存在且已删、行内引用为空、行内路径与操作记录受害路径一致才写；
+// 返回是否写入（0 行=守卫未命中，调用方保全待决）。dbFromCtx 模式可入事务
+func (r *PersistentStoreRepository) LinkBackupToDeletedRow(ctx context.Context, id int64, filePath string, backupId int64) (bool, error) {
+	result := r.dbFromCtx(ctx).WithContext(ctx).
+		Unscoped().
+		Model(new(domain.PersistentStore)).
+		Where("id = ? AND deleted_at > 0 AND backup_id IS NULL AND file_path = ?", id, filePath).
+		Update("backup_id", backupId)
+	return result.RowsAffected > 0, result.Error
+}
+
 // NormalizeFilePaths 将 file_path 中的反斜杠统一为正斜杠（符合存储规范）
 // 幂等：无反斜杠时无操作。返回受影响行数
 func (r *PersistentStoreRepository) NormalizeFilePaths(ctx context.Context) (int64, error) {

@@ -3,6 +3,7 @@ package persistentStore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	domain "github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/database"
 	"github.com/library-squirrel/backend/migration"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 
 	"go.uber.org/zap"
@@ -442,4 +444,87 @@ func TestIngestEntriesShortCircuitOnUnconfiguredWorkDir(t *testing.T) {
 	assertRefused("PrepareIngest", err)
 	assertRefused("PlaceIngest", s.PlaceIngest(ctx, []int64{1}))
 	assertRefused("AbortIngest", s.AbortIngest(ctx, []int64{1}))
+}
+
+// TestRecoverIngestSkipsJournalsClaimedByMutationRecords 恢复过滤（计划 §6.3：通用恢复不得
+// 先撤回已有业务关联登记）：被未收口业务操作记录关联的登记行跳过收口（登记行与文件保全），
+// 未关联行照常收口；记录查询失败时整体跳过保全在途操作
+func TestRecoverIngestSkipsJournalsClaimedByMutationRecords(t *testing.T) {
+	svc, workDir, db := newIngestTxTestService(t)
+	ctx := context.Background()
+	// 注入操作记录能力（生产装配同构：同库根闭包）
+	journalRepo := resourceMutation.NewJournalRepository(db)
+	journalSvc := resourceMutation.NewJournalService(journalRepo, func() string { return workDir })
+	svc.mutationJournal = journalSvc
+
+	insertJournal(t, svc, "store/work/linked.mp4", "staging/download/linked", workDir, domain.AbortActionDiscard)
+	insertJournal(t, svc, "store/work/free.mp4", "staging/download/free", workDir, domain.AbortActionDiscard)
+	linked := journalByFilePath(t, svc, "store/work/linked.mp4")
+	if linked == nil {
+		t.Fatalf("播种关联登记行失败")
+	}
+	// 构造未收口操作记录关联 linked 登记行
+	rec := domain.NewResourceMutationJournal()
+	rec.OpID = "op-link-ingest"
+	rec.Kind = string(domain.KindStoreSoftDelete)
+	rec.Workdir = workDir
+	rec.VictimStoreIds = `[]`
+	rec.VictimFilePaths = `[]`
+	rec.IntentIds = mustJSONIDs([]int64{linked.GetID()})
+	rec.Stage = string(domain.StageMutationPlaced)
+	if err := journalRepo.Create(ctx, rec); err != nil {
+		t.Fatalf("插入操作记录失败: %v", err)
+	}
+	// 两登记行文件均已落位（discard 处置收口会删文件——关联行应保全）
+	writeFileAt(t, workDir, "store/work/linked.mp4", "in-flight")
+	writeFileAt(t, workDir, "store/work/free.mp4", "stale")
+
+	n, err := svc.RecoverIngest(ctx)
+	if err != nil {
+		t.Fatalf("恢复执行失败: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("仅未关联行应收口: n=%d", n)
+	}
+	if journalByFilePath(t, svc, "store/work/linked.mp4") == nil {
+		t.Fatalf("被关联登记行应保留待其操作收口")
+	}
+	if journalByFilePath(t, svc, "store/work/free.mp4") != nil {
+		t.Fatalf("未关联登记行应收口删除")
+	}
+	assertFileContent(t, workDir, "store/work/linked.mp4", "in-flight")
+	assertFileGone(t, workDir, "store/work/free.mp4")
+
+	// 记录查询失败：整体跳过收口（保全优先）
+	svc.mutationJournal = failingIntentJournal{}
+	if _, err := svc.RecoverIngest(ctx); err == nil {
+		t.Fatalf("关联查询失败应整体跳过并返回错误")
+	}
+	if journalByFilePath(t, svc, "store/work/linked.mp4") == nil {
+		t.Fatalf("查询失败轮次登记行必须保全")
+	}
+}
+
+// mustJSONIDs 序列化 JSON ID 数组（测试播种用）
+func mustJSONIDs(ids []int64) string {
+	data, err := json.Marshal(ids)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
+// failingIntentJournal 关联查询恒失败的替身（保全优先路径验证）
+type failingIntentJournal struct{}
+
+func (failingIntentJournal) BeginStoreSoftDelete(ctx context.Context, opID string, workdir string, storeID int64, filePath string) error {
+	return nil
+}
+
+func (failingIntentJournal) AdvanceStoreSoftDelete(ctx context.Context, opID string, stage domain.ResourceMutationStage, failReason string, confirmBackupID int64, committedAt int64) error {
+	return nil
+}
+
+func (failingIntentJournal) ListPendingIngestIntentIds(ctx context.Context) ([]int64, error) {
+	return nil, errors.New("模拟操作记录查询失败")
 }

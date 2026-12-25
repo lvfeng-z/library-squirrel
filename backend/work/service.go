@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	querypkg "github.com/library-squirrel/backend/base/query"
 	"github.com/library-squirrel/backend/database"
 	pkgerr "github.com/library-squirrel/backend/error"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/util"
 	sdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
@@ -343,6 +345,23 @@ type WorkLockChecker interface {
 	IsLocked(ctx context.Context, workID int64) bool
 }
 
+// WorkMutationLocks 资源变更共享互斥（阶段5 接线，resourceMutation.Mutex 实现，经
+// SetMutationLocks 注入；SERVICE_DEPENDENCY_VIA_INTERFACE）。软删除在受害者预读之后、
+// 文件移入 backup 之前取得 作品复合键+受害者文件键 的整体互斥（多键规范化排序获取，
+// 与下载提交窗/回收站/合并同一单例——同一作品的变更依次执行）。nil=未装配退化无互斥
+// （仅限测试与独立使用，生产装配必须注入）
+type WorkMutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// StoreLockedDeleter 持锁软删原语（persistentStore.Service 实现，SetStoreLockedDeleter
+// 注入）：互斥范围内的软删凭据传递入口——共享互斥不可重入，自取锁原语在持锁上下文重复
+// 取同键锁会自我等待
+type StoreLockedDeleter interface {
+	// DeleteWithBackupSourceLocked 调用方已持有源文件互斥的软删闭环
+	DeleteWithBackupSourceLocked(ctx context.Context, id int64, lockedRelPath string) (int64, error)
+}
+
 // Repository 作品仓储接口（由 service 定义需要的数据库操作方法）
 type Repository interface {
 	// Create 新建
@@ -437,6 +456,14 @@ type Service struct {
 	// 逻辑删除（SoftDeleteWork）所需配置
 	runningTaskStopper RunningTaskStopper // 可选，nil 时跳过任务停止
 	workLock           WorkLockChecker    // 软删除前置作品锁守卫（作品被分享拉取持有时拒绝）
+	// mutationLocks 资源变更共享互斥（阶段5，SetMutationLocks 注入）：软删除在受害者预读
+	// 之后取得 作品复合键+受害者文件键 的整体互斥。nil 退化无互斥（仅限测试）
+	mutationLocks WorkMutationLocks
+	// lockedStoreDeleter 持锁软删原语（阶段5，SetStoreLockedDeleter 注入）：互斥范围内
+	// 软删的凭据传递面。未注入时持锁入口显式报装配错误
+	lockedStoreDeleter StoreLockedDeleter
+	// workDirGetter 库根读取器（阶段5，SetWorkDirGetter 注入）：受害者文件互斥键基准
+	workDirGetter func() string
 
 	// 彻底删除（DeleteWorkAndSurroundingData）级联清理接口
 	resourceStoreHardDeleter ResourceStoreHardDeleter
@@ -665,7 +692,109 @@ func (s *Service) DeleteWorkAndSurroundingData(ctx context.Context, id int64) er
 // 从属行（resource/resource_store/re_work_*）原地保留——复原仅需文件还原 + 清标志。
 // 资源文件移动在事务外（文件 IO 不可回滚）；事务失败中间态为文件暂离原位但备份记录含 work_id 归属，
 // 作品仍为活行，可经再次删除（复用既有备份）或彻底删除清理，不产生无主文件。
+// 阶段5 交叉入口保护：互斥已装配时，软删在 作品复合键+受害者文件键 的整体互斥内执行
+// （锁内重读受害者派生、经持锁原语软删、覆盖到 work 软删事务完成）——与下载/导入提交窗、
+// 回收站复原置换、合并 overwrite 对同一作品/路径的变更依次执行。上层入口已持有互斥时
+// （回收站覆盖转移）改走 SoftDeleteWorkSourceLocked
 func (s *Service) SoftDeleteWork(ctx context.Context, workId int64) error {
+	return s.softDeleteWorkScoped(ctx, workId, nil)
+}
+
+// SoftDeleteWorkSourceLocked 调用方已持有 作品复合键+受害者文件互斥 的软删除（锁凭据
+// 显式传递——锁不可重入，回收站复原覆盖转移在外层锁内软删占位作品）。lockedFilePaths
+// 为调用方持有锁的受害者相对路径集；派生受害者路径不在集合内即显式失败（锁范围漂移）
+func (s *Service) SoftDeleteWorkSourceLocked(ctx context.Context, workId int64, lockedFilePaths []string) error {
+	return s.softDeleteWorkScoped(ctx, workId, lockedFilePaths)
+}
+
+// WorkLockKeyOf 作品复合锁键解析（阶段5 键派生单一源）：workId → 站点复合键
+// resourceMutation.WorkLockKey(siteKey, siteWorkID)。活行优先，已删行（回收站条目）同解析；
+// 复合键缺失或站点行查不到返回空串（无作品维度互斥面，文件键仍承载保护）——与下载提交窗
+// 「无稳定身份不进入替换链」的语义一致。真实查询错误传播
+func (s *Service) WorkLockKeyOf(ctx context.Context, workId int64) (string, error) {
+	w, err := s.repo.GetById(ctx, workId)
+	if err != nil {
+		return "", err
+	}
+	if w == nil {
+		w, err = s.repo.GetDeletedById(ctx, workId)
+		if err != nil {
+			return "", err
+		}
+	}
+	if w == nil || !w.SiteID.Valid || !w.SiteWorkID.Valid || w.SiteWorkID.String == "" {
+		return "", nil
+	}
+	site, err := s.siteReader.GetById(ctx, w.SiteID.Int64)
+	if err != nil {
+		return "", nil
+	}
+	if site == nil || site.SiteKey == "" {
+		return "", nil
+	}
+	return resourceMutation.WorkLockKey(site.SiteKey, w.SiteWorkID.String), nil
+}
+
+// SetMutationLocks 注入资源变更共享互斥（app.go 装配调用；setter 形态与既有构造签名兼容）。
+// nil 退化无互斥，仅限测试与独立使用
+func (s *Service) SetMutationLocks(l WorkMutationLocks) {
+	s.mutationLocks = l
+}
+
+// SetStoreLockedDeleter 注入持锁软删原语（app.go 装配调用）。nil 时持锁入口报装配错误
+func (s *Service) SetStoreLockedDeleter(d StoreLockedDeleter) {
+	s.lockedStoreDeleter = d
+}
+
+// SetWorkDirGetter 注入库根读取器（app.go 装配调用）：受害者文件互斥键以库根为基准。
+// nil 时互斥面退化（生产装配必须注入）
+func (s *Service) SetWorkDirGetter(getter func() string) {
+	s.workDirGetter = getter
+}
+
+// workDirOf 当前库根（互斥键派生）
+func (s *Service) workDirOf() string {
+	if s.workDirGetter == nil {
+		return ""
+	}
+	return s.workDirGetter()
+}
+
+// liveWorkStoreRows 收集作品的活行 store 记录（软删过滤）：作品 → 资源 → 关联 → 含删行
+// 查询 → 活行筛选。受害者预读（互斥键派生面）与软删分派共用同一派生
+func (s *Service) liveWorkStoreRows(ctx context.Context, workId int64) ([]*entity2.PersistentStore, error) {
+	resources, err := s.resourceDeleter.ListByWorkId(ctx, workId)
+	if err != nil {
+		return nil, fmt.Errorf("查询作品资源失败: %w", err)
+	}
+	resourceIds := make([]int64, 0, len(resources))
+	for _, res := range resources {
+		resourceIds = append(resourceIds, res.GetID())
+	}
+	rsStoreMap, _ := s.resourceStoreBatchReader.ListStoresByResourceIds(ctx, resourceIds)
+	storeIds := make([]int64, 0)
+	for _, rsList := range rsStoreMap {
+		for _, rsRow := range rsList {
+			if rsRow.StoreID > 0 {
+				storeIds = append(storeIds, rsRow.StoreID)
+			}
+		}
+	}
+	if len(storeIds) == 0 {
+		return nil, nil
+	}
+	rows := s.storeDeleter.ListByIdsIncludeDeleted(ctx, storeIds)
+	live := make([]*entity2.PersistentStore, 0, len(rows))
+	for _, row := range rows {
+		if row.DeletedAt == 0 {
+			live = append(live, row)
+		}
+	}
+	return live, nil
+}
+
+// softDeleteWorkScoped 软删除主体（lockedFilePaths 非 nil = 调用方已持有互斥的凭据传递形态）
+func (s *Service) softDeleteWorkScoped(ctx context.Context, workId int64, lockedFilePaths []string) error {
 	// 1. 校验 work 存在（软删过滤下仅命中活行）
 	work, err := s.repo.GetById(ctx, workId)
 	if err != nil {
@@ -682,22 +811,68 @@ func (s *Service) SoftDeleteWork(ctx context.Context, workId int64) error {
 		return shareLock.ErrWorkLocked
 	}
 
-	// 2. [事务外] 资源文件移入 backup（从 resource_store 收集 store，不读旧列）
-	resources, err := s.resourceDeleter.ListByWorkId(ctx, workId)
-	if err != nil {
-		return fmt.Errorf("查询作品资源失败: %w", err)
-	}
-	resourceIds := make([]int64, 0, len(resources))
-	for _, res := range resources {
-		resourceIds = append(resourceIds, res.GetID())
-	}
-	rsStoreMap, _ := s.resourceStoreBatchReader.ListStoresByResourceIds(ctx, resourceIds)
-	for _, rsList := range rsStoreMap {
-		for _, rsRow := range rsList {
-			if rsRow.StoreID <= 0 {
-				continue
+	// 2. [事务外] 资源文件移入 backup（受害者预读派生互斥键，锁内重读后软删——阶段5）。
+	// 互斥在位时预读受害者路径并整体获取（作品复合键+受害者文件键；锁等待期间不持数据库
+	// 连接——database.md 单写池纪律），锁内重读派生；凭据传递形态（回收站覆盖转移）跳过
+	// 自取（锁不可重入）
+	callerHeld := lockedFilePaths != nil
+	if !callerHeld && s.mutationLocks != nil {
+		rows, rerr := s.liveWorkStoreRows(ctx, workId)
+		if rerr != nil {
+			return rerr
+		}
+		keys := make([]string, 0, len(rows)+1)
+		if workKey, kerr := s.WorkLockKeyOf(ctx, workId); kerr == nil && workKey != "" {
+			keys = append(keys, workKey)
+		} else if kerr != nil {
+			return kerr
+		}
+		lockedFilePaths = make([]string, 0, len(rows))
+		for _, row := range rows {
+			if row.FilePath.Valid && row.FilePath.String != "" {
+				lockedFilePaths = append(lockedFilePaths, row.FilePath.String)
+				keys = append(keys, resourceMutation.FileLockKey(s.workDirOf(), row.FilePath.String))
 			}
-			if _, err := s.storeDeleter.DeleteWithBackup(ctx, rsRow.StoreID); err != nil {
+		}
+		if len(resourceMutation.NormalizeKeys(keys)) > 0 {
+			guard, aerr := s.mutationLocks.Acquire(ctx, keys...)
+			if aerr != nil {
+				return fmt.Errorf("软删除等待资源互斥失败: %w", aerr)
+			}
+			defer guard.Release()
+		}
+		callerHeld = true
+	}
+
+	// 软删分派：互斥在位走持锁原语（逐行路径凭据校验由原语承担）；互斥未装配（nil）退化
+	// 无保护链（自取锁原语内部同样无锁）
+	rows, err := s.liveWorkStoreRows(ctx, workId)
+	if err != nil {
+		return err
+	}
+	lockedSet := make(map[string]struct{}, len(lockedFilePaths))
+	for _, p := range lockedFilePaths {
+		lockedSet[filepath.ToSlash(p)] = struct{}{}
+	}
+	for _, row := range rows {
+		if callerHeld {
+			if s.lockedStoreDeleter == nil {
+				return fmt.Errorf("持锁软删原语未注入，无法在资源互斥范围内执行作品软删（装配缺陷）")
+			}
+			rel := ""
+			if row.FilePath.Valid {
+				rel = row.FilePath.String
+			}
+			if rel != "" {
+				if _, held := lockedSet[filepath.ToSlash(rel)]; !held {
+					return fmt.Errorf("受害者路径 %s 不在调用方锁集内（锁范围漂移），拒绝无保护软删", rel)
+				}
+			}
+			if _, err := s.lockedStoreDeleter.DeleteWithBackupSourceLocked(ctx, row.GetID(), rel); err != nil {
+				return err
+			}
+		} else {
+			if _, err := s.storeDeleter.DeleteWithBackup(ctx, row.GetID()); err != nil {
 				return err
 			}
 		}

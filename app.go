@@ -58,6 +58,7 @@ import (
 	"github.com/library-squirrel/backend/reWorkWorkSet"
 	"github.com/library-squirrel/backend/recycleBin"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/search"
 	"github.com/library-squirrel/backend/secretkey"
 	"github.com/library-squirrel/backend/settings"
@@ -155,6 +156,21 @@ type App struct {
 	// 同库跨进程独占锁（进程生命周期持有，锁随进程消亡）：取得后才初始化数据库与任务
 	// 服务，同数据目录的后到实例拿不到锁即退出
 	dbOwnerLock *dbOwnerLock
+
+	// 库根（workdir）跨进程独占锁（阶段2 裁决A）：owner lock 只保护数据目录，不同数据
+	// 目录实例指向同一库根时由本锁拒绝；库根未配置时不持锁，运行期改库根经设置保存回调
+	// 换挂（switchWorkDirOwnerLock）
+	workDirOwnerLock *workDirOwnerLock
+
+	// 资源变更共享互斥（联合治理方案 §3.2.5：共享锁服务由 app.go 装配，同进程业务入口
+	// 共用同一实例）。阶段2 接入 backup 同源落位串行；作品/文件互斥的业务入口接入
+	// （persistentStore/资源替换链）按阶段3/4 计划推进，接入时复用本实例
+	MutationLocks *resourceMutation.Mutex
+	// 资源变更业务操作恢复记录（阶段3）：软删等业务操作的所有权账本（resource_mutation_journal），
+	// 承接 backup 恢复账本与入库登记的跨账本操作归属；启动恢复两步与治理引用方投影共用本实例
+	MutationJournal *resourceMutation.JournalService
+	// 操作记录仓储（阶段4 提交窗重验的待恢复查询适配与 MutationJournal 共用同一仓储实例）
+	mutationJournalRepo *resourceMutation.JournalRepository
 
 	// 导出产物回灌导入能力（import handler 与 share-receive 任务执行器共用同一实例）
 	manifestIngestor importer.ManifestIngestor
@@ -319,6 +335,18 @@ func NewApp() (*App, error) {
 
 	// 4. 初始化基础服务（按依赖顺序）
 	app.initBaseServices(dataDir)
+
+	// 4.2 库根跨进程独占锁（阶段2 裁决A）：对已配置的库根取得跨进程文件独占锁，同库根
+	// 第二实例明确报错拒绝（errWorkDirOwnedByAnotherInstance，经 main 启动失败退出并留
+	// 用户可读错误）。库根未配置（空串）是合法显式状态——不持锁，由各依赖模块的未配置
+	// 守卫处理；锁取得后任何库根文件操作都在本实例独占之下（fsmonitor/恢复/清扫均在其后）
+	if workDir := app.SettingsService.GetWorkDir(); workDir != "" {
+		wdLock, err := AcquireWorkDirOwnerLock(workDir)
+		if err != nil {
+			return nil, err
+		}
+		app.workDirOwnerLock = wdLock
+	}
 
 	// 4.5 注册表投影同步：站点表 = identity 注册表的本库投影（insert-only），缺失键补建。
 	// 同步失败即启动失败——站点表缺行会让任务创建/导入报「站点未找到」等衍生错误掩盖根因，
@@ -927,16 +955,35 @@ func (app *App) initBaseServices(dataDir string) {
 	// 触碰作品的操作前查询防竞态；进程退出自动解除，无持久化）
 	app.ShareLockRegistry = shareLock.NewShareLockRegistry()
 
+	// 资源变更共享互斥（进程内单例，阶段2 装配）：可取消键互斥，同键串行/异键并行；
+	// backup 同源落位串行经 SetMutationLocker 接入本实例
+	app.MutationLocks = resourceMutation.NewMutex()
+
 	// backup 服务
 	backupRepo := backup.NewRepository(app.db)
 	app.BackupService = backup.NewService(backupRepo, func() string {
 		return app.SettingsService.GetWorkDir()
 	})
+	app.BackupService.SetMutationLocker(app.MutationLocks)
 	// persistentStore 服务
 	psRepo := persistentStore.NewRepository(app.db)
 	app.PersistentStoreService = persistentStore.NewService(psRepo, app.BackupService, func() string {
 		return app.SettingsService.GetWorkDir()
 	})
+	// 软删链业务互斥与所有权闭环装配（阶段3）：persistentStore 取共享互斥的源文件锁 +
+	// 经 resourceMutation journal 登记操作所有权，软删 CAS 与提交标记同事务；
+	// journal 的启动恢复经 backup/persistentStore 能力收口
+	// 操作记录仓储提为字段（提交窗重验的待恢复查询适配与 journal 服务共用同一仓储实例）
+	app.mutationJournalRepo = resourceMutation.NewJournalRepository(app.db)
+	app.MutationJournal = resourceMutation.NewJournalService(
+		app.mutationJournalRepo,
+		func() string { return app.SettingsService.GetWorkDir() },
+	)
+	app.PersistentStoreService.SetMutationLocker(app.MutationLocks)
+	app.PersistentStoreService.SetTransactor(&dbTransactorAdapter{db: app.db})
+	app.PersistentStoreService.SetMutationJournal(app.MutationJournal)
+	app.MutationJournal.SetBackupClaims(app.BackupService)
+	app.MutationJournal.SetStoreRows(app.PersistentStoreService)
 	app.StoreFileHandler.SetStateResolver(app.PersistentStoreService)
 	// /store/ 状态路由：软删记录的文件在 backup/，按 original_file_path 反查服务
 	app.StoreFileHandler.SetBackupResolver(app.BackupService)
@@ -1104,6 +1151,32 @@ func registerStoreDirs() error {
 	return nil
 }
 
+// switchWorkDirOwnerLock 库根切换链的独占锁换挂（设置保存/重置回调调用；幂等——同指
+// 库根重复保存不换锁）。库根变化时释放旧库根锁并取得新库根锁；新库根已被其他实例占用
+// 或加锁失败时记录用户可读错误并保持无锁（fsmonitor 已按库根变更暂停等待重启，重启后
+// 启动期锁检查硬拒绝该库根）
+func (app *App) switchWorkDirOwnerLock(newWorkDir string) {
+	if app.workDirOwnerLock != nil && sameWorkDirPath(app.workDirOwnerLock.workDir, newWorkDir) {
+		return
+	}
+	if app.workDirOwnerLock != nil {
+		oldDir := app.workDirOwnerLock.workDir
+		app.workDirOwnerLock.release()
+		app.workDirOwnerLock = nil
+		logger.Log.Infof("已释放原库根独占锁: %s", oldDir)
+	}
+	if newWorkDir == "" {
+		return
+	}
+	wdLock, err := AcquireWorkDirOwnerLock(newWorkDir)
+	if err != nil {
+		logger.Log.Errorw("切换资源库目录未能取得库根独占锁（新库根可能已被另一个应用实例占用）",
+			"workDir", newWorkDir, "error", err)
+		return
+	}
+	app.workDirOwnerLock = wdLock
+}
+
 // initAdvancedServices 初始化高级服务（依赖其他服务）
 func (app *App) initAdvancedServices() error {
 	// workSet 仓储（提前创建，用于 workSetWriterAdapter + 复原引用校验）
@@ -1162,6 +1235,11 @@ func (app *App) initAdvancedServices() error {
 		// /store/ 文件服务的工作目录快照随保存即时刷新（保存即生效，无需重启）；
 		// fsmonitor 懒启动经评估降级为重启生效（保存成功后前端提示），此处不联动
 		app.StoreFileHandler.SetWorkDir(s.WorkDir)
+		// 库根跨进程独占锁随切换链换挂（阶段2 裁决A）：库根实际变化时释放旧库根锁并取得
+		// 新库根锁（fsmonitor watchWorkDir 轮询到变更会暂停监控等待重启）；新库根已被其他
+		// 实例占用时设置已落盘不可回滚，本实例记录用户可读错误并保持无锁运行，重启后启动
+		// 期锁检查硬拒绝
+		app.switchWorkDirOwnerLock(s.WorkDir)
 		// 外部接口设置联动（差量同步：开关起停监听与发现文件写删、固定端口换绑、token
 		// 换钥）。同步失败降级为日志——设置已持久化，设置页开关操作另有带失败原因的响应附注
 		if app.ExternalApiLifecycle != nil {
@@ -1176,9 +1254,17 @@ func (app *App) initAdvancedServices() error {
 	} else if n > 0 {
 		logger.Log.Infof("[persistentStore] file_path 分隔符规范化完成，共 %d 条", n)
 	}
+	// 业务操作记录恢复第一步（须早于入库/备份通用恢复与 fsmonitor/治理启动——计划 §6.3
+	// 「读取未完成业务操作并保护相关引用和路径」）：凡备份账本已提交清单行的未收口记录，
+	// 先认领并把清单行 ID 落入确认集，引用保护随记录持久化先生效
+	if claimed, err := app.MutationJournal.ClaimPendingOperationBackups(context.Background()); err != nil {
+		logger.Log.Warnf("[resourceMutation] 操作记录认领失败（待下次启动重试）: %v", err)
+	} else if claimed > 0 {
+		logger.Log.Infof("[resourceMutation] 操作记录认领完成，钉住 %d 条在途备份引用", claimed)
+	}
 	// 入库登记行启动恢复（须早于 fsmonitor 启动——文件收口动作先于任何监控事件发生）：
 	// 未提交入库的登记行按登记时声明的处置收口（退回暂存/丢弃/未落位删行），库根不匹配行
-	// 保留；工作目录未配置时 RecoverIngest 内部短路
+	// 保留；已被未收口业务操作记录关联的登记行跳过保全；工作目录未配置时 RecoverIngest 内部短路
 	if recovered, err := app.PersistentStoreService.RecoverIngest(context.Background()); err != nil {
 		logger.Log.Warnf("[persistentStore] 入库登记行恢复失败: %v", err)
 	} else if recovered > 0 {
@@ -1195,6 +1281,14 @@ func (app *App) initAdvancedServices() error {
 	// 仍处于恢复中的清单行已排除在治理清理候选之外（ListCreatedBefore）
 	if err := app.BackupService.RecoverPendingOperations(context.Background()); err != nil {
 		logger.Log.Warnf("[backup] 落位中断恢复失败（待决现场保留，下次启动重试）: %v", err)
+	}
+	// 业务操作记录恢复第二步（计划 §6.3「依业务提交标记执行撤回、复原或成功收尾」，在备份
+	// 账本收敛之后执行——先认领备份再依业务标记收口）：placed/verify_pending 记录按行实况
+	// 完成已能确认的软删或保全待决；compensating 记录复原源文件后消费备份；单记录失败不阻断
+	if closed, err := app.MutationJournal.ResolvePendingOperations(context.Background()); err != nil {
+		logger.Log.Warnf("[resourceMutation] 操作记录收口失败（待决记录保留，下次启动重试）: %v", err)
+	} else if closed > 0 {
+		logger.Log.Infof("[resourceMutation] 操作记录恢复收口完成，收口 %d 条", closed)
 	}
 	// store 存储目录注册（须先于 fsmonitor 启动——对账扫描根与 USN 缓存种子在监控启动时取注册
 	// 快照）：各业务域的库内持久数据子树在此登记，persistentStore 据白名单代管（落盘校验、指纹、
@@ -1387,6 +1481,7 @@ func (app *App) initAdvancedServices() error {
 		[]backupGovernance.BackupReferencer{
 			app.PersistentStoreService, // persistent_store.backup_id（作品软删链，含已删行引用）
 			app.PluginService,          // plugin.backup_id（安装包备份，仅服务已安装版本的重装修复；卸载/换版直清，无长寿命引用）
+			app.MutationJournal,        // resource_mutation_journal 非终态操作记录的确认备份集（软删/入库在途操作所有权——终态 committed 的引用由业务行承接，done 无在途引用）
 		},
 		app.SettingsService, // RetentionDaysProvider（无主备份保留期）
 	)
@@ -1447,6 +1542,21 @@ func (app *App) initAdvancedServices() error {
 		taskMgrResourceStoreRepo,   // ReplaceAssocRemover(回滚摘除新建行关联)
 		app.PersistentStoreService, // ReplaceRowHardDeleter(回滚物理删新建行)
 	)
+	// 阶段5 交叉入口接线：替换链能力接入共享互斥单例——独立入口自取受害者文件互斥
+	// （SetMutationLocks）与上层持锁入口的凭据传递原语（SetLockedDeleter，持锁软删/废弃）
+	app.ReplaceService.SetMutationLocks(app.MutationLocks)
+	app.ReplaceService.SetLockedDeleter(app.PersistentStoreService)
+	// 作品软删除链接入共享互斥（阶段5）：作品复合键+受害者文件键整体互斥、持锁软删原语、
+	// 互斥键的库根读取
+	app.WorkService.SetMutationLocks(app.MutationLocks)
+	app.WorkService.SetStoreLockedDeleter(app.PersistentStoreService)
+	app.WorkService.SetWorkDirGetter(app.SettingsService.GetWorkDir)
+	// 回收站复原/彻底删除链接入共享互斥（阶段5）：作品复合键解析经 work 服务（app 适配）、
+	// 覆盖转移持锁软删、置换持锁软删原语
+	app.RecycleBinService.SetMutationProtection(app.MutationLocks,
+		recycleBinWorkKeyAdapter{work: app.WorkService},
+		app.WorkService,
+		app.PersistentStoreService)
 
 	// 查重判定能力先行构建（download 查重与 import ingestor 复用其共享查询仓储）
 	dupRepo := duplicate.NewRepository(app.db)
@@ -1491,7 +1601,17 @@ func (app *App) initAdvancedServices() error {
 		Transactor:          &dbTransactorAdapter{db: app.db},
 		TaskCoreReader:      app.taskRepo,         // 实现 TaskCoreReader 接口（中断通知组装 TaskResParam）
 		StagingPaths:        taskStagingAdapter{}, // task 模块暂存基建适配（双向零 import 缝合）
+		// 阶段4 K 提交窗保护：共享互斥窄消费面（与软删链同一单例）与未收口操作记录查询
+		// （提交窗重验「待恢复操作」项）
+		CommitLocks:           mutationCommitLocks{mu: app.MutationLocks},
+		PendingMutationReader: pendingMutationReaderAdapter{journal: app.mutationJournalRepo},
 	})
+
+	// 提交窗互斥协调（阶段4 决策6）：等待互斥不占执行槽位、事件驱动唤醒、先到先得不旁路
+	// 插队。锁释放观察者回流协调器——互斥单例的全部释放（软删链/备份收存/提交窗）都成为
+	// 提交等待者的可感知事件（观察者回调仅读登记表与非阻塞投递，不重入互斥）
+	commitLockCoordinator := taskManager.NewCommitLockCoordinator(mutationLockCore{mu: app.MutationLocks})
+	app.MutationLocks.SetReleaseObserver(commitLockCoordinator.OnKeysReleased)
 
 	app.TaskManagerService = taskManager.NewManager(
 		app.SettingsService.GetSettings().ImportSettings.MaxParallelImport,
@@ -1501,6 +1621,7 @@ func (app *App) initAdvancedServices() error {
 			Pusher:          taskManagerPusher,     // 状态/进度/事件推送
 			WorkLockChecker: app.ShareLockRegistry, // 实现 WorkLockChecker 接口(替换确认投递前置作品锁守卫)
 			ReplaceStoreOps: app.ReplaceService,    // 实现 ReplaceStoreOps 接口(终态回滚单点复活)
+			CommitLocks:     commitLockCoordinator, // 提交窗互斥协调（阶段4 决策6，共享互斥单例）
 			// InterruptContract 实现 InterruptContractSource(清单声明面 interruptOnlyAfterExecution
 			// 契约查询——从未实际执行任务的中断通知跳过判定按(插件,条目)寻址已加载清单)
 			InterruptContract: app.pluginLoader,
@@ -1516,11 +1637,11 @@ func (app *App) initAdvancedServices() error {
 		map[string]taskManager.ExecutionStrategy{
 			entity2.TaskTypePluginDownload: pluginDownloadStrategy,
 			share.TaskTypeReceive: share.NewReceiveExecution(app.ShareService, app.shareTaskRepo, app.manifestIngestor,
-				app.DuplicateService, app.ReplaceService, app.ResourceService),
+				app.DuplicateService, app.ReplaceService, app.MutationLocks, app.ResourceService),
 			export.TaskTypeExport: export.NewExportExecution(app.ExportService, export.NewPacker(), app.SettingsService),
 			importer.TaskTypeImport: importer.NewImportExecution(app.SettingsService.GetWorkDir,
 				importer.NewImportTaskRepository(app.db), app.manifestIngestor,
-				app.DuplicateService, app.ReplaceService, app.ResourceService),
+				app.DuplicateService, app.ReplaceService, app.MutationLocks, app.ResourceService),
 		},
 		app.workTaskRepo, // WorkTaskProjector（活跃插件计数窄投影）
 		taskStagingCleaner{workDirGetter: app.SettingsService.GetWorkDir}, // StagingCleaner（work 删除链清下载暂存）
@@ -1565,6 +1686,12 @@ func (app *App) initAdvancedServices() error {
 		resource.NewWailsMergeEmitter(func() resource.EventEmitter { return app.taskProgressEmitter }),
 		app.ShareLockRegistry, // MergeWorkLockChecker（overwrite 原轨道置换前置作品锁守卫）
 	)
+	// 合并 overwrite 链接入共享互斥（阶段5）：产物落位/建行挂载/原轨软删同窗互斥
+	app.MergeService.SetMutationProtection(app.MutationLocks, app.PersistentStoreService)
+	// 作者资料入库接入共享互斥（阶段5）：头像提交窗/换删与头像清理以头像文件键互斥
+	// （头像路径域 store/avatar/* 与作品路径域 store/work/* 不相交——互斥承载头像域内
+	// 并发变更串行，跨入口作品路径竞争不涉及头像）
+	app.AuthorInfoService.SetMutationLocks(app.MutationLocks)
 
 	// 将 TaskManager 注入到 TaskService 作为内存状态提供者
 	app.TaskService.SetMemoryProvider(app.TaskManagerService)
@@ -1626,6 +1753,15 @@ func (app *App) initAdvancedServices() error {
 // workSetWriterAdapter WorkSetWriter 接口适配器（打破 work ↔ workSet 循环依赖）
 type workSetWriterAdapter struct {
 	repo *workSet.WorkSetRepository
+}
+
+// recycleBinWorkKeyAdapter work.Service 的作品复合锁键解析适配（recycleBin 阶段5 互斥键圈定）
+type recycleBinWorkKeyAdapter struct {
+	work *work.Service
+}
+
+func (a recycleBinWorkKeyAdapter) WorkLockKeyForWork(ctx context.Context, workId int64) (string, error) {
+	return a.work.WorkLockKeyOf(ctx, workId)
 }
 
 // builtinTaskControlAdapter 将任务创建与启动能力适配为 share.BuiltinTaskControl /
@@ -1703,6 +1839,75 @@ func (a *dbTransactorAdapter) ExecInTransaction(ctx context.Context, fn func(ctx
 		txCtx := context.WithValue(ctx, database.TxKey, tx)
 		return fn(txCtx)
 	})
+}
+
+// mutationLockCore 适配共享资源互斥单例至 taskManager.CommitLockCore（阶段4 提交窗协调；
+// 释放事件由下方装配把互斥释放观察者接到协调器 OnKeysReleased 回流，不在凭据内通知）
+type mutationLockCore struct {
+	mu *resourceMutation.Mutex
+}
+
+func (a mutationLockCore) TryLock(keys []string) (taskManager.CommitLockCoreGuard, bool) {
+	g, ok := a.mu.TryAcquire(keys...)
+	if !ok {
+		return nil, false
+	}
+	return g, true
+}
+
+// mutationCommitLocks 适配共享资源互斥单例至 download.CommitLocks（下载提交窗直接消费面：
+// 快路径/阻塞获取同一互斥；阻塞获取供提交序列内的文件锁阶段与无协调器句柄的回退）
+type mutationCommitLocks struct {
+	mu *resourceMutation.Mutex
+}
+
+func (a mutationCommitLocks) TryAcquire(keys ...string) (download.CommitLockGuard, bool) {
+	g, ok := a.mu.TryAcquire(keys...)
+	if !ok {
+		return nil, false
+	}
+	return g, true
+}
+
+func (a mutationCommitLocks) Acquire(ctx context.Context, keys ...string) (download.CommitLockGuard, error) {
+	g, err := a.mu.Acquire(ctx, keys...)
+	if err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// pendingMutationReaderAdapter 适配操作恢复记录服务至 download.PendingMutationReader
+// （提交窗重验「待恢复操作」项：未收口记录声明的受害者路径与本次目标路径命中即暂缓）
+type pendingMutationReaderAdapter struct {
+	journal *resourceMutation.JournalRepository
+}
+
+func (a pendingMutationReaderAdapter) HasPendingMutationForPaths(ctx context.Context, relPaths []string) (bool, error) {
+	rows, err := a.journal.ListPending(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(relPaths) == 0 || len(rows) == 0 {
+		return false, nil
+	}
+	target := make(map[string]struct{}, len(relPaths))
+	for _, p := range relPaths {
+		target[p] = struct{}{}
+	}
+	for _, row := range rows {
+		var victims []string
+		if err := json.Unmarshal([]byte(row.VictimFilePaths), &victims); err != nil {
+			// 损坏行按空集处理（同 journal 侧解析纪律：保全待决归启动恢复，不在提交窗消费面断言）
+			continue
+		}
+		for _, victim := range victims {
+			if _, hit := target[victim]; hit {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // storeReaderAdapter 将 persistentStore.Service 适配为 fsmonitor.StoreReader，

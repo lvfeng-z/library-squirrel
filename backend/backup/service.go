@@ -11,6 +11,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/storeRegistry"
 	"github.com/library-squirrel/backend/util"
@@ -64,12 +65,24 @@ type Repository interface {
 	NormalizeFilePaths(ctx context.Context) (int64, error)
 }
 
+// MutationLocker 资源变更共享互斥（消费方定义的窄接口，由 app.go 装配的
+// resourceMutation.Mutex 实现——SERVICE_DEPENDENCY_VIA_INTERFACE）。
+// 同源落位串行（阶段2 L 基础）依赖它；nil=未装配退化无锁，仅限测试与独立使用，
+// 生产装配必须注入（见 SetMutationLocker 与 app.go 装配点）
+type MutationLocker interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
 // Service 备份服务（纯文件仓库：移入保管/取回/清理，不感知备份来源）。
 // 新备份文件的独占落位与中断恢复由本模块独家负责：调用方只提供源路径并消费结果，
 // 禁止预检目标、拼备份文件名、加锁、占位、序列化任务或自行换名重试
 type Service struct {
 	repo          Repository
 	workDirGetter func() string // 每次调用获取最新的 workDir（从设置管理器读取）
+	// mutationLocker 资源变更共享互斥（app.go 装配注入）：源文件在库根内的落位以其
+	// 文件锁串行化——Windows MoveFileEx 无替换标志对同源同目标并发双成功（阶段1取证
+	// 场景D 2/2），同源互斥是同源移动仅消费一次的既定主线（计划 §5.1）
+	mutationLocker MutationLocker
 	// removeSourceFile 跨卷移动的源文件删除口（默认 os.Remove；唯一注入用途是
 	// 测试模拟删除失败——文件被占用/只读时删除报错的真实形态）
 	removeSource func(path string) error
@@ -78,6 +91,13 @@ type Service struct {
 // NewService 创建备份服务
 func NewService(repo Repository, workDirGetter func() string) *Service {
 	return &Service{repo: repo, workDirGetter: workDirGetter, removeSource: os.Remove}
+}
+
+// SetMutationLocker 注入资源变更共享互斥（app.go 装配调用；以 setter 形态注入是
+// 因为既有 NewService 调用点分布于其他模块的既有测试，构造签名变更会溢出本阶段
+// 涉及文件清单）。nil 退化无锁，仅限测试与独立使用
+func (s *Service) SetMutationLocker(l MutationLocker) {
+	s.mutationLocker = l
 }
 
 // getWorkDir 获取当前 workDir（每次从设置管理器读取最新值）
@@ -102,21 +122,21 @@ func (s *Service) suppressWithinWorkDir(absPath string) func() {
 // CreateBackup 复制源文件到备份目录并建保管清单行（保留源文件；供安装包备份等需保留源的场景）。
 // 落位由本模块独占完成：同名并发各自保留原始内容，预置目标不受影响
 func (s *Service) CreateBackup(ctx context.Context, sourcePath string) (*entity.Backup, error) {
-	return s.placeStoreFile(ctx, sourcePath, newOperationID(), true, false)
+	return s.placeStoreFile(ctx, sourcePath, newOperationID(), true, false, false)
 }
 
 // CreateBackupWithOperation 带调用方操作标识的复制备份：调用方在发起前生成操作标识，
 // 清单提交后调用方未拿到 ID（进程中断）时，可凭同一标识重试或经 ClaimBackupByOperation
 // 认领同一备份，不会产生重复备份
 func (s *Service) CreateBackupWithOperation(ctx context.Context, opID string, sourcePath string) (*entity.Backup, error) {
-	return s.placeStoreFile(ctx, sourcePath, opID, true, true)
+	return s.placeStoreFile(ctx, sourcePath, opID, true, true, false)
 }
 
 // MoveToBackup 移动源文件到备份目录并建保管清单行，返回清单行 ID
 // （供 store 软删链：文件离开 store/ 移入 backup/，行内嵌 backup_id 引用本清单行）。
 // 同卷移动使用文件系统级禁止覆盖操作，跨卷自动转暂存复制并在清单提交后核验删源
 func (s *Service) MoveToBackup(ctx context.Context, absFilePath string) (int64, error) {
-	backup, err := s.placeStoreFile(ctx, absFilePath, newOperationID(), false, false)
+	backup, err := s.placeStoreFile(ctx, absFilePath, newOperationID(), false, false, false)
 	if err != nil {
 		return 0, err
 	}
@@ -125,7 +145,20 @@ func (s *Service) MoveToBackup(ctx context.Context, absFilePath string) (int64, 
 
 // MoveToBackupWithOperation 带调用方操作标识的移动备份（幂等语义同 CreateBackupWithOperation）
 func (s *Service) MoveToBackupWithOperation(ctx context.Context, opID string, absFilePath string) (int64, error) {
-	backup, err := s.placeStoreFile(ctx, absFilePath, opID, false, true)
+	backup, err := s.placeStoreFile(ctx, absFilePath, opID, false, true, false)
+	if err != nil {
+		return 0, err
+	}
+	return backup.GetID(), nil
+}
+
+// MoveToBackupSourceLocked 调用方已持有源文件锁的移动备份（带操作标识，幂等语义同
+// MoveToBackupWithOperation）。锁凭据显式传递——共享互斥不可重入，业务链（软删等）持有
+// resourceMutation.FileLockKey(workDir, rel(源路径)) 覆盖「读取到软删更新」全窗口时，
+// 落位不再重复取同一把锁（重复申请会自我等待）。调用方契约：必须已持有上述文件锁，
+// 且锁范围覆盖本调用的完整生命周期
+func (s *Service) MoveToBackupSourceLocked(ctx context.Context, opID string, absFilePath string) (int64, error) {
+	backup, err := s.placeStoreFile(ctx, absFilePath, opID, false, true, true)
 	if err != nil {
 		return 0, err
 	}
@@ -305,6 +338,58 @@ func (s *Service) RestoreBackupById(ctx context.Context, id int64, targetAbs str
 		return err
 	}
 	return s.RestoreFile(ctx, s.GetBackupPath(backup), targetAbs)
+}
+
+// RestoreBackupByIdIfTargetFree 把清单行备份文件复原到目标绝对路径，仅当目标位空闲：
+// 目标已有文件（或复原窗口内被并发占用）即拒绝移动，两边文件保留返回 false——软删补偿
+// 与启动恢复的复原纪律（计划 §6.2：不覆盖、不删除他方文件）。歧义路径拒绝。
+// 源端（backup/ 域）抑制在本方法内登记；目标端 store/ 抑制由调用方登记
+func (s *Service) RestoreBackupByIdIfTargetFree(ctx context.Context, id int64, targetAbs string) (bool, error) {
+	backup, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if backup == nil {
+		return false, fmt.Errorf("备份清单行 %d 不存在", id)
+	}
+	if err := s.ensureConsumable(ctx, backup); err != nil {
+		return false, err
+	}
+	if !backup.FilePath.Valid || backup.FilePath.String == "" {
+		return false, fmt.Errorf("备份 %d 缺少保管位置，无法复原", id)
+	}
+	if fileExistsAt(targetAbs) {
+		// 目标已有文件：拒绝移动（真实 Stat 错误按「占用」保守处理——两边文件保留优先）
+		return false, nil
+	}
+	if err := util.CreateDirIfNotExists(filepath.Dir(targetAbs)); err != nil {
+		return false, fmt.Errorf("复原失败，创建目标目录出错: %w", err)
+	}
+	fromAbs := s.GetBackupPath(backup)
+	release := s.suppressWithinWorkDir(fromAbs)
+	moveErr := moveNoReplace(fromAbs, targetAbs)
+	release()
+	if moveErr == nil {
+		return true, nil
+	}
+	if isTargetOccupiedErr(moveErr) {
+		// 目标位在 Stat 与移动之间被并发占用：两边文件保留
+		return false, nil
+	}
+	return false, fmt.Errorf("复原移动失败: %w", moveErr)
+}
+
+// BackupFilePresentById 按清单行 ID 检查保管路径当前是否有文件（三态语义同
+// BackupFilePresent；供操作恢复记录收口在补写引用前核验备份在位——不落指向缺失文件的死引用）
+func (s *Service) BackupFilePresentById(ctx context.Context, id int64) (bool, error) {
+	backup, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("查询备份 %d 失败: %w", id, err)
+	}
+	if backup == nil {
+		return false, fmt.Errorf("备份清单行 %d 不存在", id)
+	}
+	return s.BackupFilePresent(ctx, backup)
 }
 
 // RestoreBackupFile 文件监听「复原」的备份文件移回：把备份文件从当前位置（清单行记录

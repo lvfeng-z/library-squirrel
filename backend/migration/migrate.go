@@ -145,6 +145,9 @@ func AutoMigrate(db *gorm.DB) error {
 		entity2.NewPersistentStore(),
 		// 入库登记表（persistent_store 自有账本，无外键、无软删列，纯 AutoMigrate 建表即可）
 		entity2.NewStoreIngestJournal(),
+		// 资源变更业务操作恢复记录（联合治理方案 §6.1：软删/入库等业务操作的所有权账本，
+		// 无外键、无软删列，纯 AutoMigrate 建表即可——op_id 唯一索引随实体标签声明）
+		entity2.NewResourceMutationJournal(),
 		entity2.NewFsmonitorCursor(),
 		// 粘性记忆（交互冲突面的显选记录；独立 KV 表，无外键依赖）
 		entity2.NewStickyMemory(),

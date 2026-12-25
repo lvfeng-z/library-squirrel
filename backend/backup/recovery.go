@@ -9,6 +9,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/util"
 
@@ -19,6 +20,8 @@ import (
 // 核心纪律：无法证明路径上文件归属（身份核验不过）时保留文件与待决账本，不做猜测性删除；
 // 清单已提交但调用方尚未写入业务引用的窗口，调用方可用已知操作标识认领同一备份；
 // 仍处于恢复中的清单行排除在治理清理候选之外（见 pendingRecoveryManifestIDs）。
+// 认领失败的可判定类型（ErrClaimOperationUnknown/ErrClaimOperationNotCommitted）定义在
+// resourceMutation——消费方（操作记录收口）经 errors.Is 判定，不做错误文本匹配
 
 // RecoverPendingOperations 启动恢复入口：逐条收敛 backup/recovery/ 下未决账本（幂等，可重复调用）。
 // 工作目录未配置时跳过（账本按落位时的工作目录记录，未配置即无法定位）。
@@ -96,10 +99,10 @@ func (s *Service) ClaimBackupByOperation(ctx context.Context, opID string) (int6
 		return 0, err
 	}
 	if j == nil {
-		return 0, fmt.Errorf("认领备份失败，未知操作标识: %s", opID)
+		return 0, fmt.Errorf("%w: %s", resourceMutation.ErrClaimOperationUnknown, opID)
 	}
 	if placementPhase(j.Phase) != phaseRecordCommitted || j.ManifestID <= 0 {
-		return 0, fmt.Errorf("认领备份失败，操作 %s 尚未完成清单提交（当前阶段 %s）", opID, j.Phase)
+		return 0, fmt.Errorf("%w: 操作 %s 当前阶段 %s", resourceMutation.ErrClaimOperationNotCommitted, opID, j.Phase)
 	}
 	row, err := s.repo.GetById(ctx, j.ManifestID)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {

@@ -30,7 +30,7 @@ Wails Handler（备份管理面板 `views/BackupManage.vue` 消费，「备份�
 ## 核心概念
 
 - **双向对账**：反向（悬空清列，防御性先行）——引用集 ∖ 现存清单行 = 悬空，逐引用方清列；正向（无主清理）——`ListCreatedBefore(now − 保留期)` 中不被引用集覆盖的清单行逐个删除。两向无数据依赖。
-- **引用方枚举**（`BackupReferencer`）：persistent_store.backup_id（含已删行——软删行是合法引用者）、plugin.BackupID（含已卸载行——持有重装能力引用）。开放集合，登记唯一落点在 app.go 装配处。
+- **引用方枚举**（`BackupReferencer`）：persistent_store.backup_id（含已删行——软删行是合法引用者）、plugin.BackupID（含已卸载行——持有重装能力引用）、resource_mutation_journal 非终态操作记录的确认备份集（2026-12-23 阶段3：软删/入库在途操作的所有权引用——终态 committed 的引用由业务行承接、done 无在途引用，均不投影；悬空清列按集移除确认集元素）。开放集合，登记唯一落点在 app.go 装配处。
 - **监视哨**：按引用方分组统计引用数量/占用/最老引用年龄；最老年龄超 90 天（回收站默认保留期 30 天的 3 倍）记 Warn——有主侧生命周期失效时年龄曲线单调上升，必然可见。合法长寿命引用（已卸载插件重装包）会周期性命中 Warn，接受为日志级噪音。
 - **保留期**（settings `backupGovernance.retentionDays`，默认 7 天，常开无开关）：正确性参数而非卫生参数——替换任务在途期间其还原点备份合法地零业务引用（内存清单/无清单），保留期垫住该窗口；新备份「先建行后写引用」的写入窗口内 create_time 距今 << 保留期，不进正向候选。
 

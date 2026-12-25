@@ -59,6 +59,7 @@
 - **板块执行模式**：`{workInfo, storeScope}` 三态——持久化在作品任务领域行（`StoreRoles`/`IncludeWorkInfo`，板块模式唯一源），执行面（download）每次执行查行派生；重下载入口（Handler.Redownload）负责写行后启动；终态不清空（重试按原板块再来一次，后续重下/开始覆盖）。
 - **事件推送器**（TaskEventPusher）：四种实现——旧增量直推（WailsTaskEventPusher，当前桌面配置不选用，保留实现与兜底/测试路径）、旧整份快照（SnapshotPusher）、有界订阅发送（BoundedTaskEventPusher，内部为 TaskSubscriptionHub，批次经 `task-subscription-events` 事件 topic 下发）、空实现（NoopEventPusher，emitter 未就绪/测试用）。桌面装配由 `config.yaml` 的 `task.pushMode` 选择：默认 `subscription` 使用有界订阅；显式 `snapshot` 回退旧整份快照，重启生效。旧配置的 `task.useSnapshotMode` 加载时迁移为新默认并记录，一次启动只应用一种桌面推送来源。订阅中心按窗口身份保留活跃父任务/独立任务通知摘要、最近 500 条/10 分钟终态留档与前端提醒确认标识；`AcknowledgeTaskReminder` 在提醒去重后标记确认，`RemoveTaskTerminalNotification` 同步终态通知删除。
 - **状态落盘**：终态（Finished/Failed/PartlyFinished）即时同步写库，进程崩溃也不丢失；非终态（Paused）状态与进度攒在内存，由 `flushLoop` 每 200ms 批量刷库，避免高频写放大。终态即时写与 `doFlush` 的批量 status 写都在 `pendingMu` 临界区内，互斥执行，杜绝批量通道的过时快照回写覆盖终态；终态写失败释放锁、终态行携带新版本回灌批量通道由后续 flush 重试直至落库（不静默丢行、不滞留状态写入锁）。批量 status 写按 SQLite 绑定变量预算切块（`task.BatchSetStatusChunkRows` 推导），每块为单条 UPDATE 携带 `RETURNING id`——**块成功须同时证明每个目标 ID 的行确实受影响并提交**（逐 id 核对受影响集合，不用语句级总数推定成功明细），写失败行回灌重试、语句已提交但行不存在（已删除）标记不可确认且不回灌（`PartialStatusWriteError.Failed/Missing`）。每次状态写入分配独立于前端订阅进度版本的单调持久化写入版本，登记与提交用同一版本证明；暂停接口收口经持久化等待确认实际提交版本后才报成功（见暂停应答语义）。
+- **提交窗互斥协调（阶段4 决策6/计划 §3.3）**：下载/恢复下载的提交窗等待复用确认等待的「释放槽位→答复后重取槽」语义——实际互斥等待是不占执行槽位的等待阶段，`maxParallel` 全局并发含义不变。`TaskDeps.CommitLocks`（`CommitLockManager`，装配层经 `NewCommitLockCoordinator` 适配共享资源互斥单例 `resourceMutation.Mutex`，互斥释放观察者回流协调器作锁可用事件源）承载三能力：非阻塞尝试（FIFO 先到先得——同键存在更早等待登记时快路径拒绝，锁可用也不被后来同身份任务旁路超越）、等待登记（有效等待轮身份=任务+执行轮；同轮幂等保持原位与唤醒通道，换轮替换旧登记；唤醒通道容量 1 合并通知，事件驱动禁忙循环）、撤销登记（成功获锁/取消时撤销，撤销后把可授予机会传递给同键下一位等待者——闭合「释放先于登记」「撤销吞掉唤醒」两类丢失唤醒）。句柄侧 `WaitCommitWindow`（可选能力 `CommitWindowWaiter`）：登记先行于释放槽位（登记起同键释放即可达）、释放槽位转既有「等待中」、仅在锁可用事件或 RunCtx 取消时尝试、唤醒后重取槽再次非阻塞尝试；取消返回 `ErrCommitWaitCanceled` 交控制面（槽位保持释放，等待资格已撤销）。确认决策记忆扩板块维度（`Conflicts` 明细：作品身份+冲突板块集合；每轮答复并集只增不减，CoversConflicts/UnauthorizedConflicts 承载覆盖判定与新增冲突提取；跳过收口/终态清空）。
 
 ## 依赖关系
 
@@ -74,3 +75,10 @@
 - **依赖全部接口注入**：策略表、仓储、窄投影、事件推送器均通过构造函数注入，`Manager` 不直接持有具体 Service。
 - **通知中心任务来源**：`notification` 范围订阅只接收活跃父任务摘要与独立任务（子任务由任务页按页订阅更新）；父任务聚合一条通知，独立任务按自身状态更新。执行轮次（`round`）与版本（`version`）随记录下发用于重新执行区分和终态保护；同轮次重复/迟到进度不改变已留档终态，终态与移除按同一轮次关联。待确认事项走独立事件 `taskStatus-duplicateDetected`（`confirmRequestId` + `round`），不进入父任务聚合通知；当前待确认列表可从 `ListTaskConfirmRequests` 分页重新取得。
 - **替换链终态回滚单点**：执行面替换软删成功后经 `SetTerminalRollback` 登记受害者清单（多次软删合并去重）；执行面在 store 行创建事务提交后登记新建行清单（跨执行轮次并集——停止/暂停恢复后失败等中断路径不经会话收口，台账须在控制面存活；当前两载荷登记方为 share-receive——plugin-download 替换链坍缩到提交窗口，只登记受害者、提交事务原子性兜底建行段）。任务失败/停止（含暂停态直接 Stop）统一经 `setFailed` 单点触发 `triggerTerminalRollback`：先按登记丢弃新建行（行+文件+关联，释放旧代 file_path）、再按受害者清单复活；受害者为空即未发生替换，新建行清单随登记作废（非替换失败保留已下载成果）。Finish 清空登记——重试从空态重新登记，不复活历史软删行。软删/复活/丢弃的能力实现见 resource 模块 README 替换链能力节。
+
+### 等锁测试观测
+
+隔离测试设置 `LIBSQ_TEST_WAIT_OBSERVE=1` 时，提交等待登记并释放槽位后记录任务 ID、执行轮次及槽位持有状态。该开关仅用于实机取证，生产运行保持未设置。
+### 确认答复观测
+
+`LIBSQ_TEST_CONFIRM_OBSERVE=1` 时，确认通道消费答复后记录任务 ID、执行轮次、确认请求 ID 和决策。该门控仅供隔离实机验收使用。

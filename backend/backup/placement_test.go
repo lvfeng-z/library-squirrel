@@ -8,12 +8,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/database"
 	"github.com/library-squirrel/backend/migration"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/util"
 
 	"gorm.io/gorm"
@@ -1166,5 +1169,307 @@ func TestNormalizeBackupKeyForms(t *testing.T) {
 	}
 	if entity.BackupFilePathAnomaly("backup/2026/06/08/x.mp4") != "" {
 		t.Fatal("正常路径不应报异常")
+	}
+}
+
+// ---------- 阶段2：共享互斥与同源/同目标竞争安全（L 基础） ----------
+
+// uniqueKeySignature 唯一键错误签名（阶段1取证缺陷的原始形态；回归断言零命中）
+const uniqueKeySignature = "UNIQUE constraint failed: backup"
+
+// occupationOnceRepo 首建清单失败 + 预检窗口占用隐身：模拟「清单占用预检（不可见）→
+// 建行（唯一键占用）」的 TOCTOU——首次 Create 失败，ListByKey 在首次 Create 前返回空
+// （占用行当时不可见）、其后返回真值（占用行已出现）
+type occupationOnceRepo struct {
+	*BackupRepository
+	creates int32
+}
+
+func (r *occupationOnceRepo) ListByKey(ctx context.Context, workdirKey, filePathKey string) ([]*entity.Backup, error) {
+	if atomic.LoadInt32(&r.creates) == 0 {
+		return nil, nil
+	}
+	return r.BackupRepository.ListByKey(ctx, workdirKey, filePathKey)
+}
+
+func (r *occupationOnceRepo) Create(ctx context.Context, b *entity.Backup) error {
+	if atomic.AddInt32(&r.creates, 1) == 1 {
+		return errors.New("注入首次清单写入失败（占用冲突形态）")
+	}
+	return r.BackupRepository.Create(ctx, b)
+}
+
+// seedManifestRowRaw 直接落一条清单行（绕过服务写入面，供构造陈旧行/占用行现场）
+func seedManifestRowRaw(t *testing.T, db *gorm.DB, workDir, relPath string) int64 {
+	t.Helper()
+	row := entity.NewBackup()
+	row.FileName.Valid = true
+	row.FileName.String = filepath.Base(relPath)
+	row.FilePath.Valid = true
+	row.FilePath.String = relPath
+	row.Workdir.Valid = true
+	row.Workdir.String = workDir
+	row.WorkdirKey.Valid = true
+	row.WorkdirKey.String = entity.NormalizeBackupWorkdirKey(workDir)
+	row.FilePathKey.Valid = true
+	row.FilePathKey.String = entity.NormalizeBackupRelPathKey(relPath)
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("种清单行失败: %v", err)
+	}
+	return row.GetID()
+}
+
+// TestSameSourceMoveConsumedOnceWithMutex 同源并发移动仅消费一次（阶段2 L 基础回归）：
+// 共享互斥注入后，多路同源移动串行——仅一路真实消费成功，其余受控失败（源文件已不存在）；
+// 清单行恰一条且文件在位内容一致；唯一键错误签名零命中；无残留账本
+func TestSameSourceMoveConsumedOnceWithMutex(t *testing.T) {
+	svc, workDir, _ := newPlacementTestEnv(t)
+	svc.SetMutationLocker(resourceMutation.NewMutex())
+	ctx := context.Background()
+
+	content := "同源竞争受害内容"
+	src := writeWorkFile(t, workDir, path.Join("store", "same-src", "victim.jpg"), content)
+
+	const attempts = 4
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	type outcome struct {
+		id  int64
+		err error
+	}
+	results := make([]outcome, attempts)
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			<-start
+			id, err := svc.MoveToBackup(ctx, src)
+			results[slot] = outcome{id: id, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	successes := 0
+	for i, r := range results {
+		if r.err == nil {
+			successes++
+			if r.id <= 0 {
+				t.Fatalf("第 %d 路成功但清单行 ID 非法: %d", i+1, r.id)
+			}
+			continue
+		}
+		if !strings.Contains(r.err.Error(), "源文件不存在") {
+			t.Fatalf("第 %d 路应为受控失败（源文件不存在），实际: %v", i+1, r.err)
+		}
+		if strings.Contains(r.err.Error(), uniqueKeySignature) {
+			t.Fatalf("第 %d 路命中唯一键错误签名（阶段1缺陷回归）: %v", i+1, r.err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("同源移动应仅成功一路，实际 %d 路（共 %d 路）", successes, attempts)
+	}
+	rows, err := svc.ListAllInWorkDir(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("同源移动应恰产生一条清单行，实际 %d 条", len(rows))
+	}
+	if got := readWorkFile(t, filepath.Join(workDir, filepath.FromSlash(rows[0].FilePath.String))); got != content {
+		t.Fatalf("保管副本内容应与源一致，实际 %q", got)
+	}
+	if fileExistsAt(src) {
+		t.Fatal("源文件应已被唯一成功者消费")
+	}
+	if journals, _ := listJournals(workDir); len(journals) != 0 {
+		t.Fatalf("不应残留恢复账本，实际 %d 条", len(journals))
+	}
+}
+
+// TestDifferentSourceSameNameBothPreserved 异源同名可消歧（互斥注入下异键真并行）：
+// 两个不同源文件同基础名并发移动，双双成功、保管键互异、内容与各自源一一对应
+func TestDifferentSourceSameNameBothPreserved(t *testing.T) {
+	svc, workDir, _ := newPlacementTestEnv(t)
+	svc.SetMutationLocker(resourceMutation.NewMutex())
+	ctx := context.Background()
+
+	srcA := writeWorkFile(t, workDir, path.Join("store", "src-a", "dupe.jpg"), "内容A")
+	srcB := writeWorkFile(t, workDir, path.Join("store", "src-b", "dupe.jpg"), "内容B")
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	type outcome struct {
+		id   int64
+		err  error
+		want string // 该路源内容（信道接收序不定，逐路配对断言）
+	}
+	ch := make(chan outcome, 2)
+	runner := func(src, want string) {
+		defer wg.Done()
+		<-start
+		id, err := svc.MoveToBackup(ctx, src)
+		ch <- outcome{id: id, err: err, want: want}
+	}
+	wg.Add(2)
+	go runner(srcA, "内容A")
+	go runner(srcB, "内容B")
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < 2; i++ {
+		r := <-ch
+		if r.err != nil {
+			t.Fatalf("异源同名移动应双双成功，失败: %v", r.err)
+		}
+		row, err := svc.GetById(ctx, r.id)
+		if err != nil || row == nil {
+			t.Fatalf("清单行 %d 查询失败: %v", r.id, err)
+		}
+		got := readWorkFile(t, filepath.Join(workDir, filepath.FromSlash(row.FilePath.String)))
+		if got != r.want {
+			t.Fatalf("清单行 %d 保管内容应与源对应（%q），实际 %q", r.id, r.want, got)
+		}
+	}
+	// 两路清单行互异（各自独立登记）
+	rows, err := svc.ListAllInWorkDir(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("异源同名应产生两条清单行，实际 %d 条", len(rows))
+	}
+	if rows[0].FilePath.String == rows[1].FilePath.String {
+		t.Fatalf("异源同名落位键应互异，实际相同: %s", rows[0].FilePath.String)
+	}
+}
+
+// TestManifestOccupationRenameFallback 建行 TOCTOU 的确定占用换名兜底：占用行在预检
+// 窗口不可见（陈旧行、文件缺失）、首次建行撞唯一键 → 经归属核验（占用行文件缺失 +
+// 目标位文件为本操作所放）换名重发布并建行成功；陈旧行原样、无账本残留
+func TestManifestOccupationRenameFallback(t *testing.T) {
+	_, workDir, db := newPlacementTestEnv(t)
+	ctx := context.Background()
+
+	staleRel := path.Join(todayBackupRelDir(), "tgt.mp4")
+	staleID := seedManifestRowRaw(t, db, workDir, staleRel) // 陈旧行：文件缺失
+
+	content := "占用换名兜底内容"
+	src := writeWorkFile(t, workDir, path.Join("store", "occ", "tgt.mp4"), content)
+
+	svc := NewService(&occupationOnceRepo{BackupRepository: NewRepository(db)}, func() string { return workDir })
+	// 换名兜底以同源互斥已装配为前提（同源双成功共享副本不可凭身份消歧），生产装配恒注入
+	svc.SetMutationLocker(resourceMutation.NewMutex())
+	id, err := svc.MoveToBackup(ctx, src)
+	if err != nil {
+		t.Fatalf("占用换名兜底应保住本操作成功语义: %v", err)
+	}
+	row, err := svc.GetById(ctx, id)
+	if err != nil || row == nil {
+		t.Fatalf("清单行 %d 查询失败: %v", id, err)
+	}
+	if row.FilePath.String == staleRel {
+		t.Fatalf("应换名让位陈旧行，实际仍落位 %s", staleRel)
+	}
+	if got := readWorkFile(t, filepath.Join(workDir, filepath.FromSlash(row.FilePath.String))); got != content {
+		t.Fatalf("换名后保管内容应与源一致，实际 %q", got)
+	}
+	// 陈旧行原样（归属未动、文件仍缺失）
+	old, err := svc.GetById(ctx, staleID)
+	if err != nil || old == nil || old.FilePath.String != staleRel {
+		t.Fatalf("陈旧行应保全原样: row=%v err=%v", old, err)
+	}
+	if fileExistsAt(filepath.Join(workDir, filepath.FromSlash(staleRel))) {
+		t.Fatal("陈旧行路径不应被新文件占用")
+	}
+	if journals, _ := listJournals(workDir); len(journals) != 0 {
+		t.Fatalf("兜底成功后不应残留账本，实际 %d 条", len(journals))
+	}
+}
+
+// TestCompensateKeepsCopyWhenTargetOccupied 补偿归属核验①：目标键已被其他清单行占用
+// （文件在位）时，回移必须让位——占用行文件原样保留、本操作账本撤除、干净失败。
+// 阶段1取证缺陷形态（败者回移胜者备份文件致其悬空）在此被阻断
+func TestCompensateKeepsCopyWhenTargetOccupied(t *testing.T) {
+	svc, workDir, db := newPlacementTestEnv(t)
+	ctx := context.Background()
+
+	relDir := todayBackupRelDir()
+	// 占用行 + 其保管文件在位（模拟已提交清单的他方操作）
+	occupyRel := path.Join(relDir, "shared.mp4")
+	occupyID := seedManifestRowRaw(t, db, workDir, occupyRel)
+	writeWorkFile(t, workDir, occupyRel, "胜者保管内容")
+
+	// 构造败者现场：账本已发布、目标即占用位、身份=占用位文件（共享副本形态）
+	size, mtime := statIdent(t, filepath.Join(workDir, filepath.FromSlash(occupyRel)))
+	j := craftJournal(t, workDir, func(x *recoveryJournal) {
+		x.Kind = kindMove
+		x.Phase = string(phasePublished)
+		x.SourcePath = filepath.Join(workDir, "store", "loser.mp4")
+		x.TargetPath = filepath.Join(workDir, filepath.FromSlash(occupyRel))
+		x.Workdir = workDir
+		x.SizeBytes = size
+		x.MtimeUnixNano = mtime
+	})
+
+	err := svc.compensateRecordFailure(ctx, workDir, j, true, errors.New("注入清单写入失败"))
+	if err == nil {
+		t.Fatal("占用分支应返回错误（干净失败）")
+	}
+	if !strings.Contains(err.Error(), "占用") {
+		t.Fatalf("错误应指明目标占用，实际: %v", err)
+	}
+	if got := readWorkFile(t, filepath.Join(workDir, filepath.FromSlash(occupyRel))); got != "胜者保管内容" {
+		t.Fatalf("占用行保管文件不得被回移破坏，实际 %q", got)
+	}
+	if fileExistsAt(filepath.Join(workDir, "store", "loser.mp4")) {
+		t.Fatal("败者源路径不应出现任何文件（回移被阻断）")
+	}
+	if j, _ := loadJournal(workDir, j.OpID); j != nil {
+		t.Fatal("占用分支应撤除败者账本（恢复流程按路径找回清单行会误认领他人清单行）")
+	}
+	if _, err := svc.GetById(ctx, occupyID); err != nil {
+		t.Fatalf("占用清单行应保全: %v", err)
+	}
+}
+
+// TestCompensatePendingWhenTargetForeign 补偿归属核验②：目标位文件身份核验不过
+// （非本操作所放）时不得回移他人文件——文件原样保留、账本保留待决、启动恢复收敛
+// 同样保留待决（不猜测处置）
+func TestCompensatePendingWhenTargetForeign(t *testing.T) {
+	svc, workDir, _ := newPlacementTestEnv(t)
+	ctx := context.Background()
+
+	relDir := todayBackupRelDir()
+	foreignRel := path.Join(relDir, "foreign.mp4")
+	writeWorkFile(t, workDir, foreignRel, "他人文件")
+
+	// 账本身份与目标位文件不符（他方文件落位）且目标键无清单行占用
+	j := craftJournal(t, workDir, func(x *recoveryJournal) {
+		x.Kind = kindMove
+		x.Phase = string(phasePublished)
+		x.SourcePath = filepath.Join(workDir, "store", "mine.mp4")
+		x.TargetPath = filepath.Join(workDir, filepath.FromSlash(foreignRel))
+		x.Workdir = workDir
+		x.SizeBytes = 12345
+		x.MtimeUnixNano = 1700000000000000000
+	})
+
+	err := svc.compensateRecordFailure(ctx, workDir, j, true, errors.New("注入清单写入失败"))
+	if err == nil || !strings.Contains(err.Error(), "身份核验未通过") {
+		t.Fatalf("身份核验不过应报待恢复错误，实际: %v", err)
+	}
+	if got := readWorkFile(t, filepath.Join(workDir, filepath.FromSlash(foreignRel))); got != "他人文件" {
+		t.Fatalf("他人文件不得被回移破坏，实际 %q", got)
+	}
+	if j, _ := loadJournal(workDir, j.OpID); j == nil {
+		t.Fatal("待决账本应保留供启动恢复收敛")
+	}
+	// 启动恢复：身份不符同样保留待决（不猜测处置）
+	if err := svc.RecoverPendingOperations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := loadJournal(workDir, j.OpID); j == nil {
+		t.Fatal("启动恢复应保留身份不符的待决账本")
 	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	domain "github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/storeRegistry"
@@ -42,12 +43,44 @@ type RestoreScope struct {
 // ReplaceStoreOps 替换链能力接口（resource 模块提供）。任务语义（板块选择、确认、任务状态）不进入能力——
 // 输入输出为纯领域参数（workId/roles/StoreRef 清单），供插件任务与 share-receive 两发起方复用
 type ReplaceStoreOps interface {
+	// PlanReplaceVictims 替换软删受害者预读（只读，不改任何状态；阶段5 锁键派生面）：
+	// 返回作品指定角色集合的活行 store 清单（store/resource/文件路径），供调用方取得
+	// 受害者文件互斥后再执行软删
+	PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]StoreRef, error)
 	// SoftDeleteWorkStoreRoles 替换前置软删：软删作品下指定角色集合的活行 store，返回被软删行清单（供回滚登记）。
 	// roles 为显式角色集合（空集=不软删任何行）；「空选择=全量板块」的展开归发起方（如 taskManager
 	// 展开为 store_type 封闭枚举全集后传入），能力不承接该语义
 	SoftDeleteWorkStoreRoles(ctx context.Context, workId int64, roles []string) ([]StoreRef, error)
+	// SoftDeleteWorkStoreRolesLocked 调用方已持有受害者文件互斥的替换软删（阶段5 锁凭据
+	// 显式传递——下载提交窗/导入提交窗持有 作品锁+受害者文件锁 覆盖「预读→软删→落位→提交」
+	// 全窗口时，本方法不再重复取锁）。lockedRelPaths 为调用方持有锁的受害者相对路径集
+	// （relPath 域，入口规范化正斜杠）：派生受害者路径不在集合内即显式失败（锁范围漂移，
+	// 不静默无保护软删）。返回被软删行清单（供回滚登记），语义同 SoftDeleteWorkStoreRoles
+	SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]StoreRef, error)
 	// RestoreReplacedStores 失败回滚复活（按清单）：备份还原文件、复活 victim，并重算所属资源完整度
 	RestoreReplacedStores(ctx context.Context, scope RestoreScope) error
+}
+
+// ReplaceStoreLockedDeleter 持锁软删原语（persistentStore.Service 实现，SetLockedDeleter 注入）：
+// 上层入口持有受害者文件互斥时的凭据传递入口——共享互斥不可重入，自取锁原语在持锁上下文
+// 重复取同键锁会自我等待。未注入时持锁入口显式报装配错误（不静默降级为无保护或自取锁）
+type ReplaceStoreLockedDeleter interface {
+	DeleteWithBackupSourceLocked(ctx context.Context, id int64, lockedRelPath string) (int64, error)
+	SoftDeleteAndDiscardFileSourceLocked(ctx context.Context, id int64, lockedRelPath string) error
+}
+
+// ReplaceMutationLocks 资源变更共享互斥（resourceMutation.Mutex 实现，SetMutationLocks 注入）：
+// SoftDeleteWorkStoreRoles 独立入口自取受害者文件互斥用。nil=未装配退化无保护链（仅限测试
+// 与独立使用，生产装配必须注入）
+type ReplaceMutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// targetFreeRestorer 目标位空闲才复原的补偿纪律（backup.Service 实现 RestoreBackupByIdIfTargetFree，
+// 类型断言获得）：回滚复原在目标被占用（他方新代/他方文件）时拒绝移动、两边文件保留——
+// 计划 §6.2「补偿不覆盖新代」。断言失败回退 RestoreBackupById 既有语义（测试桩兜底）
+type targetFreeRestorer interface {
+	RestoreBackupByIdIfTargetFree(ctx context.Context, id int64, targetAbs string) (bool, error)
 }
 
 // 依赖接口（由外部模块实现；与 taskManager 侧同名接口同签名不同包，结构性一致）
@@ -130,6 +163,11 @@ type ReplacementService struct {
 	workLock     ReplaceWorkLockChecker     // 替换前置作品锁守卫
 	assocRemove  ReplaceAssocRemover        // 回滚摘除新建行关联
 	rowDiscard   ReplaceRowHardDeleter      // 回滚物理删新建行
+	// lockedDeleter 持锁软删原语（app.go 装配注入）：上层持锁入口的凭据传递面
+	lockedDeleter ReplaceStoreLockedDeleter
+	// locks 资源变更共享互斥（app.go 装配注入）：SoftDeleteWorkStoreRoles 独立入口自取
+	// 受害者文件互斥
+	locks ReplaceMutationLocks
 }
 
 // NewReplacementService 创建替换链能力服务
@@ -161,19 +199,39 @@ func NewReplacementService(
 	}
 }
 
-// SoftDeleteWorkStoreRoles 替换前置软删：软删作品资源下指定角色集合的活行 store（roles 为显式
-// 集合，空集=不软删任何行——空选择的展开归发起方）。
-// 已完成行经 DeleteWithBackup 移文件入 backup 并写行内 backup_id（同生共死，失败保全优先报错中断）；
-// 未完成行废弃文件后无备份软删（partial 无复原价值）；已软删的历史残留行跳过。
-// resource_store 关联不摘——软删行经挂载链可联作品、随作品级联净化，失败回滚复活即挂载回位。
-// 返回被软删行清单（供回滚登记）；中途出错返回已软删的部分清单与错误
-func (s *ReplacementService) SoftDeleteWorkStoreRoles(ctx context.Context, workId int64, roles []string) ([]StoreRef, error) {
-	// 前置作品锁守卫：作品正被分享拉取持有时软删会移走在途拉取读取的源文件，拒绝执行
-	// （返回哨兵错误供上层透传，用户知情强制解锁后重试本操作）
-	if s.workLock.IsLocked(ctx, workId) {
-		logger.Log.Infof("[Resource] 替换前置软删被作品锁拒绝: workId=%d 正被分享拉取持有", workId)
-		return nil, shareLock.ErrWorkLocked
+// SetLockedDeleter 注入持锁软删原语（app.go 装配调用）。nil 保持退化（持锁入口报装配错误）
+func (s *ReplacementService) SetLockedDeleter(d ReplaceStoreLockedDeleter) {
+	s.lockedDeleter = d
+}
+
+// SetMutationLocks 注入资源变更共享互斥（app.go 装配调用）。nil 退化无保护链（仅限测试）
+func (s *ReplacementService) SetMutationLocks(l ReplaceMutationLocks) {
+	s.locks = l
+}
+
+// replaceVictimRow 受害者行预读载荷：回滚引用 + 软删分流判据（已完成行移备份、未完成行废弃）
+type replaceVictimRow struct {
+	ref       StoreRef
+	completed bool
+}
+
+// PlanReplaceVictims 替换软删受害者预读（只读）：作品资源 × 指定角色集合的活行 store 清单，
+// 供调用方派生受害者文件互斥键。软删分流的派生面与 SoftDeleteWorkStoreRoles 系列同源单一
+func (s *ReplacementService) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]StoreRef, error) {
+	rows, err := s.planVictimRows(ctx, workId, roles)
+	if err != nil {
+		return nil, err
 	}
+	refs := make([]StoreRef, 0, len(rows))
+	for _, vr := range rows {
+		refs = append(refs, vr.ref)
+	}
+	return refs, nil
+}
+
+// planVictimRows 受害者行派生（只读）：作品 → 资源 → 关联 → 角色过滤 → 活行筛选。
+// 历史残留死代不动（软删语义）；派生面单一（SoftDeleteWorkStoreRoles 系列共用）
+func (s *ReplacementService) planVictimRows(ctx context.Context, workId int64, roles []string) ([]replaceVictimRow, error) {
 	resources, err := s.resources.ListByWorkId(ctx, workId)
 	if err != nil {
 		return nil, fmt.Errorf("查询作品资源失败: %w", err)
@@ -207,30 +265,146 @@ func (s *ReplacementService) SoftDeleteWorkStoreRoles(ctx context.Context, workI
 		return nil, nil
 	}
 	rows := s.storeRows.ListByIdsIncludeDeleted(ctx, storeIds)
-	victims := make([]StoreRef, 0, len(rows))
+	victims := make([]replaceVictimRow, 0, len(rows))
 	for _, row := range rows {
 		if row.DeletedAt != 0 {
 			continue // 历史残留代不动
 		}
-		ref := StoreRef{
-			StoreID:    row.GetID(),
-			ResourceID: resourceIdByStore[row.GetID()],
-			FilePath:   row.FilePath.String,
+		victims = append(victims, replaceVictimRow{
+			ref: StoreRef{
+				StoreID:    row.GetID(),
+				ResourceID: resourceIdByStore[row.GetID()],
+				FilePath:   row.FilePath.String,
+			},
+			completed: row.CompletedAt > 0,
+		})
+	}
+	return victims, nil
+}
+
+// SoftDeleteWorkStoreRoles 替换前置软删：软删作品资源下指定角色集合的活行 store（roles 为显式
+// 集合，空集=不软删任何行——空选择的展开归发起方）。
+// 已完成行经 DeleteWithBackup 移文件入 backup 并写行内 backup_id（同生共死，失败保全优先报错中断）；
+// 未完成行废弃文件后无备份软删（partial 无复原价值）；已软删的历史残留行跳过。
+// resource_store 关联不摘——软删行经挂载链可联作品、随作品级联净化，失败回滚复活即挂载回位。
+// 返回被软删行清单（供回滚登记）；中途出错返回已软删的部分清单与错误。
+// 阶段5：互斥已装配时自取受害者文件互斥（锁内重读派生后经持锁原语软删，「读取到软删更新」
+// 全窗口受保护）；上层入口已持有 作品+文件互斥 时改走 SoftDeleteWorkStoreRolesLocked
+// （锁不可重入，重复取同键锁会自我等待）
+func (s *ReplacementService) SoftDeleteWorkStoreRoles(ctx context.Context, workId int64, roles []string) ([]StoreRef, error) {
+	// 前置作品锁守卫：作品正被分享拉取持有时软删会移走在途拉取读取的源文件，拒绝执行
+	// （返回哨兵错误供上层透传，用户知情强制解锁后重试本操作）
+	if s.workLock.IsLocked(ctx, workId) {
+		logger.Log.Infof("[Resource] 替换前置软删被作品锁拒绝: workId=%d 正被分享拉取持有", workId)
+		return nil, shareLock.ErrWorkLocked
+	}
+	rows, err := s.planVictimRows(ctx, workId, roles)
+	if err != nil {
+		return nil, err
+	}
+	if s.locks != nil {
+		// 受害者文件互斥（多键整体获取，NormalizeKeys 排序去重防死锁；锁等待期间不持
+		// 数据库连接——database.md 单写池纪律）
+		paths := make([]string, 0, len(rows))
+		keys := make([]string, 0, len(rows))
+		for _, vr := range rows {
+			if vr.ref.FilePath != "" {
+				paths = append(paths, vr.ref.FilePath)
+				keys = append(keys, resourceMutation.FileLockKey(s.workDir.GetWorkDir(), vr.ref.FilePath))
+			}
 		}
-		if row.CompletedAt > 0 {
-			backupID, err := s.replacer.DeleteWithBackup(ctx, row.GetID())
+		if len(resourceMutation.NormalizeKeys(keys)) > 0 {
+			guard, lerr := s.locks.Acquire(ctx, keys...)
+			if lerr != nil {
+				return nil, fmt.Errorf("替换软删等待受害者互斥失败: %w", lerr)
+			}
+			defer guard.Release()
+			fresh, ferr := s.planVictimRows(ctx, workId, roles)
+			if ferr != nil {
+				return nil, ferr
+			}
+			return s.softDeleteVictimRowsLocked(ctx, fresh, pathSet(paths))
+		}
+	}
+	// 互斥未装配（测试/独立使用退化）：无保护直接软删（自取锁原语内部同样无锁）
+	return s.softDeleteVictimRowsPlain(ctx, rows)
+}
+
+// SoftDeleteWorkStoreRolesLocked 调用方已持有受害者文件互斥的替换软删（锁凭据显式传递）。
+// lockedRelPaths 为调用方持有锁的受害者相对路径集：派生受害者路径不在集合内即显式失败
+// （持锁原语逐行校验）。调用方契约：锁范围须覆盖本调用的完整生命周期（上层提交窗自作品锁
+// 建立，软删到提交/补偿完成才释放）。前置作品锁守卫同独立入口
+func (s *ReplacementService) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]StoreRef, error) {
+	if s.lockedDeleter == nil {
+		return nil, fmt.Errorf("持锁软删原语未注入，无法在持有文件互斥的范围内执行替换软删（装配缺陷）")
+	}
+	if s.workLock.IsLocked(ctx, workId) {
+		logger.Log.Infof("[Resource] 替换前置软删被作品锁拒绝: workId=%d 正被分享拉取持有", workId)
+		return nil, shareLock.ErrWorkLocked
+	}
+	rows, err := s.planVictimRows(ctx, workId, roles)
+	if err != nil {
+		return nil, err
+	}
+	return s.softDeleteVictimRowsLocked(ctx, rows, pathSet(lockedRelPaths))
+}
+
+// pathSet 相对路径集合规范化（relPath 域入口 ToSlash 一次；持锁凭据逐行判归属用）
+func pathSet(paths []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		set[filepath.ToSlash(p)] = struct{}{}
+	}
+	return set
+}
+
+// softDeleteVictimRowsLocked 持锁软删执行：逐受害者按完成分流走持锁原语（行路径无效时
+// 无文件身份，持锁原语内跳过凭据校验按原语义处置）
+func (s *ReplacementService) softDeleteVictimRowsLocked(ctx context.Context, rows []replaceVictimRow, lockedPaths map[string]struct{}) ([]StoreRef, error) {
+	victims := make([]StoreRef, 0, len(rows))
+	for _, vr := range rows {
+		ref := vr.ref
+		if ref.FilePath != "" {
+			if _, held := lockedPaths[filepath.ToSlash(ref.FilePath)]; !held {
+				return victims, fmt.Errorf("受害者路径 %s 不在调用方锁集内（锁范围漂移），拒绝无保护软删", ref.FilePath)
+			}
+		}
+		if vr.completed {
+			backupID, err := s.lockedDeleter.DeleteWithBackupSourceLocked(ctx, ref.StoreID, ref.FilePath)
 			if err != nil {
-				return victims, fmt.Errorf("软删 store(id=%d) 失败: %w", row.GetID(), err)
+				return victims, fmt.Errorf("软删 store(id=%d) 失败: %w", ref.StoreID, err)
 			}
 			ref.BackupID = backupID
 		} else {
-			if err := s.replacer.SoftDeleteAndDiscardFile(ctx, row.GetID()); err != nil {
-				return victims, fmt.Errorf("废弃未完成 store(id=%d) 失败: %w", row.GetID(), err)
+			if err := s.lockedDeleter.SoftDeleteAndDiscardFileSourceLocked(ctx, ref.StoreID, ref.FilePath); err != nil {
+				return victims, fmt.Errorf("废弃未完成 store(id=%d) 失败: %w", ref.StoreID, err)
 			}
 		}
 		victims = append(victims, ref)
 	}
-	logger.Log.Infof("[Resource] 替换前置软删完成: workId=%d 软删 %d 个 store 行", workId, len(victims))
+	logger.Log.Infof("[Resource] 替换前置软删完成: 软删 %d 个 store 行", len(victims))
+	return victims, nil
+}
+
+// softDeleteVictimRowsPlain 无互斥装配的退化软删（自取锁原语内部同样无锁——仅限测试与独立使用）
+func (s *ReplacementService) softDeleteVictimRowsPlain(ctx context.Context, rows []replaceVictimRow) ([]StoreRef, error) {
+	victims := make([]StoreRef, 0, len(rows))
+	for _, row := range rows {
+		ref := row.ref
+		if row.completed {
+			backupID, err := s.replacer.DeleteWithBackup(ctx, ref.StoreID)
+			if err != nil {
+				return victims, fmt.Errorf("软删 store(id=%d) 失败: %w", ref.StoreID, err)
+			}
+			ref.BackupID = backupID
+		} else {
+			if err := s.replacer.SoftDeleteAndDiscardFile(ctx, ref.StoreID); err != nil {
+				return victims, fmt.Errorf("废弃未完成 store(id=%d) 失败: %w", ref.StoreID, err)
+			}
+		}
+		victims = append(victims, ref)
+	}
+	logger.Log.Infof("[Resource] 替换前置软删完成: 软删 %d 个 store 行", len(victims))
 	return victims, nil
 }
 
@@ -262,10 +436,16 @@ func (s *ReplacementService) RestoreReplacedStores(ctx context.Context, scope Re
 			relPath := ref.FilePath
 			storeRegistry.Suppress(relPath)
 			targetAbs := filepath.Join(s.workDir.GetWorkDir(), relPath)
-			rerr := s.backups.RestoreBackupById(ctx, ref.BackupID, targetAbs)
+			restored, rerr := s.restoreVictimFile(ctx, ref.BackupID, targetAbs)
 			storeRegistry.Release(relPath)
 			if rerr != nil {
 				logger.Log.Warnf("[Resource] 还原 store 文件失败(跳过该行): %v", rerr)
+				continue
+			}
+			if !restored {
+				// 补偿不覆盖新代（计划 §6.2 末行）：目标位已有文件（不属于本操作的新代/
+				// 他方文件）——不覆盖、不删除，保留备份与现场报告冲突，该行不复活
+				logger.Log.Warnf("[Resource] 补偿复原目标位被占用，保留两边文件与备份（该行不复活）: storeId=%d path=%s", ref.StoreID, relPath)
 				continue
 			}
 			restoredBackups = append(restoredBackups, ref.BackupID)
@@ -286,6 +466,19 @@ func (s *ReplacementService) RestoreReplacedStores(ctx context.Context, scope Re
 		s.recompute.RecomputeResourceComplete(ctx, resourceId)
 	}
 	return nil
+}
+
+// restoreVictimFile 回滚复原单文件（阶段5 补偿纪律）：备份能力支持「目标位空闲才复原」
+// 时优先走该入口（目标被占用返回 false 两边文件保留——不覆盖他方新代）；能力不支持时
+// 回退 RestoreBackupById 既有语义（测试桩兜底）
+func (s *ReplacementService) restoreVictimFile(ctx context.Context, backupID int64, targetAbs string) (bool, error) {
+	if tfr, ok := s.backups.(targetFreeRestorer); ok {
+		return tfr.RestoreBackupByIdIfTargetFree(ctx, backupID, targetAbs)
+	}
+	if err := s.backups.RestoreBackupById(ctx, backupID, targetAbs); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // discardReplacedNewStores 丢弃替换执行期新建的 store 行（行+磁盘文件+resource_store 关联）：

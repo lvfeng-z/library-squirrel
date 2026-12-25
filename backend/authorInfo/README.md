@@ -74,3 +74,9 @@ site_author/local_author 元数据与引用列写入、persistentStore 入库事
   BackupReferencer 登记项）。
 - 接口由调用方（siteAuthor/localAuthor）各自定义同形窄接口、本服务以同一方法集实现
   （SERVICE_DEPENDENCY_VIA_INTERFACE，Go 结构化匹配天然满足）。
+- **头像文件互斥（联合治理方案阶段5）**：头像提交窗（站点拉取 commitIngest）、本地头像导入
+  （换删旧→落位→建行挂载全程）、独立头像删除（`deleteAvatarByReference`）以头像文件键
+  （`resourceMutation.FileLockKey`）互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationLocks`
+  装配）——本地头像导入/移除无同作者去重，互斥补位串行化同路径并发换删。头像路径域
+  （store/avatar/*）与作品路径域（store/work/*）不相交，跨入口作品路径竞争不涉及头像；
+  同站点作者重拉有既有 in-flight 去重。互斥未装配（nil）退化无互斥（仅限测试）。

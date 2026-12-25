@@ -12,6 +12,7 @@ import (
 	"github.com/library-squirrel/backend/base/model/dto"
 	domain "github.com/library-squirrel/backend/base/model/entity"
 	pkgerr "github.com/library-squirrel/backend/error"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/storeRegistry"
@@ -176,6 +177,34 @@ type ResourceWorkReader interface {
 	GetById(ctx context.Context, resourceId int64) (*domain.Resource, error)
 }
 
+// MutationLocks 资源变更共享互斥（阶段5 接线，resourceMutation.Mutex 实现，经
+// SetMutationProtection 注入；SERVICE_DEPENDENCY_VIA_INTERFACE）。复原/彻底删除在键集
+// 预读之后、首个文件/行动作之前取得 作品复合键+文件键 的整体互斥（多键规范化排序获取，
+// 与下载/导入提交窗、作品软删、合并同一单例——同一作品/路径的变更依次执行）。nil=未装配
+// 退化无互斥（仅限测试与独立使用，生产装配必须注入）
+type MutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// WorkLockKeyResolver 作品复合锁键解析（work.Service.WorkLockKeyOf 经 app.go 适配注入；
+// 空串=复合键缺失，无作品维度互斥面，文件键仍承载保护）
+type WorkLockKeyResolver interface {
+	WorkLockKeyForWork(ctx context.Context, workId int64) (string, error)
+}
+
+// WorkLockedSoftDeleter 持锁软删作品（work.Service 实现，SetMutationProtection 注入）：
+// 复原覆盖转移在外层互斥内软删占位作品的凭据传递入口（锁不可重入）
+type WorkLockedSoftDeleter interface {
+	SoftDeleteWorkSourceLocked(ctx context.Context, workId int64, lockedFilePaths []string) error
+}
+
+// StoreLockedDeleter 持锁软删原语（persistentStore.Service 实现，SetMutationProtection
+// 注入）：置换在外层互斥内的凭据传递入口（锁不可重入，自取锁原语会自我等待）
+type StoreLockedDeleter interface {
+	DeleteWithBackupSourceLocked(ctx context.Context, id int64, lockedRelPath string) (int64, error)
+	SoftDeleteAndDiscardFileSourceLocked(ctx context.Context, id int64, lockedRelPath string) error
+}
+
 // Service 回收站服务（软删除模型：作品条目 = work 已删行聚合其内；文件条目 = persistent_store
 // 已删行且非「作品已删」聚合形态——work 不可达（离链孤儿自愈落入）或 work 存活（MarkInvalid 失效行、
 // J' 替换/merge 软删残留），条目单位是 store 行、TTL 按行自身 deleted_at）
@@ -195,7 +224,12 @@ type Service struct {
 	storeAssocCleaner     StoreAssociationCleaner
 	workLock              WorkLockChecker    // 复原置换/覆盖转移前置作品锁守卫
 	resourceWorkReader    ResourceWorkReader // 活行挂载键反查所属作品（作品锁按作品粒度）
-	stopCh                chan struct{}
+	// 阶段5 交叉入口保护（SetMutationProtection 注入；nil 退化无互斥，仅限测试）
+	mutationLocks   MutationLocks
+	workKeyResolver WorkLockKeyResolver
+	workSoftDeleter WorkLockedSoftDeleter
+	storeLockedDel  StoreLockedDeleter
+	stopCh          chan struct{}
 }
 
 // NewService 创建回收站服务
@@ -218,6 +252,75 @@ func NewService(workRestorer WorkRestorer, backupReader BackupReader, recycleQue
 		resourceWorkReader:    resourceWorkReader,
 		stopCh:                make(chan struct{}),
 	}
+}
+
+// SetMutationProtection 注入阶段5 交叉入口保护（app.go 装配调用）：共享互斥、作品复合锁键
+// 解析、持锁软删作品与持锁软删原语。任一为 nil 退化无互斥（仅限测试与独立使用）
+func (s *Service) SetMutationProtection(locks MutationLocks, keyResolver WorkLockKeyResolver,
+	workSoftDeleter WorkLockedSoftDeleter, storeLockedDeleter StoreLockedDeleter) {
+	s.mutationLocks = locks
+	s.workKeyResolver = keyResolver
+	s.workSoftDeleter = workSoftDeleter
+	s.storeLockedDel = storeLockedDeleter
+}
+
+// acquireScope 组装并整体获取互斥键集（阶段5）：作品复合键 + 文件键多键一次申请
+// （NormalizeKeys 排序去重防死锁；锁等待期间不持数据库连接——database.md 单写池纪律）。
+// 互斥未装配或键集为空返回 nil 凭据（退化无互斥链）
+func (s *Service) acquireScope(ctx context.Context, workKeys []string, filePaths []string) (*resourceMutation.Guard, error) {
+	if s.mutationLocks == nil {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(workKeys)+len(filePaths))
+	keys = append(keys, workKeys...)
+	workDir := s.workDirGetter()
+	for _, p := range filePaths {
+		if p != "" {
+			keys = append(keys, resourceMutation.FileLockKey(workDir, p))
+		}
+	}
+	if len(resourceMutation.NormalizeKeys(keys)) == 0 {
+		return nil, nil
+	}
+	guard, err := s.mutationLocks.Acquire(ctx, keys...)
+	if err != nil {
+		return nil, fmt.Errorf("回收站操作等待资源互斥失败: %w", err)
+	}
+	return guard, nil
+}
+
+// workKeyOf 作品复合锁键（解析失败不阻断——键缺失退化为纯文件键保护）
+func (s *Service) workKeyOf(ctx context.Context, workId int64) string {
+	if s.workKeyResolver == nil {
+		return ""
+	}
+	key, err := s.workKeyResolver.WorkLockKeyForWork(ctx, workId)
+	if err != nil {
+		logger.Log.Warnf("[RecycleBin] 作品复合锁键解析失败（退化为文件键保护）: workId=%d %v", workId, err)
+		return ""
+	}
+	return key
+}
+
+// storePathOf 已删 store 行的文件相对路径（互斥键圈定面；无路径返回空集语义）
+func storePathOf(st *domain.PersistentStore) []string {
+	if st == nil || !st.FilePath.Valid || st.FilePath.String == "" {
+		return nil
+	}
+	return []string{st.FilePath.String}
+}
+
+// liveStoreFilePaths 收集作品活行 store 的文件相对路径（覆盖转移占位作品的让位文件键圈定；
+// 行读取异常返回空集——键缺失退化为纯作品键保护）
+func (s *Service) liveStoreFilePaths(ctx context.Context, workId int64) []string {
+	rows := s.workRestorer.ListWorkStoresIncludeDeleted(ctx, workId)
+	paths := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if row.DeletedAt == 0 && row.FilePath.Valid && row.FilePath.String != "" {
+			paths = append(paths, row.FilePath.String)
+		}
+	}
+	return paths
 }
 
 // PageWorks 分页查询回收站作品条目（转发作品搜索查询链）
@@ -299,7 +402,7 @@ func (s *Service) RestoreWork(ctx context.Context, workId int64, overwrite bool)
 	if err := settings.RefuseIfUnconfigured(s.workDirGetter(), "recycleBin"); err != nil {
 		return 0, err
 	}
-	// 1. 校验为已删条目
+	// 1. 校验为已删条目（预检；互斥建立后锁内重验——条目可能在预读与取锁之间被他方处置）
 	work, err := s.workRestorer.GetDeletedWork(ctx, workId)
 	if err != nil {
 		return 0, err
@@ -308,8 +411,17 @@ func (s *Service) RestoreWork(ctx context.Context, workId int64, overwrite bool)
 		return 0, ErrRecycleItemNotFound
 	}
 
-	// 2. 冲突检测：业务键是否被活作品占位（重新下载场景）
-	// GetBySiteAndSiteWorkID 查不到时返回 gorm.ErrRecordNotFound，表示无冲突，按 nil 处理
+	// 2. 锁键圈定（预读，不改状态）：复活集还原目标路径 + 覆盖转移占位作品的让位文件路径。
+	// 占位预检仅取身份用于键圈定，权威判定在锁内重读（§6.2「补偿不覆盖新代」同款纪律）
+	revivable := s.workRestorer.ListRevivableWorkStores(ctx, workId)
+	revivablePaths := make([]string, 0, len(revivable))
+	for _, st := range revivable {
+		if st.FilePath.Valid && st.FilePath.String != "" {
+			revivablePaths = append(revivablePaths, st.FilePath.String)
+		}
+	}
+	occupyPaths := []string(nil)
+	occupyingPreID := int64(0)
 	if work.SiteID.Valid && work.SiteWorkID.Valid {
 		existing, err := s.workRestorer.GetBySiteAndSiteWorkID(ctx, work.SiteID.Int64, work.SiteWorkID.String)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -325,20 +437,70 @@ func (s *Service) RestoreWork(ctx context.Context, workId int64, overwrite bool)
 				logger.Log.Infof("[RecycleBin] 复原覆盖转移被作品锁拒绝: 占位作品 %d 正被分享拉取持有", existing.GetID())
 				return 0, shareLock.ErrWorkLocked
 			}
-			// 覆盖：占位新作品转入回收站（文件移 backup 让出 store/ 路径、业务键释放），反悔可再复原
-			if err := s.workRestorer.SoftDeleteWork(ctx, existing.GetID()); err != nil {
-				return 0, fmt.Errorf("覆盖转移冲突作品失败: %w", err)
-			}
+			occupyingPreID = existing.GetID()
+			occupyPaths = s.liveStoreFilePaths(ctx, occupyingPreID)
 		}
 	}
 
-	// 3. [事务外] 文件还原（backup → store/ 原路径；缺文件警告后继续=部分复原）
+	// 3. 阶段5 互斥：作品复合键（占位作品与目标同业务键——一把键串行同键全部变更）+
+	// 受害文件键整体获取（锁等待期间不持数据库连接）
+	workKey := s.workKeyOf(ctx, workId)
+	guard, lerr := s.acquireScope(ctx, []string{workKey}, append(append([]string{}, revivablePaths...), occupyPaths...))
+	if lerr != nil {
+		return 0, lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	// 锁内重验：目标仍为已删条目（预读与取锁之间被他方复原/彻底删除则可判定拒绝）
+	work, err = s.workRestorer.GetDeletedWork(ctx, workId)
+	if err != nil {
+		return 0, err
+	}
+	if work == nil {
+		return 0, ErrRecycleItemNotFound
+	}
+
+	// 4. 冲突检测（锁内权威判定）：业务键占位关系重读；占位漂移（不同于键圈定所用的预读
+	// 占位——互斥键可能缺让位文件面）保守拒绝，用户重试即按新占位重新圈定
+	var occupying *domain.Work
+	if work.SiteID.Valid && work.SiteWorkID.Valid {
+		existing, err := s.workRestorer.GetBySiteAndSiteWorkID(ctx, work.SiteID.Int64, work.SiteWorkID.String)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, err
+		}
+		if existing != nil && existing.GetID() != workId {
+			if !overwrite {
+				return 0, ErrRestoreConflict
+			}
+			if occupyingPreID != 0 && existing.GetID() != occupyingPreID {
+				return 0, ErrRestoreConflict
+			}
+			occupying = existing
+		}
+	}
+
+	// 5. 覆盖：占位新作品转入回收站（文件移 backup 让出 store/ 路径、业务键释放），反悔可再
+	// 复原。外层互斥在位走持锁凭据（锁不可重入）；互斥未装配退化普通入口
+	if occupying != nil {
+		var serr error
+		if s.workSoftDeleter != nil {
+			serr = s.workSoftDeleter.SoftDeleteWorkSourceLocked(ctx, occupying.GetID(), occupyPaths)
+		} else {
+			serr = s.workRestorer.SoftDeleteWork(ctx, occupying.GetID())
+		}
+		if serr != nil {
+			return 0, fmt.Errorf("覆盖转移冲突作品失败: %w", serr)
+		}
+	}
+
+	// 6. [事务外] 文件还原（backup → store/ 原路径；缺文件警告后继续=部分复原）
 	restoredBackups, err := s.restoreWorkFiles(ctx, workId)
 	if err != nil {
 		return 0, err
 	}
 
-	// 4. 复活 store 记录（复活集=同键最新死代）+ 清作品软删标志（从属行从未离开，仅状态复位）
+	// 7. 复活 store 记录（复活集=同键最新死代）+ 清作品软删标志（从属行从未离开，仅状态复位）
 	if err := s.workRestorer.RestoreWorkStores(ctx, workId); err != nil {
 		return 0, err
 	}
@@ -346,7 +508,7 @@ func (s *Service) RestoreWork(ctx context.Context, workId int64, overwrite bool)
 		return 0, err
 	}
 
-	// 5. 清理已还原的备份清单行——RestoreWorkStores 已清 store 行 backup_id，外键放行；
+	// 8. 清理已还原的备份清单行——RestoreWorkStores 已清 store 行 backup_id，外键放行；
 	// 先删备份会撞 persistent_store.backup_id 外键拒绝（与 RestoreReplacedStores 同因）。
 	// 失败残余清单行由无主治理兜底
 	for _, backupID := range restoredBackups {
@@ -388,7 +550,7 @@ func (s *Service) restoreWorkFiles(ctx context.Context, workId int64) ([]int64, 
 // PurgeWork 彻底删除回收站作品条目（不可恢复）
 // 物理级联删 work 谱系行 + store 记录行 + 按行内 backup_id 清理备份磁盘文件与清单行
 func (s *Service) PurgeWork(ctx context.Context, workId int64) error {
-	// 1. 校验为已删条目
+	// 1. 校验为已删条目（预检）
 	work, err := s.workRestorer.GetDeletedWork(ctx, workId)
 	if err != nil {
 		return err
@@ -400,10 +562,33 @@ func (s *Service) PurgeWork(ctx context.Context, workId int64) error {
 	// 2. 级联前收集 store 行与行内 backup_id（物理级联会删行，之后无处可查）
 	stores := s.workRestorer.ListWorkStoresIncludeDeleted(ctx, workId)
 	backupIds := make([]int64, 0, len(stores))
+	filePaths := make([]string, 0, len(stores))
 	for _, st := range stores {
 		if st.BackupID.Valid {
 			backupIds = append(backupIds, st.BackupID.Int64)
 		}
+		if st.FilePath.Valid && st.FilePath.String != "" {
+			filePaths = append(filePaths, st.FilePath.String)
+		}
+	}
+
+	// 阶段5 互斥：作品复合键 + 全部文件键（store 路径面）整体获取——与并发的复原/置换对
+	// 同一作品/路径的变更串行（复原会还原文件、复活行，purge 在无互斥下与其交错会「删掉
+	// 刚复原的文件/复活中的行」）。锁内重验条目仍为已删（§6.2：现场已变不覆盖、报告冲突）
+	workKey := s.workKeyOf(ctx, workId)
+	guard, lerr := s.acquireScope(ctx, []string{workKey}, filePaths)
+	if lerr != nil {
+		return lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	work, err = s.workRestorer.GetDeletedWork(ctx, workId)
+	if err != nil {
+		return err
+	}
+	if work == nil {
+		return ErrRecycleItemNotFound
 	}
 
 	// 3. Phase A 先删文件（store 行 file_path + 行内备份文件）：任一真实失败即返回、记录未动——
@@ -447,10 +632,31 @@ func (s *Service) PurgeWorkRecords(ctx context.Context, workId int64) error {
 	}
 	stores := s.workRestorer.ListWorkStoresIncludeDeleted(ctx, workId)
 	backupIds := make([]int64, 0, len(stores))
+	filePaths := make([]string, 0, len(stores))
 	for _, st := range stores {
 		if st.BackupID.Valid {
 			backupIds = append(backupIds, st.BackupID.Int64)
 		}
+		if st.FilePath.Valid && st.FilePath.String != "" {
+			filePaths = append(filePaths, st.FilePath.String)
+		}
+	}
+	// 阶段5 互斥：仅删记录仍须与复原串行（复原复活行与记录删除交错会「记录已删、行又复活」
+	// 的悬空复活）；锁内重验条目仍为已删
+	workKey := s.workKeyOf(ctx, workId)
+	guard, lerr := s.acquireScope(ctx, []string{workKey}, filePaths)
+	if lerr != nil {
+		return lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	work, err = s.workRestorer.GetDeletedWork(ctx, workId)
+	if err != nil {
+		return err
+	}
+	if work == nil {
+		return ErrRecycleItemNotFound
 	}
 	if err := s.workRestorer.DeleteWorkAndSurroundingData(ctx, workId); err != nil {
 		return fmt.Errorf("物理删除作品数据失败: %w", err)
@@ -467,8 +673,25 @@ func (s *Service) PurgeWorkRecords(ctx context.Context, workId int64) error {
 // 尽力删行内 file_path 指向的文件 + 事务内摘 resource_store 关联并物理删行 + 按行内 backup_id
 // 消费式删备份（终态清理义务，不产生「删行不清备份」的通路；失败模式=无主备份由治理兜底，与 PurgeWork 同族）
 func (s *Service) PurgeStore(ctx context.Context, storeId int64) error {
-	// 1. 校验为已删条目
+	// 1. 校验为已删条目（预检）
 	st, err := s.storeCleaner.GetDeletedStore(ctx, storeId)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return ErrRecycleStoreNotFound
+	}
+
+	// 阶段5 互斥：行文件路径键整体获取——与并发的文件条目复原置换（同路径键）、下载/导入
+	// 提交窗（同路径目标/受害者键）串行；锁内重验条目仍为已删
+	guard, lerr := s.acquireScope(ctx, nil, storePathOf(st))
+	if lerr != nil {
+		return lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	st, err = s.storeCleaner.GetDeletedStore(ctx, storeId)
 	if err != nil {
 		return err
 	}
@@ -517,6 +740,21 @@ func (s *Service) PurgeStore(ctx context.Context, storeId int64) error {
 // 「仅删记录」的降级路径（PurgeStore 的 Phase A 已保留记录）；文件残留在磁盘由用户自行处理
 func (s *Service) PurgeStoreRecords(ctx context.Context, storeId int64) error {
 	st, err := s.storeCleaner.GetDeletedStore(ctx, storeId)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return ErrRecycleStoreNotFound
+	}
+	// 阶段5 互斥：仅删记录仍须与文件条目复原置换串行（同路径键）；锁内重验条目仍为已删
+	guard, lerr := s.acquireScope(ctx, nil, storePathOf(st))
+	if lerr != nil {
+		return lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	st, err = s.storeCleaner.GetDeletedStore(ctx, storeId)
 	if err != nil {
 		return err
 	}
@@ -576,12 +814,37 @@ func (s *Service) RestoreStore(ctx context.Context, storeId int64) error {
 		return err
 	}
 
+	// 阶段5 互斥：挂载作品复合键 + 还原目标路径文件键整体获取（置换与复原对同一路径的
+	// 全部动作——置换当前代、置换路径占位、文件还原、复活——在同一互斥窗口内，消除
+	// 「置换释放→他方插入→文件还原」的空窗）。锁内重验行仍为已删且有备份
+	workKey := ""
+	if res, rerr := s.resourceWorkReader.GetById(ctx, mount.ResourceId); rerr == nil && res != nil {
+		workKey = s.workKeyOf(ctx, res.WorkID)
+	}
+	guard, lerr := s.acquireScope(ctx, []string{workKey}, []string{st.FilePath.String})
+	if lerr != nil {
+		return lerr
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
+	st, err = s.storeCleaner.GetDeletedStore(ctx, storeId)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return ErrRecycleStoreNotFound
+	}
+	if !st.BackupID.Valid || !st.FilePath.Valid {
+		return ErrRestoreStoreNoBackup
+	}
+
 	// 2. 置换同键当前代：挂载键 (resource,role,seq) 的活行让位（软删入回收站，可再复原）——
 	// 不置换会出现同键双活行，破坏挂载不变量并令完整度计数翻倍
 	if aliveId, err := s.storeQuerier.GetAliveStoreIdByKey(ctx, mount.ResourceId, mount.Role, mount.Seq); err != nil {
 		return err
 	} else if aliveId > 0 && aliveId != storeId {
-		if err := s.swapOutLiveRow(ctx, aliveId); err != nil {
+		if err := s.swapOutLiveRow(ctx, aliveId, st.FilePath.String); err != nil {
 			return err
 		}
 	}
@@ -597,7 +860,7 @@ func (s *Service) RestoreStore(ctx context.Context, storeId int64) error {
 		if holderMount.ResourceId != mount.ResourceId {
 			return ErrRestoreStorePathConflict
 		}
-		if err := s.swapOutLiveRow(ctx, holder.GetID()); err != nil {
+		if err := s.swapOutLiveRow(ctx, holder.GetID(), st.FilePath.String); err != nil {
 			return err
 		}
 	}
@@ -643,8 +906,9 @@ func (s *Service) guardWorkLockByResource(ctx context.Context, resourceId int64)
 }
 
 // swapOutLiveRow 置换活行：已完成入备份软删（自身入回收站可再复原），未完成废弃文件软删
-// （partial 文件无复原价值不入备份）
-func (s *Service) swapOutLiveRow(ctx context.Context, id int64) error {
+// （partial 文件无复原价值不入备份）。lockedRelPath 为调用方持有互斥的置换行文件路径
+// （阶段5 凭据传递——互斥未装配传空串走自取锁原语退化链）
+func (s *Service) swapOutLiveRow(ctx context.Context, id int64, lockedRelPath string) error {
 	row, err := s.storeRestorer.GetById(ctx, id)
 	if err != nil {
 		return err
@@ -653,15 +917,32 @@ func (s *Service) swapOutLiveRow(ctx context.Context, id int64) error {
 		return nil // 已非活行（并发变更），幂等跳过
 	}
 	if row.CompletedAt > 0 {
-		if _, err := s.storeRestorer.DeleteWithBackup(ctx, id); err != nil {
+		if _, err := s.swapOutDeleteWithBackup(ctx, id, lockedRelPath); err != nil {
 			return fmt.Errorf("置换当前版本(id=%d) 失败: %w", id, err)
 		}
 		return nil
 	}
-	if err := s.storeRestorer.SoftDeleteAndDiscardFile(ctx, id); err != nil {
+	if err := s.swapOutDiscard(ctx, id, lockedRelPath); err != nil {
 		return fmt.Errorf("置换未完成占位行(id=%d) 失败: %w", id, err)
 	}
 	return nil
+}
+
+// swapOutDeleteWithBackup 置换软删分派（已完成行）：外层互斥在位走持锁凭据（锁不可重入），
+// 互斥未装配退化普通入口
+func (s *Service) swapOutDeleteWithBackup(ctx context.Context, id int64, lockedRelPath string) (int64, error) {
+	if s.storeLockedDel != nil && lockedRelPath != "" {
+		return s.storeLockedDel.DeleteWithBackupSourceLocked(ctx, id, lockedRelPath)
+	}
+	return s.storeRestorer.DeleteWithBackup(ctx, id)
+}
+
+// swapOutDiscard 置换软删分派（未完成行废弃分支）：外层互斥在位走持锁凭据，互斥未装配退化普通入口
+func (s *Service) swapOutDiscard(ctx context.Context, id int64, lockedRelPath string) error {
+	if s.storeLockedDel != nil && lockedRelPath != "" {
+		return s.storeLockedDel.SoftDeleteAndDiscardFileSourceLocked(ctx, id, lockedRelPath)
+	}
+	return s.storeRestorer.SoftDeleteAndDiscardFile(ctx, id)
 }
 
 // RestoreWorkSet 复原已软删作品集（关联行保留，清标志即全恢复——层级/成员/封面）

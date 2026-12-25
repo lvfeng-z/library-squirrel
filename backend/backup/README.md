@@ -8,6 +8,7 @@
 
 - **纯保管定位（2026-08-20 纯化裁决）**：backup 是领域无关能力包（MODULE_BOUNDARY_PURITY），表结构**只记保管位置与时间**（file_name/file_path/workdir + 规范化路径键），**禁止任何来源/归属信息**（曾有的 source_type/source_id/original_* 五列已删列退役）。来源关联一律内嵌发起方业务行：`persistent_store.backup_id`、`plugin.BackupID`（引用保管清单行 ID）。
 - **独占落位唯一责任方（2026-12-03 防碰撞裁决）**：备份目标位置由本模块独占分配——规范化路径、候选名生成、独占落位、碰撞换名、失败补偿、中断恢复全部在本模块内。调用方只提供源路径并消费结果，禁止为防碰撞预检目标、拼备份文件名、加锁、占位、序列化任务或自行换名重试。
+- **同源落位串行（2026-12-23 阶段2 L 基础）**：源文件在库根内的落位由本模块经资源变更共享互斥（`resourceMutation.Mutex`，app.go 装配进程内单例，经 `SetMutationLocker` 注入）以源文件锁串行化——Windows `MoveFileEx` 无替换标志对同源同目标并发双成功（阶段1取证），同源移动必须仅消费一次。锁等待可取消、期间不持数据库连接；调用方仍零加锁。**持锁落位入口（2026-12-23 阶段3）**：已持有源文件锁的业务链（persistentStore 软删链）经 `MoveToBackupSourceLocked` 显式传递锁凭据，落位不再重复取同键锁（互斥不可重入）。未注入（nil）退化无锁，仅限测试与独立使用。库根外源文件（如插件安装包暂存）无 relPath 锁身份，不取锁，由禁止覆盖原语与占用消解兜底。
 - **保管路径唯一与歧义拒绝唯一责任方（2026-12-03 唯一约束裁决）**：规范化键（workdir+file_path 组合）的唯一索引、重复组盘点报告、消费入口的歧义拒绝统一在本模块。删除/还原/路径解析/预览/插件重装各入口只经本模块能力消费备份，模块内拒绝共享路径的记录组；调用方不自行判断共享、不自行改名绕让。
 - 与 **persistentStore**：persistentStore 管源资源文件与 DB 记录（行内 `backup_id` 引用备份）；backup 管保管副本与清单。persistentStore 经其自定义的 `FileMover` 接口消费 backup（app 装配注入），`HardDelete(id, backup=true)`（物理删除联动留档）与 `DeleteWithBackup(id)`（软删链的文件侧：移文件入 backup、行内写 backup_id 并软删）都经此移动文件。
 - 替换/板块重执行的**作品级多 store 软删与回滚编排归发起方 taskManager**（ORCHESTRATION_BY_CALLER）：经 TaskDeps 持久 StoreReplacer/StoreBackupReader/BackupFileRestorer 组合本模块与 persistentStore 能力自行串联；本模块不驻留业务编排器。
@@ -32,7 +33,10 @@
 | `CreateBackupWithOperation(opID, sourcePath)` | 带调用方操作标识的复制备份：调用方发起前生成标识，清单提交后未拿到 ID（进程中断）时可凭同标识重试或经 `ClaimBackupByOperation` 认领同一备份，不产生重复备份 |
 | `MoveToBackup(absFilePath) (id, err)` | 移动源文件入备份目录并建清单行，返回清单行 ID（store 软删链）。同卷用文件系统级禁止覆盖移动，跨卷转暂存复制、清单提交后核验删源 |
 | `MoveToBackupWithOperation(opID, absFilePath)` | 带操作标识的移动备份（幂等语义同 CreateBackupWithOperation） |
-| `ClaimBackupByOperation(opID) (id, err)` | 以已知操作标识认领同一备份（清单已提交但调用方尚未写入业务引用时找回同一清单行）；可跨重启重复认领，账本保留至清单行清理后由启动恢复清扫 |
+| `MoveToBackupSourceLocked(opID, absFilePath)` | 调用方已持有源文件锁（`resourceMutation.FileLockKey`）的带标识移动备份（2026-12-23 阶段3）：锁凭据显式传递、落位不重复取锁；调用方契约=锁范围覆盖本调用完整生命周期 |
+| `ClaimBackupByOperation(opID) (id, err)` | 以已知操作标识认领同一备份（清单已提交但调用方尚未写入业务引用时找回同一清单行）；可跨重启重复认领，账本保留至清单行清理后由启动恢复清扫。失败错误可判定（2026-12-23 阶段3）：`resourceMutation.ErrClaimOperationUnknown`=账本不存在（未发生/已干净收敛）、`ErrClaimOperationNotCommitted`=账本在但清单未提交 |
+| `RestoreBackupByIdIfTargetFree(id, targetAbs)` | 守卫复原原语（2026-12-23 阶段3）：仅当目标位空闲才把备份文件复原到目标绝对路径（目标被占用两边文件保留返回 false，禁止覆盖纪律）；歧义路径拒绝；源端 backup/ 抑制内置、目标端 store/ 抑制由调用方登记。供软删补偿与启动恢复 |
+| `BackupFilePresentById(id)` | 按 ID 检查清单行保管路径在位三态（2026-12-23 阶段3）：恢复记录补写行内引用前核验备份在位，不落指向缺失文件的死引用 |
 | `RecoverPendingOperations(ctx)` | 启动恢复：逐条收敛 `backup/recovery/` 下未决账本（幂等）。只暴露能力、不自动触发——由应用装配在 fsmonitor/治理启动前调用 |
 | `GetById(id)` | 按清单行 ID 查询（对业务行的唯一查询面） |
 | `GetBackupPath(backup)` / `ResolveBackupPathById(id) (path, error)` | 取备份文件绝对路径。`ResolveBackupPathById` 为**消费守卫入口**（资源预览、插件重装共用）：歧义路径返回 `ErrAmbiguousBackupPath` 拒绝，行缺失/无保管位置返回空串 |
@@ -63,6 +67,16 @@
 | 目标被占用 | 换候选名（原名 + 时间戳与随机段后缀）有限次重试（50 次），占用判定失败即换名；其他错误保留真实原因 | 同左 |
 
 失败语义：复制备份保留源文件；跨卷移动先发布备份、提交清单，再核验删源（删源失败返回可诊断状态并保留可恢复副本）；同卷移动后清单写入失败先尝试以禁止覆盖方式恢复原路径，源路径已被占用时保留已移动文件并记录位置供恢复；无法安全发布时明确失败并保留源文件。
+
+**清单写入失败的归属核验补偿（2026-12-23 阶段2 L 基础）**：同卷移动（源已消费）回移前核验目标位文件归属——① 目标键已被其他清单行占用 → 文件归属既有清单行，唯一副本保留、账本撤除、干净失败（不回移他人备份文件——阶段1取证缺陷形态「败者回移胜者备份致其悬空」在此阻断）；② 目标位文件身份核验不过（非本操作所放）→ 不回移，保留待决账本由启动恢复收敛；③ 归属核验通过 → 禁止覆盖回移原路径。清单建行撞唯一索引（占用预检与建行间的 TOCTOU）按确定占用消解：占用位文件经身份核验即本操作所放（占用行为陈旧行、文件已让位）→ 有界换名重发布并建行；占用位是他人文件 → 转归属核验补偿干净失败。换名兜底以同源互斥已装配为前提——同源双成功的共享副本无法凭身份消歧，未装配互斥时一律不换名。
+
+### 同源互斥与占用消解
+
+| 机制 | 落点 |
+| --- | --- |
+| 同源落位串行 | `placeStoreFile` 入口对库根内源文件取 `resourceMutation.FileLockKey(workDir, rel)` 文件锁（等待可经 context 取消）；同键串行、异键并行，多键申请由锁服务排序防死锁 |
+| 清单占用 TOCTOU 换名兜底 | `commitManifestRow`：建行失败后以占用查询复核（不以错误文本判定），可消解占用经 `nextManifestFreeName` 有界换名重试 |
+| 补偿归属核验 | `compensateRecordFailure`：占用/身份核验/回移三分支，真实磁盘/数据库错误按失败补偿、不做无界重试 |
 
 ### 恢复账本与状态机
 
@@ -110,3 +124,7 @@
 - **backup/ 文件操作的操作抑制登记归本模块**：`RestoreFile`/`RestoreBackupById`/`RestoreBackupFile`（源端移出触发 backup 域 Remove 事件）与 `DeleteBackup` 系（文件先删行后删的窗口）在方法内登记抑制——单一登记点覆盖全部调用方；storeFile 落位的目的端是 Create 事件、账本读写无清单行，backup 域均零感知，无需登记。
 - **落位文件均为独占创建或禁止覆盖发布**：不存在「检查后普通 rename」的竞态窗口；同毫秒同名并发由占用方胜出、后到者换名，双方内容各自完整保留。
 - **消费守卫的判定口径与索引键同源**：守卫按行原值重算规范化键后按键列查库（`ListByKey`），与唯一索引键列、迁移回填共用同一规范化函数——模块拒绝、数据库拒绝、迁移盘点三者口径一致。
+
+### 移动退出测试点
+
+隔离测试可用 `LIBSQ_TEST_BACKUP_FAULT_FILE` 指向标记文件，内容为 `before_move` 或 `after_move_before_manifest`。移动路径在对应位置记录操作 ID、源路径和目标路径后以 70 退出。恢复测试重启前移除标记文件。生产运行保持未设置。

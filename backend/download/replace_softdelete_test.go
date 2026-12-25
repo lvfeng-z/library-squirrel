@@ -99,6 +99,17 @@ func (f *stubStoreReplacer) SoftDeleteAndDiscardFile(ctx context.Context, id int
 	return nil
 }
 
+// PlanReplaceVictims / SoftDeleteWorkStoreRolesLocked 阶段5 接口面桩：本文件测试经真实
+// ReplacementService（newRealReplacementService）走持锁/自取锁全链，桩仅在直接以
+// stubStoreReplacer 顶替 ReplaceStoreOps 的测试位保持接口满足
+func (f *stubStoreReplacer) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	return nil, nil
+}
+
+func (f *stubStoreReplacer) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]resource.StoreRef, error) {
+	return nil, nil
+}
+
 // stubWorkLivenessReader 作品活性桩：nil work = 已软删
 type stubWorkLivenessReader struct {
 	work *entity.Work

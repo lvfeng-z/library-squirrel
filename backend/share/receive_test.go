@@ -29,6 +29,7 @@ import (
 	"github.com/library-squirrel/backend/export"
 	importer "github.com/library-squirrel/backend/import"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/staging"
 	"github.com/library-squirrel/backend/task"
 	"github.com/library-squirrel/backend/taskManager"
@@ -160,18 +161,34 @@ type fakeIngestor struct {
 
 func (f *fakeIngestor) Ingest(ctx context.Context, manifest *export.Manifest, fileSource importer.FileSource, staging importer.IngestStaging, opts *importer.IngestOptions) (*importer.ImportResult, error) {
 	f.mu.Lock()
-	if f.ingestErr != nil {
-		err := f.ingestErr
-		f.mu.Unlock()
-		return nil, err
-	}
 	f.called++
 	f.manifest = manifest
 	f.opts = opts
 	f.contents = make(map[string][]byte)
 	manifestCopy := f.manifest
 	result := f.result
+	commitWindow := (*func(context.Context, []string) error)(nil)
+	if opts != nil && opts.CommitWindow != nil {
+		hook := opts.CommitWindow
+		commitWindow = &hook
+	}
 	f.mu.Unlock()
+	// 阶段5 受保护提交窗口：真实 ingestor 在相位二完成后、相位三前调用一次——桩对齐该契约
+	// （软删已从 PlanReplace 推迟至此；失败注入先过窗口——「软删后导入失败」的回滚登记锚）
+	if commitWindow != nil {
+		targets := make([]string, 0, len(manifest.Files))
+		for _, entry := range manifest.Files {
+			if entry.Path != "" && !entry.Missing {
+				targets = append(targets, entry.Path)
+			}
+		}
+		if err := (*commitWindow)(ctx, targets); err != nil {
+			return nil, err
+		}
+	}
+	if f.ingestErr != nil {
+		return nil, f.ingestErr
+	}
 	for _, entry := range manifestCopy.Files {
 		if entry.Path == "" || entry.Missing {
 			continue
@@ -514,7 +531,7 @@ func (env *receiveTestEnv) buildReceiveHandleForWork(t *testing.T, password stri
 	task.ID = taskID
 	task.TaskType = sql.NullString{String: TaskTypeReceive, Valid: true}
 	h, cancel := newReceiveHandle(task)
-	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil)
+	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil, nil)
 	return h, cancel, exec
 }
 
@@ -539,7 +556,7 @@ func (env *receiveTestEnv) buildDupHandleForWork(t *testing.T, password string, 
 	if ops == nil {
 		ops = &fakeReplaceOps{}
 	}
-	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, checker, ops, nil)
+	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, checker, ops, resourceMutation.NewMutex(), nil)
 	return h, cancel, exec, ops
 }
 
@@ -558,7 +575,7 @@ func (env *receiveTestEnv) buildMountHandleForWork(t *testing.T, password string
 	if mounts == nil {
 		mounts = &fakeMountReader{}
 	}
-	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, checker, ops, mounts)
+	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, checker, ops, resourceMutation.NewMutex(), mounts)
 	return h, cancel, exec
 }
 
@@ -574,6 +591,10 @@ func (f *fakeDuplicateChecker) Check(ctx context.Context, items []duplicate.Dupl
 	out := make([]duplicate.DuplicateCheckResult, len(items))
 	if f.calls < len(f.results) {
 		copy(out, f.results[f.calls])
+	} else if len(f.results) > 0 {
+		// 预置序列耗尽：复用末份判定（阶段5 窗口锁内重验为第二次 Check——预确认与重验
+		// 之间查重现状不变的常态锚定；预置「重验变化」的用例显式给全序列）
+		copy(out, f.results[len(f.results)-1])
 	}
 	f.calls++
 	return out, nil
@@ -625,6 +646,16 @@ func (f *fakeReplaceOps) SoftDeleteWorkStoreRoles(ctx context.Context, workId in
 	}
 	// 按调用序生成不同 victim（验证多作品回滚清单合并登记）
 	return []resource.StoreRef{{StoreID: base + int64(n-1), ResourceID: 700, BackupID: 800 + int64(n-1), FilePath: "store/work/x.png"}}, nil
+}
+
+// PlanReplaceVictims / SoftDeleteWorkStoreRolesLocked 阶段5 接口面桩（编排测试无提交窗
+// 装配，主链仍走 SoftDeleteWorkStoreRoles 观测点）
+func (f *fakeReplaceOps) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	return nil, nil
+}
+
+func (f *fakeReplaceOps) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]resource.StoreRef, error) {
+	return f.SoftDeleteWorkStoreRoles(ctx, workId, roles)
 }
 
 func (f *fakeReplaceOps) RestoreReplacedStores(ctx context.Context, scope resource.RestoreScope) error {
@@ -871,7 +902,7 @@ func TestReceiveExecutionOverduePayloadFails(t *testing.T) {
 	task.ID = 777
 	task.TaskType = sql.NullString{String: TaskTypeReceive, Valid: true}
 	h, _ := newReceiveHandle(task)
-	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil)
+	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil, nil)
 
 	finished, failed := waitExecuteDone(t, h, exec)
 	assert.False(t, finished, "过时领域行不应成功")
@@ -957,7 +988,7 @@ func TestReceiveExecutionDialTerminal(t *testing.T) {
 	task.ID = 777
 	task.TaskType = sql.NullString{String: TaskTypeReceive, Valid: true}
 	h, _ := newReceiveHandle(task)
-	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil)
+	exec := NewReceiveExecution(env.recvSvc, env.shareTasks, env.ingestor, nil, nil, nil, nil)
 
 	// 退避压缩：失败路径不含瞬态重试（not_found 终态直达），真实等待可控
 	finished, failed := waitExecuteDone(t, h, exec)
@@ -1345,7 +1376,9 @@ func TestReceiveExecutionPauseResumeContinuation(t *testing.T) {
 	require.Len(t, h2.confirmConflicts, 0, "软删后恢复不重弹（零交集分类延续替换）")
 	h2.mu.Unlock()
 	env.ingestor.mu.Lock()
-	require.Equal(t, 1, env.ingestor.called, "仅恢复执行到达回灌")
+	// 阶段5 软删推迟：首次执行在回灌的提交窗口内中断（软删已登记、未提交），恢复执行再次
+	// 到达回灌并完成——两次到达、一次提交
+	require.Equal(t, 2, env.ingestor.called, "首次执行应中断于提交窗、仅恢复执行完成回灌")
 	require.NotNil(t, env.ingestor.opts)
 	_, ok := env.ingestor.opts.AutoMergeWorks[1]
 	require.True(t, ok, "软删后恢复应入自动增补集延续替换")
@@ -1387,7 +1420,8 @@ func TestReceiveExecutionRetryReconfirm(t *testing.T) {
 	require.Len(t, h2.confirmConflicts, 1, "重试应重新弹窗")
 	h2.mu.Unlock()
 	env.ingestor.mu.Lock()
-	require.Equal(t, 1, env.ingestor.called)
+	// 阶段5 软删推迟：首次执行在提交窗内中断（软删已登记、未提交），重试再次到达回灌
+	require.Equal(t, 2, env.ingestor.called)
 	require.NotNil(t, env.ingestor.opts)
 	_, ok := env.ingestor.opts.ReplaceWorks[1]
 	require.True(t, ok, "重试确认替换后应入替换集")
@@ -1453,7 +1487,8 @@ func TestReceiveExecutionConfirmKeptAcrossPauseResume(t *testing.T) {
 	require.Len(t, ops.softCalls, 2, "恢复复用决策应再次软删（对活行 no-op 由真实替换链保证）")
 	ops.mu.Unlock()
 	env.ingestor.mu.Lock()
-	require.Equal(t, 1, env.ingestor.called, "恢复执行到达回灌")
+	// 阶段5 软删推迟：首次执行在提交窗内中断（软删已登记、未提交），恢复执行再次到达回灌
+	require.Equal(t, 2, env.ingestor.called, "恢复执行到达回灌")
 	require.NotNil(t, env.ingestor.opts)
 	_, ok := env.ingestor.opts.ReplaceWorks[1]
 	require.True(t, ok, "记忆复用替换决策应入替换集")

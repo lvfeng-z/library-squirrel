@@ -58,12 +58,15 @@ type ReceiveExecution struct {
 
 // NewReceiveExecution 创建 share-receive 执行面策略（shareTaskStore 为收件任务领域行查询能力；
 // checker/replaceOps/mountReader 为回灌前置编排依赖，汇入 importer.ReplacePlanner——异常装配
-// 缺项时编排维持全新建/既有跳过旧语义）
+// 缺项时编排维持全新建/既有跳过旧语义）。mutationLocks 为资源变更共享互斥（阶段5 受保护
+// 提交窗口，app.go 装配共享单例；nil=窗口不可建立，替换导入在窗口入口显式失败——生产必须注入）
 func NewReceiveExecution(svc *Service, shareTaskStore ShareTaskStore, ingestor importer.ManifestIngestor,
-	checker duplicate.DuplicateChecker, replaceOps resource.ReplaceStoreOps,
+	checker duplicate.DuplicateChecker, replaceOps resource.ReplaceStoreOps, mutationLocks importer.WindowMutationLocks,
 	mountReader importer.StoreMountReader) *ReceiveExecution {
-	return &ReceiveExecution{svc: svc, shareTaskStore: shareTaskStore, ingestor: ingestor,
+	e := &ReceiveExecution{svc: svc, shareTaskStore: shareTaskStore, ingestor: ingestor,
 		planner: importer.NewReplacePlanner(checker, replaceOps, mountReader)}
+	e.planner.SetMutationLocks(mutationLocks)
+	return e
 }
 
 // Execute 收件人子任务拉取主体：读本地共享 manifest → 过滤本作品子集 → 拉取本作品文件至
@@ -127,11 +130,11 @@ func (e *ReceiveExecution) Execute(h taskManager.StrategyHandle) {
 		return
 	}
 
-	// 查重 → 确认 → 逐文件内容判定 → 软删 + 回滚登记（作用域为本作品子集；共享编排能力在
-	// import 模块，时序语义同整体路径，见设计七）
+	// 查重 → 确认 → 逐文件内容判定 → 软删目标圈定（实际软删推迟至受保护提交窗口，阶段5：
+	// 作用域为本作品子集；共享编排能力在 import 模块，时序语义同整体路径，见设计七）
 	planStart := time.Now()
 	plan, canceled, err := e.planner.PlanReplace(ctx, sub, staging, workDir, h)
-	logger.Log.Infof("[share-recv] 任务 %d 查重+确认+内容判定+软删 完成 耗时=%s canceled=%v err=%v", taskID, time.Since(planStart), canceled, err)
+	logger.Log.Infof("[share-recv] 任务 %d 查重+确认+内容判定 完成 耗时=%s canceled=%v err=%v", taskID, time.Since(planStart), canceled, err)
 	if err != nil {
 		reportReceiveError(h, ctx, err)
 		return
@@ -141,7 +144,7 @@ func (e *ReceiveExecution) Execute(h taskManager.StrategyHandle) {
 	}
 	if ctx.Err() != nil {
 		logger.Log.Infof("[share-recv] 任务 %d 查重替换阶段被暂停/停止打断", taskID)
-		return // 软删窗口内暂停/停止：回滚清单已登记（交 setFailed 单点），暂停延续替换
+		return // 提交窗前暂停/停止：零资源库变更（软删已推迟至窗口），恢复全量重跑
 	}
 
 	// 阶段二：逐文件拉取至暂存（只拉本作品引用文件；被裁决跳过作品的文件不拉）
@@ -159,12 +162,35 @@ func (e *ReceiveExecution) Execute(h taskManager.StrategyHandle) {
 
 	// 阶段三：回灌导入子 manifest（文件源读暂存；入库/查重/落盘全链复用导出回灌能力）。
 	// 替换选项：确认替换与零交集并入注入；二者皆空（无命中替换）则保持全跳过旧语义
+	// （阶段5：替换目标非空时挂受保护提交窗口钩子——软删推迟至 Ingest 提交相位前，窗口
+	// 互斥持有至 Ingest 返回后释放）
 	var opts *importer.IngestOptions
 	if len(plan.ConfirmedWorks) > 0 || len(plan.AutoMergeWorks) > 0 {
 		opts = &importer.IngestOptions{
 			ReplaceWorks:   plan.ConfirmedWorks,
 			AutoMergeWorks: plan.AutoMergeWorks,
 		}
+		var window *importer.ReplaceCommitWindow
+		opts.CommitWindow = func(hookCtx context.Context, targetRelPaths []string) error {
+			w, werr := e.planner.OpenCommitWindow(hookCtx, sub, plan, workDir, targetRelPaths)
+			if werr != nil {
+				return werr
+			}
+			window = w
+			_, serr := w.SoftDeleteTargets(h)
+			if serr != nil {
+				return serr
+			}
+			// 软删窗口内暂停/停止（RunCtx 取消）：回滚清单已登记，窗口随 defer 释放，
+			// 中断交控制面接管（恢复全量重跑/停止按 setFailed 单点复活）——与既有
+			// 「软删窗口内暂停/停止」三态语义一致
+			return ctx.Err()
+		}
+		defer func() {
+			if window != nil {
+				window.Close()
+			}
+		}()
 	}
 	ingestStart := time.Now()
 	imported, err := e.ingestor.Ingest(ctx, sub, stagedFileSource(staging), receiveStaging{workDir: workDir, staging: staging}, opts)

@@ -68,6 +68,13 @@ type IngestOptions struct {
 	// 已有作品——查重命中即挂已有作品、弹窗与否只决定用户确认的既有语义）。统计按
 	// 「确认替换 / 自动增补」拆分计数（ReplacedConfirmed / ReplacedAuto）。
 	AutoMergeWorks map[int64]struct{}
+	// CommitWindow 受保护提交窗口钩子（阶段5 导入/分享链软删推迟）：相位二解包完成后、
+	// 相位三入库序列开始前调用一次，targetRelPaths 为解包条目的最终落位路径集（relPath 域
+	// 正斜杠）。实现方在钩子内完成：作品+受害者+目标文件互斥建立、锁内重新核对、替换全集
+	// 软删（锁凭据显式传递）与回滚登记；返回错误即中止入库（已解包暂存由退出收尾回收）。
+	// 钩子取得的窗口互斥由调用方持有至 Ingest 返回后释放（提交序列全程持窗）。nil=无窗口
+	// （现状链路退化，仅限测试与未装配替换目标）
+	CommitWindow func(ctx context.Context, targetRelPaths []string) error
 }
 
 // ManifestIngestor manifest 驱动回灌导入能力（分享收件人侧任务执行器复用的能力形态）：
@@ -225,6 +232,21 @@ func (ing *ingestor) Ingest(ctx context.Context, manifest *export.Manifest, file
 			staging.Release(context.Background())
 		}
 		return nil, err
+	}
+
+	// 阶段5 受保护提交窗口：软删推迟至窗口——相位二完成后、相位三前调用钩子（Background：
+	// 窗口一经建立，软删与提交序列须走完，不受调用方取消影响——与相位三同契约）
+	if opts != nil && opts.CommitWindow != nil {
+		targetPaths := make([]string, 0, len(filePhase.staged))
+		for _, sf := range filePhase.staged {
+			targetPaths = append(targetPaths, sf.finalRel)
+		}
+		if werr := opts.CommitWindow(context.Background(), targetPaths); werr != nil {
+			if staging != nil {
+				staging.Release(context.Background())
+			}
+			return nil, werr
+		}
 	}
 
 	// 相位三：入库事务序列（登记 → 落位 → 业务事务内建行删登记 + 实体重建）

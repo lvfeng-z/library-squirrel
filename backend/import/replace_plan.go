@@ -15,6 +15,7 @@ import (
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/export"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/taskManager"
 )
 
@@ -31,6 +32,8 @@ type ReplacePlanner struct {
 	checker     duplicate.DuplicateChecker // 查重判定能力（manifest 作品键 + 板块角色三分类）
 	replaceOps  resource.ReplaceStoreOps   // 替换链能力（软删替换目标 + 失败回滚复活）
 	mountReader StoreMountReader           // 活行 store 挂载内容载荷查询（逐文件内容判定；nil=不判定走原替换）
+	// locks 资源变更共享互斥（app.go 装配注入）：受保护提交窗口（阶段5 软删推迟）
+	locks WindowMutationLocks
 }
 
 // NewReplacePlanner 创建回灌前置编排器。checker/replaceOps 未装配（nil）时 PlanReplace 维持
@@ -46,26 +49,33 @@ type ReplacePlan struct {
 	ConfirmedWorks map[int64]struct{} // 确认替换：冲突交集命中且用户选替换
 	AutoMergeWorks map[int64]struct{} // 零交集自动并入：不经确认直接增补挂载（决策5）
 	SkipWorks      map[int64]struct{} // 用户裁决跳过：整作品跳过，文件不拉
+	// softTargets 替换全集软删目标（确认替换 ∪ 零交集并入；阶段5 起软删推迟至受保护
+	// 提交窗口执行——OpenCommitWindow 据此取得互斥并软删，PlanReplace 不再提前软删）
+	softTargets []replaceSoftTarget
 }
 
-// replaceSoftTarget 需软删的替换目标（确认替换与零交集并入共用）：
-// manifest 作品 ID → 本库作品 ID + 软删角色集。
+// replaceSoftTarget 需软删的替换目标（确认替换与零交集并入共用；窗口消费面）：
+// manifest 作品 ID → 本库作品 ID + 软删角色集 + 授权形态。
 type replaceSoftTarget struct {
-	manifestID    int64
-	localWorkID   int64
-	conflictRoles []string // 交集角色（冲突命中载荷；零交集为空 → 回退 manifest 板块角色）
-	manifestRoles []string
+	manifestID  int64
+	localWorkID int64
+	// Roles 软删角色集：交集角色（冲突命中载荷；零交集为空 → 回退 manifest 板块角色）
+	roles []string
+	// Confirmed true=经用户确认替换（重验容忍既有冲突仍在）；false=零交集自动并入
+	// （重验拒绝新增冲突）
+	confirmed bool
 }
 
-// PlanReplace 查重 → 确认 → 软删与回滚登记（回灌前置编排主体）：
+// PlanReplace 查重 → 确认 → 逐文件内容判定（回灌前置编排主体，软删推迟至提交窗口）：
 //   - manifest 作品键（站点键 + 站点侧作品 ID）+ 板块角色集合三分类（DuplicateChecker.Check）
 //   - 命中冲突非空 → WaitReplaceConfirm 整体决策（任务粒度，复用 ConfirmReplace 答复）；
 //     取消返回 canceled=true，调用方不上报终态交控制面接管
 //   - 零交集命中作品自动并入 AutoMergeWorks（查重命中即挂已有作品，弹窗与否只决定确认）
 //   - 替换全集（确认替换 ∪ 零交集并入）按各作品「交集角色」（零交集/保守弹窗回退 manifest
-//     板块角色全集）软删——冲突交集替换与零交集 no-op 两语义天然统一（活行交集仅冲突角色）；
-//     软删成功后立即经 SetTerminalRollback 登记回滚清单（失败/停止由控制面 setFailed 单点复活，
-//     多作品清单合并登记，软删中断窗口三态收口见分享方案「设计六」）
+//     板块角色全集）圈定软删目标（SoftTargets）——冲突交集替换与零交集 no-op 两语义天然
+//     统一（活行交集仅冲突角色）。阶段5 起实际软删推迟至受保护提交窗口（OpenCommitWindow
+//     与 SoftDeleteTargets，在 Ingest 提交相位前执行）：预确认后重新核对，实际软删与登记、
+//     落位、建行在同一互斥窗口内——旧代空缺窗口不再跨越拉取/解包长阶段
 func (p *ReplacePlanner) PlanReplace(ctx context.Context, manifest *export.Manifest,
 	staging, workDir string, h taskManager.StrategyHandle) (*ReplacePlan, bool, error) {
 	taskID := h.Task().GetID()
@@ -125,17 +135,17 @@ func (p *ReplacePlanner) PlanReplace(ctx context.Context, manifest *export.Manif
 				ConflictRoles: res.ConflictRoles,
 			})
 			confirmTargets = append(confirmTargets, replaceSoftTarget{
-				manifestID:    w.ID,
-				localWorkID:   res.WorkID,
-				conflictRoles: res.ConflictRoles,
-				manifestRoles: rolesByWork[w.ID],
+				manifestID:  w.ID,
+				localWorkID: res.WorkID,
+				roles:       res.ConflictRoles,
+				confirmed:   true,
 			})
 		case duplicate.DuplicateHitNoConflict:
 			plan.AutoMergeWorks[w.ID] = struct{}{}
 			autoTargets = append(autoTargets, replaceSoftTarget{
-				manifestID:    w.ID,
-				localWorkID:   res.WorkID,
-				manifestRoles: rolesByWork[w.ID],
+				manifestID:  w.ID,
+				localWorkID: res.WorkID,
+				roles:       rolesByWork[w.ID],
 			})
 		}
 	}
@@ -171,31 +181,170 @@ func (p *ReplacePlanner) PlanReplace(ctx context.Context, manifest *export.Manif
 		logger.Log.Debugf("[replace-plan] 任务 %d 逐文件内容判定完成 耗时=%s 跳过=%d 确认替换=%d", taskID, time.Since(contentStart), len(plan.SkipWorks), len(plan.ConfirmedWorks))
 	}
 
-	// 软删替换全集（确认替换 ∪ 零交集并入）各作品的软删角色并登记回滚清单；
-	// 零交集命中作品经此 no-op（活行交集为空），软删后恢复重跑延续同一机制
-	softTargets := autoTargets
+	// 软删目标集（确认替换 ∪ 零交集并入）随计划交执行器：实际软删推迟至受保护提交窗口
+	// （阶段5——OpenCommitWindow 在 Ingest 提交相位前取得互斥、锁内重验并软删）。零交集
+	// 命中作品经窗口软删为 no-op（活行交集为空），软删后恢复重跑延续同一机制
+	plan.softTargets = append(plan.softTargets, autoTargets...)
 	if len(plan.ConfirmedWorks) > 0 {
-		softTargets = append(softTargets, confirmTargets...)
+		plan.softTargets = append(plan.softTargets, confirmTargets...)
 	}
-	logger.Log.Debugf("[replace-plan] 任务 %d 软删替换目标 数量=%d", taskID, len(softTargets))
-	for _, t := range softTargets {
-		roles := t.conflictRoles
-		if len(roles) == 0 {
-			roles = t.manifestRoles
-		}
-		refs, serr := p.replaceOps.SoftDeleteWorkStoreRoles(ctx, t.localWorkID, roles)
-		if serr != nil {
-			// 部分清单也可回滚：已软删行先登记（即使错误），再上抛交 Fail 单点复活
-			if len(refs) > 0 {
-				h.SetTerminalRollback(taskManager.TerminalRollback{Victims: refs})
-			}
-			return nil, false, fmt.Errorf("软删替换目标作品(id=%d)失败: %w", t.localWorkID, serr)
-		}
-		if len(refs) > 0 {
-			h.SetTerminalRollback(taskManager.TerminalRollback{Victims: refs})
-		}
-	}
+	logger.Log.Debugf("[replace-plan] 任务 %d 软删替换目标 数量=%d", taskID, len(plan.softTargets))
 	return plan, false, nil
+}
+
+// WindowMutationLocks 资源变更共享互斥（resourceMutation.Mutex 实现，SetMutationLocks 注入；
+// SERVICE_DEPENDENCY_VIA_INTERFACE）。受保护提交窗口以 作品复合键+受害者文件键+目标文件键
+// 的整体互斥承载软删与入库提交（与下载提交窗、作品软删、回收站、合并同一单例——同一作品/
+// 路径的变更依次执行）。nil=未装配（窗口入口报装配错误，导入链按现状无窗口退化仅限测试）
+type WindowMutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// SetMutationLocks 注入资源变更共享互斥（app.go 装配调用；执行器经 NewImportExecution/
+// NewReceiveExecution 转注入）。
+func (p *ReplacePlanner) SetMutationLocks(l WindowMutationLocks) {
+	p.locks = l
+}
+
+// ReplaceCommitWindow 受保护提交窗口凭据（阶段5 导入/分享链）：互斥持有凭据 + 锁内重验
+// 结论 + 受害者锁集。执行器在 Ingest 返回后 Close 释放（导入提交序列全程持窗）
+type ReplaceCommitWindow struct {
+	guard       *resourceMutation.Guard
+	p           *ReplacePlanner
+	softTargets []replaceSoftTarget
+	// victimsByWork 各软删目标的受害者路径集（窗口入口锁内预读；软删衔接的凭据面）
+	victimsByWork map[int64][]string
+}
+
+// OpenCommitWindow 建立受保护提交窗口（阶段5 计划 §3.4 导入行「预确认后重新核对，推迟实际
+// 软删至受保护的提交窗口」）：作品复合键 + 受害者文件键（各目标预读）+ 目标文件键（相位二
+// 解包产物最终路径）整体获取互斥（NormalizeKeys 排序去重防死锁；锁等待期间不持数据库连接）
+// → 锁内重新核对：目标作品已删除、自动并入目标出现新增冲突、查重查询错误均为可判定失败
+// （不静默继续）。返回的窗口须在 Ingest 返回后 Close（释放互斥）。
+// ctx 用 Background——窗口一经建立，软删与导入提交序列须走完（成功提交或同步补偿收口）
+func (p *ReplacePlanner) OpenCommitWindow(ctx context.Context, manifest *export.Manifest,
+	plan *ReplacePlan, workDir string, targetRelPaths []string) (*ReplaceCommitWindow, error) {
+	if p.locks == nil {
+		return nil, fmt.Errorf("导入提交窗互斥未装配（生产装配必须注入，装配缺陷）")
+	}
+	if p.checker == nil || p.replaceOps == nil {
+		return nil, fmt.Errorf("回灌前置编排能力未装配（装配缺陷）")
+	}
+	siteKeyByID := make(map[int64]string, len(manifest.Sites))
+	for i := range manifest.Sites {
+		if s := manifest.Sites[i]; s.SiteKey != "" {
+			siteKeyByID[s.ID] = s.SiteKey
+		}
+	}
+	workByID := make(map[int64]*export.WorkRecord, len(manifest.Works))
+	for i := range manifest.Works {
+		workByID[manifest.Works[i].ID] = &manifest.Works[i]
+	}
+
+	// 键圈定：作品复合键 + 受害者文件键（锁内预读派生）+ 目标文件键
+	keys := make([]string, 0, len(plan.softTargets)*2+len(targetRelPaths))
+	victimsByWork := make(map[int64][]string, len(plan.softTargets))
+	items := make([]duplicate.DuplicateCheckItem, 0, len(plan.softTargets))
+	targetByItem := make([]replaceSoftTarget, 0, len(plan.softTargets))
+	for _, t := range plan.softTargets {
+		w := workByID[t.manifestID]
+		if w == nil {
+			return nil, fmt.Errorf("软删目标 %d 在 manifest 中缺失（内部不一致）", t.manifestID)
+		}
+		if w.SiteID != nil && w.SiteWorkID != nil && *w.SiteWorkID != "" {
+			if sk := siteKeyByID[*w.SiteID]; sk != "" {
+				keys = append(keys, resourceMutation.WorkLockKey(sk, *w.SiteWorkID))
+			}
+		}
+		victims, verr := p.replaceOps.PlanReplaceVictims(ctx, t.localWorkID, t.roles)
+		if verr != nil {
+			return nil, fmt.Errorf("提交窗受害者预读失败(本地作品 %d): %w", t.localWorkID, verr)
+		}
+		paths := make([]string, 0, len(victims))
+		for _, v := range victims {
+			if v.FilePath == "" {
+				continue
+			}
+			paths = append(paths, v.FilePath)
+			keys = append(keys, resourceMutation.FileLockKey(workDir, v.FilePath))
+		}
+		victimsByWork[t.localWorkID] = paths
+		var siteKey, siteWorkID string
+		if w.SiteID != nil {
+			siteKey = siteKeyByID[*w.SiteID]
+		}
+		if w.SiteWorkID != nil {
+			siteWorkID = *w.SiteWorkID
+		}
+		items = append(items, duplicate.DuplicateCheckItem{SiteKey: siteKey, SiteWorkID: siteWorkID, Roles: t.roles})
+		targetByItem = append(targetByItem, t)
+	}
+	for _, tp := range targetRelPaths {
+		if tp != "" {
+			keys = append(keys, resourceMutation.FileLockKey(workDir, tp))
+		}
+	}
+	guard, lerr := p.locks.Acquire(ctx, keys...)
+	if lerr != nil {
+		return nil, fmt.Errorf("导入提交窗互斥获取失败: %w", lerr)
+	}
+
+	// 锁内重新核对（可判定失败——预确认后的现状漂移不静默继续）：目标作品已删除 /
+	// 自动并入目标出现新增冲突 / 查重错误
+	results, cerr := p.checker.Check(ctx, items)
+	if cerr != nil || len(results) != len(items) {
+		guard.Release()
+		if cerr == nil {
+			cerr = fmt.Errorf("查重结果缺失(%d/%d)", len(results), len(items))
+		}
+		return nil, fmt.Errorf("提交窗重新核对失败: %w", cerr)
+	}
+	for i, res := range results {
+		t := targetByItem[i]
+		switch res.Class {
+		case duplicate.DuplicateHitNoConflict:
+			// 确认替换目标的冲突消失（他方已处置）/自动并入目标维持零交集：均按现状继续
+			// （受害者预读随派生自然收敛为空集/新集）
+		case duplicate.DuplicateHitConflict:
+			if !t.confirmed {
+				guard.Release()
+				return nil, fmt.Errorf("自动并入目标(本地作品 %d)在预确认后出现新增冲突，中止提交（请重新发起导入）", t.localWorkID)
+			}
+			// 确认替换目标冲突仍在：整体替换授权覆盖（记忆/弹窗答复），继续提交
+		default:
+			// DuplicateMiss：目标作品已删除（等待期间被他方删除）——不以已删 ID 继续挂载
+			guard.Release()
+			return nil, fmt.Errorf("目标作品(本地作品 %d)已删除，无法继续导入替换（可重新发起导入走新建）", t.localWorkID)
+		}
+	}
+	return &ReplaceCommitWindow{guard: guard, p: p, softTargets: plan.softTargets, victimsByWork: victimsByWork}, nil
+}
+
+// SoftDeleteTargets 窗口内软删替换全集（各目标持锁原语衔接，锁不可重入——受害者文件互斥
+// 已在窗口入口取得）并逐目标登记回滚清单（失败/停止由控制面 setFailed 单点复活，多作品
+// 清单合并登记）。返回累计受害者数。任一目标软删失败即中断（已软删目标已登记）
+func (w *ReplaceCommitWindow) SoftDeleteTargets(h taskManager.StrategyHandle) (int, error) {
+	total := 0
+	for _, t := range w.softTargets {
+		refs, serr := w.p.replaceOps.SoftDeleteWorkStoreRolesLocked(context.Background(), t.localWorkID, t.roles, w.victimsByWork[t.localWorkID])
+		if len(refs) > 0 {
+			// 部分清单也可回滚：已软删行先登记（即使错误），再上抛交 Fail 单点复活
+			h.SetTerminalRollback(taskManager.TerminalRollback{Victims: refs})
+			total += len(refs)
+		}
+		if serr != nil {
+			return total, fmt.Errorf("软删替换目标作品(id=%d)失败: %w", t.localWorkID, serr)
+		}
+	}
+	return total, nil
+}
+
+// Close 释放提交窗口互斥（幂等）。执行器在 Ingest 返回（成功/失败）后调用
+func (w *ReplaceCommitWindow) Close() {
+	if w.guard != nil {
+		w.guard.Release()
+		w.guard = nil
+	}
 }
 
 // applyConfirmDecision 将整体决策应用到确认目标集（任务粒度）：替换 → 确认替换集；跳过 → 整作品跳过

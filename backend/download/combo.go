@@ -206,22 +206,25 @@ func (sess *execSession) checkDuplicate() (skipTask bool, interrupted bool) {
 		return false, false
 	}
 
-	// 行级冲突：先查确认决策记忆命中（冲突本地作品 ID 集一致）复用决策不弹窗；
-	// 未命中经控制面挂起等待整体答复（记忆由控制面在答复到达时记录，取消返回时供恢复复用）
+	// 行级冲突：先核确认决策记忆的授权覆盖（§4.2 授权记忆=明确同意的作品身份+冲突板块
+	// 集合，板块维度比较）——已授权作品+板块集的代次变化沿用原授权不弹窗；未授权的新增
+	// 冲突经控制面挂起等待整体答复（记忆由控制面在答复到达时并集记录，取消返回时供恢复复用）
 	conflicts := []taskManager.ConflictInfo{{
 		WorkID:        res.WorkID,
 		WorkName:      res.WorkName,
 		ConflictRoles: res.ConflictRoles,
 	}}
-	ids := []int64{res.WorkID}
 	var decision taskManager.ReplaceDecision
-	if memo := sess.handle.ConfirmMemo(); memo != nil && sameConflictIDSet(memo.ConflictWorkIds, ids) {
+	if memo := sess.handle.ConfirmMemo(); memo.CoversConflicts(conflicts) {
 		decision = memo.Decision
 		logger.Log.Debugf("[Download] 任务 %d 确认决策记忆命中，复用 decision=%d", sess.taskId, memo.Decision)
 	} else {
+		// 只展示未授权的新增冲突（已授权板块收窄/消失不重复询问；一次等待阻塞于答复/
+		// 取消事件，不主动循环弹窗）
+		unauthorized := memo.UnauthorizedConflicts(conflicts)
 		logger.Log.Infof("[Download] 任务 %d 挂起等待替换确认 已有作品=%d", sess.taskId, res.WorkID)
 		var canceled bool
-		decision, canceled = sess.handle.WaitReplaceConfirm(conflicts)
+		decision, canceled = sess.handle.WaitReplaceConfirm(unauthorized)
 		if canceled {
 			return false, true
 		}
@@ -234,24 +237,6 @@ func (sess *execSession) checkDuplicate() (skipTask bool, interrupted bool) {
 	// 替换：保留已有作品 ID 供替换定位，继续板块组合
 	sess.existingWorkId = res.WorkID
 	return false, false
-}
-
-// sameConflictIDSet 冲突作品 ID 集合相等比对（顺序无关）：确认决策记忆键与当前冲突集
-// 一致才复用决策；两次执行的冲突集查重顺序理论可漂移，集合比对消除顺序依赖
-func sameConflictIDSet(memoIDs, currentIDs []int64) bool {
-	if len(memoIDs) != len(currentIDs) {
-		return false
-	}
-	seen := make(map[int64]struct{}, len(memoIDs))
-	for _, id := range memoIDs {
-		seen[id] = struct{}{}
-	}
-	for _, id := range currentIDs {
-		if _, ok := seen[id]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 // comboFail 组合执行失败处理。

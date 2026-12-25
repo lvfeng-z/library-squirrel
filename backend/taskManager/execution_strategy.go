@@ -7,7 +7,11 @@ package taskManager
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 
+	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/base/probe"
 	"github.com/library-squirrel/backend/resource"
@@ -57,11 +61,116 @@ type TerminalRollback struct {
 	CreatedStoreIDs []int64
 }
 
-// ReplaceConfirmMemo 覆盖确认决策记忆：用户对某冲突作品集作出的整体答复（任务粒度）。
-// 跨暂停/恢复保留（同一任务执行生命周期内不重复弹窗）；终态（Finish/setFailed）清空，重跑重新确认。
+// ErrCommitWaitCanceled 提交互斥等待被取消（暂停/停止经 RunCtx 取消）：执行面按中断返回
+// 交控制面接管（槽位保持释放、等待资格已撤销），不作为失败收口
+var ErrCommitWaitCanceled = errors.New("提交互斥等待被取消")
+
+// ReplaceConfirmMemo 覆盖确认决策记忆（阶段4 §4.2 授权记忆）：用户对某冲突作品集作出的
+// 整体答复及其明确授权的作品身份+冲突板块集合（既有作品 ID 集合比较扩板块维度）。
+// 跨暂停/恢复保留（同一任务执行轮内不重复弹窗）；每轮替换答复对当轮集合取并集（只增不减
+// ——已授权板块以后即使消失再出现也不用重新询问）；跳过收口与终态（Finish/setFailed）清空。
 type ReplaceConfirmMemo struct {
-	ConflictWorkIds []int64         // 决策适用的冲突本地作品 ID 集（conflictWorkIds 保序去重输出）
-	Decision        ReplaceDecision // ReplaceDecisionReplace / ReplaceDecisionSkip
+	// ConflictWorkIds 决策适用的冲突本地作品 ID 集（Conflicts 的保序去重 ID 投影，兼容保留）
+	ConflictWorkIds []int64
+	// Conflicts 明确授权的冲突明细（作品身份 + 冲突板块集合；每轮答复并集累积）
+	Conflicts []ConflictInfo
+	// Decision 最近一轮整体答复（ReplaceDecisionReplace / ReplaceDecisionSkip）
+	Decision ReplaceDecision
+}
+
+// CoversConflicts 决策记忆覆盖判定（§4.2 重验规则）：当前冲突集中每个作品的冲突板块都已
+// 被既有决策记忆覆盖（明确授权的替换，或同集跳过的沿用；板块收窄/消失视为仍被覆盖）时
+// 返回 true——命中即沿用原决策不重复弹窗。行级明细不可得的冲突（ConflictRoles nil）按
+// 保守未覆盖处理（宁多弹不漏弹）
+func (m *ReplaceConfirmMemo) CoversConflicts(conflicts []ConflictInfo) bool {
+	if m == nil {
+		return false
+	}
+	return len(m.UnauthorizedConflicts(conflicts)) == 0
+}
+
+// UnauthorizedConflicts 提取未授权冲突子集（新增冲突才再次确认）：逐作品取冲突板块减去
+// 已授权板块，全部板块已授权的作品不出现在结果中（已授权板块的代次变化不重复询问）。
+// 行级明细不可得（nil）的冲突按保守整体未授权
+func (m *ReplaceConfirmMemo) UnauthorizedConflicts(conflicts []ConflictInfo) []ConflictInfo {
+	if m == nil {
+		return cloneConflictInfos(conflicts)
+	}
+	authorized := make(map[int64]map[string]struct{}, len(m.Conflicts))
+	for _, c := range m.Conflicts {
+		set, ok := authorized[c.WorkID]
+		if !ok {
+			set = make(map[string]struct{}, len(c.ConflictRoles))
+			authorized[c.WorkID] = set
+		}
+		for _, r := range c.ConflictRoles {
+			set[r] = struct{}{}
+		}
+	}
+	out := make([]ConflictInfo, 0, len(conflicts))
+	for _, c := range conflicts {
+		if c.ConflictRoles == nil {
+			out = append(out, c)
+			continue
+		}
+		set := authorized[c.WorkID]
+		roles := make([]string, 0, len(c.ConflictRoles))
+		for _, r := range c.ConflictRoles {
+			if _, ok := set[r]; !ok {
+				roles = append(roles, r)
+			}
+		}
+		if len(roles) == 0 {
+			continue
+		}
+		out = append(out, ConflictInfo{WorkID: c.WorkID, WorkName: c.WorkName, ConflictRoles: roles})
+	}
+	return out
+}
+
+// mergeReplaceMemo 答复记忆合并（只增不减）：把当轮展示的冲突明细并集进既有授权集合，
+// 最近答复覆盖整体决策。既有授权的板块以后即使消失再出现也不用重新询问（§4.2）
+func mergeReplaceMemo(base *ReplaceConfirmMemo, conflicts []ConflictInfo, decision ReplaceDecision) *ReplaceConfirmMemo {
+	memo := &ReplaceConfirmMemo{
+		ConflictWorkIds: conflictWorkIds(conflicts),
+		Conflicts:       cloneConflictInfos(conflicts),
+		Decision:        decision,
+	}
+	if base == nil {
+		return memo
+	}
+	merged := mergeConflictInfos(base.Conflicts, conflicts)
+	memo.Conflicts = merged
+	memo.ConflictWorkIds = conflictWorkIds(merged)
+	return memo
+}
+
+// mergeConflictInfos 冲突明细并集（作品保序去重：先出现者在前；同作品板块并集保持首轮
+// 明细原序，新增板块按当轮顺序追加）
+func mergeConflictInfos(base, incoming []ConflictInfo) []ConflictInfo {
+	out := cloneConflictInfos(base)
+	index := make(map[int64]int, len(out))
+	for i, c := range out {
+		index[c.WorkID] = i
+	}
+	for _, c := range incoming {
+		if i, ok := index[c.WorkID]; ok {
+			seen := make(map[string]struct{}, len(out[i].ConflictRoles))
+			for _, r := range out[i].ConflictRoles {
+				seen[r] = struct{}{}
+			}
+			for _, r := range c.ConflictRoles {
+				if _, dup := seen[r]; !dup {
+					seen[r] = struct{}{}
+					out[i].ConflictRoles = append(out[i].ConflictRoles, r)
+				}
+			}
+			continue
+		}
+		index[c.WorkID] = len(out)
+		out = append(out, ConflictInfo{WorkID: c.WorkID, WorkName: c.WorkName, ConflictRoles: append([]string(nil), c.ConflictRoles...)})
+	}
+	return out
 }
 
 // replaceConfirmResult 确认通道投递的答复（策略任务执行内挂起等待的唤醒载荷）
@@ -207,6 +316,7 @@ func (h *strategyHandle) ConfirmMemo() *ReplaceConfirmMemo {
 	}
 	dup := *memo
 	dup.ConflictWorkIds = append([]int64(nil), memo.ConflictWorkIds...)
+	dup.Conflicts = cloneConflictInfos(memo.Conflicts)
 	return &dup
 }
 
@@ -278,11 +388,12 @@ func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDe
 	// setFailed 单点仍收口确认之后的中断窗口。
 	select {
 	case res := <-m.confirmCh:
-		// 答复已到达：先记记忆——用户点过确认不白点，暂停恢复复用决策
-		m.confirmMemo.Store(&ReplaceConfirmMemo{
-			ConflictWorkIds: conflictWorkIds(conflicts),
-			Decision:        res.decision,
-		})
+		if os.Getenv("LIBSQ_TEST_CONFIRM_OBSERVE") == "1" {
+			logger.Log.Infow("确认答复已消费", "taskId", m.taskId, "round", m.runRound, "requestId", requestID, "decision", res.decision)
+		}
+		// 答复已到达：先记记忆——用户点过确认不白点，暂停恢复复用决策；当轮集合并集进
+		// 既有授权（只增不减，阶段4 §4.2）
+		m.confirmMemo.Store(mergeReplaceMemo(m.confirmMemo.Load(), conflicts, res.decision))
 		// 答复后重新排队取槽（阻塞取槽可被取消打断；取消时槽位保持释放）
 		select {
 		case m.semaphore <- struct{}{}:
@@ -299,10 +410,7 @@ func (h *strategyHandle) WaitReplaceConfirm(conflicts []ConflictInfo) (ReplaceDe
 		// 外层取消竞态：用户已答复但被暂停打断——非阻塞读残留答复记入记忆
 		select {
 		case res := <-m.confirmCh:
-			m.confirmMemo.Store(&ReplaceConfirmMemo{
-				ConflictWorkIds: conflictWorkIds(conflicts),
-				Decision:        res.decision,
-			})
+			m.confirmMemo.Store(mergeReplaceMemo(m.confirmMemo.Load(), conflicts, res.decision))
 		default:
 		}
 		return ReplaceDecisionSkip, true
@@ -369,6 +477,9 @@ func (h *strategyHandle) Skip(errMsg string) {
 	}
 	h.skipReported = true
 	m := h.m
+	// 跳过收口清除授权记忆（§4.2：跳过/终态/全新执行时清除——本任务的明确授权不作废到
+	// 下一轮；终态清空由 Finish/setFailed 承接）
+	m.confirmMemo.Store(nil)
 	if errMsg != "" {
 		m.errorMessage = errMsg
 		if m.deps != nil && m.deps.Pusher != nil {
@@ -386,3 +497,108 @@ func (h *strategyHandle) Skip(errMsg string) {
 
 // ResumeRequested 本次执行是否为暂停恢复（构造时按进入执行前的实时内存状态置位，见 newStrategyHandle）
 func (h *strategyHandle) ResumeRequested() bool { return h.resumeRequested }
+
+// ==== 提交窗互斥协调（阶段4 决策6/计划 §3.3）====
+
+// CommitLockGuard 提交窗互斥持有凭据（Release 幂等；持有与释放应同执行流）
+type CommitLockGuard interface {
+	Release()
+}
+
+// CommitLockCoreGuard 提交窗底层互斥凭据：凭据快照键集（释放通知按同键唤醒等待者）
+type CommitLockCoreGuard interface {
+	CommitLockGuard
+	// Keys 规范化键集快照（去重、稳定字典序）
+	Keys() []string
+}
+
+// CommitLockCore 提交窗底层互斥原语（消费方 taskManager 定义、装配层适配
+// resourceMutation.Mutex——释放事件由装配层挂接互斥释放观察者回流协调器，本接口
+// 不承载通知）
+type CommitLockCore interface {
+	// TryLock 非阻塞尝试取得键集完整互斥（键集已由调用方规范化排序去重）；任一键不可得
+	// 返回 false。凭据 Release 幂等
+	TryLock(keys []string) (CommitLockCoreGuard, bool)
+}
+
+// CommitLockManager 提交窗互斥协调（决策6：等待互斥不占执行槽位、事件驱动唤醒、
+// 先到先得不旁路插队）。taskManager 定义消费面，装配层经 NewCommitLockCoordinator 提供
+type CommitLockManager interface {
+	// TryAcquire 非阻塞尝试取得完整锁范围；同键存在更早等待登记时拒绝（不含本任务自身
+	// 登记——等待轮内重试）。成功返回凭据，失败返回 nil
+	TryAcquire(taskID int64, keys []string) CommitLockGuard
+	// RegisterWaiter 登记提交等待资格（有效等待轮身份=任务+执行轮：同任务同轮幂等，已
+	// 登记保持原位与原唤醒通道；runRound 变化替换旧登记）。返回唤醒信号通道（容量 1，
+	// 多次通知合并；同键锁释放即收到信号）
+	RegisterWaiter(taskID int64, runRound uint64, keys []string) <-chan struct{}
+	// UnregisterWaiter 撤销登记（成功得锁/取消时调用；无登记为空操作）。撤销后把可授予
+	// 机会传递给同键的下一位等待者（消除「释放先于登记、撤销吞掉唤醒」的丢失唤醒）
+	UnregisterWaiter(taskID int64)
+}
+
+// CommitWindowWaiter 执行面策略句柄的提交窗等待能力（可选接口：生产 strategyHandle
+// 实现；测试柄未实现时执行面回退直连互斥的阻塞获取）
+type CommitWindowWaiter interface {
+	// WaitCommitWindow 提交窗互斥等待（释放槽位的等待阶段）：快路径非阻塞尝试；不可得
+	// 则原子登记本次执行轮等待资格、释放信号量槽位（挂起期间不挤占并发额度）转「等待中」，
+	// 仅在锁可用事件或 RunCtx 取消时尝试（禁忙循环）；唤醒后重新取槽并再次非阻塞尝试。
+	// 成功返回凭据（槽位保持持有，提交与补偿全程计入并发）；取消返回 ErrCommitWaitCanceled
+	// （槽位保持释放交控制面，等待资格已撤销）；协调能力未装配返回装配缺陷错误
+	WaitCommitWindow(keys []string) (CommitLockGuard, error)
+}
+
+// WaitCommitWindow 提交窗互斥等待实现（契约见 CommitWindowWaiter）。登记先于释放槽位：
+// 自登记起同键释放通知即可达，无「释放落在登记前」的丢失唤醒窗口；快路径与唤醒重试都在
+// 登记在身的形态下非阻塞尝试（先到先得，不被后来同身份任务旁路超越）
+func (h *strategyHandle) WaitCommitWindow(keys []string) (CommitLockGuard, error) {
+	m := h.m
+	locks := m.deps.CommitLocks
+	if locks == nil {
+		return nil, fmt.Errorf("任务 %d 提交窗互斥协调能力未装配（装配缺陷）", m.taskId)
+	}
+	registered := false
+	var wake <-chan struct{}
+	for {
+		if g := locks.TryAcquire(m.taskId, keys); g != nil {
+			if registered {
+				locks.UnregisterWaiter(m.taskId)
+			}
+			return g, nil
+		}
+		if !registered {
+			// 原子登记先行，登记后立即再试一次（登记与首试之间可能已全部空闲且无更早
+			// 等待者——该空闲不经任何释放事件，只能就地补试）
+			wake = locks.RegisterWaiter(m.taskId, m.runRound, keys)
+			registered = true
+			continue
+		}
+		// 已登记仍不可得：释放槽位转既有「等待中」（互斥等待不占执行槽位，复用确认等待
+		// 的释放语义），槽位释放即唤醒正常任务队列
+		if m.slotHeld {
+			m.slotHeld = false
+			<-m.semaphore
+			m.manager.dispatchFromQueue()
+		}
+		m.setState(TaskStateWaiting)
+		if os.Getenv("LIBSQ_TEST_WAIT_OBSERVE") == "1" {
+			logger.Log.Infow("提交等待登记完成", "taskId", m.taskId, "round", m.runRound, "slotHeld", m.slotHeld)
+		}
+		// 事件驱动等待：同键锁可用唤醒或 RunCtx 取消（暂停/停止按既有控制路径接管）
+		select {
+		case <-wake:
+		case <-m.runCtx.Done():
+			locks.UnregisterWaiter(m.taskId)
+			return nil, ErrCommitWaitCanceled
+		}
+		// 唤醒后重取槽（阻塞取槽可被取消打断；取消=槽位保持释放、等待资格撤销交控制面）
+		select {
+		case m.semaphore <- struct{}{}:
+			m.slotHeld = true
+		case <-m.runCtx.Done():
+			locks.UnregisterWaiter(m.taskId)
+			return nil, ErrCommitWaitCanceled
+		}
+		m.setState(TaskStateProcessing)
+		// 回到循环顶部以持槽形态非阻塞重试完整锁范围
+	}
+}

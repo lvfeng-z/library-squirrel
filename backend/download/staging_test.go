@@ -508,6 +508,10 @@ func (f *failingIngestor) AbortIngest(ctx context.Context, intentIds []int64) er
 	return f.delegate.AbortIngest(ctx, intentIds)
 }
 
+func (f *failingIngestor) GetByFilePath(ctx context.Context, filePath string) (*entity.PersistentStore, error) {
+	return f.delegate.GetByFilePath(ctx, filePath)
+}
+
 // handleFinished / failMsgView 会话侧终态观测（经 confirmHandle 记录）
 func (sess *execSession) handleFinished() bool {
 	if ch, ok := sess.handle.(*confirmHandle); ok {
@@ -659,6 +663,16 @@ func (o *observingReplaceOps) SoftDeleteWorkStoreRoles(ctx context.Context, work
 
 func (o *observingReplaceOps) RestoreReplacedStores(ctx context.Context, scope resource.RestoreScope) error {
 	return o.delegate.RestoreReplacedStores(ctx, scope)
+}
+
+// PlanReplaceVictims / SoftDeleteWorkStoreRolesLocked 阶段5 接口面透传（本测试未装配
+// CommitLocks，提交窗退化链仍走 SoftDeleteWorkStoreRoles 主观测点）
+func (o *observingReplaceOps) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	return o.delegate.PlanReplaceVictims(ctx, workId, roles)
+}
+
+func (o *observingReplaceOps) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]resource.StoreRef, error) {
+	return o.delegate.SoftDeleteWorkStoreRolesLocked(ctx, workId, roles, lockedRelPaths)
 }
 
 // TestRedownloadSamePath_VictimFileMovedBeforeRename 风险1 时序锚定：ID 名下重下同作品

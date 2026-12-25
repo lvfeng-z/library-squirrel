@@ -46,16 +46,19 @@ type ImportExecution struct {
 
 // NewImportExecution 创建 import 执行面策略（taskStore 为导入任务领域行查询能力；
 // checker/replaceOps/mountReader 为回灌前置编排依赖，汇入 ReplacePlanner——异常装配缺项时
-// 编排维持全新建/既有跳过旧语义）。
+// 编排维持全新建/既有跳过旧语义）。mutationLocks 为资源变更共享互斥（阶段5 受保护提交
+// 窗口，app.go 装配共享单例；nil=窗口不可建立，替换导入在窗口入口显式失败——生产必须注入）。
 func NewImportExecution(workDirGetter func() string, taskStore ImportTaskStore, ingestor ManifestIngestor,
-	checker duplicate.DuplicateChecker, replaceOps resource.ReplaceStoreOps,
+	checker duplicate.DuplicateChecker, replaceOps resource.ReplaceStoreOps, mutationLocks WindowMutationLocks,
 	mountReader StoreMountReader) *ImportExecution {
-	return &ImportExecution{
+	e := &ImportExecution{
 		workDirGetter: workDirGetter,
 		taskStore:     taskStore,
 		ingestor:      ingestor,
 		planner:       NewReplacePlanner(checker, replaceOps, mountReader),
 	}
+	e.planner.SetMutationLocks(mutationLocks)
+	return e
 }
 
 // Execute 导入子任务主体：读领域行 → workDir 守卫 → 读共享 manifest → 子 manifest → 打开
@@ -135,7 +138,8 @@ func (e *ImportExecution) Execute(h taskManager.StrategyHandle) {
 	// 回灌导入子 manifest：文件源=已暂存条目优先（内容判定拷入的匹配文件免解包重读）、
 	// 未暂存回落 zip 条目流；暂存层=任务作用域 zip 解包轨（writer 计数外包上报进度、
 	// 已完整暂存条目旁路免重写）。替换选项：确认替换与零交集并入注入；二者皆空（无命中
-	// 替换）则保持全跳过旧语义（opts=nil）
+	// 替换）则保持全跳过旧语义（opts=nil）。阶段5：替换目标非空时挂受保护提交窗口钩子
+	// （软删推迟至 Ingest 提交相位前，窗口互斥持有至 Ingest 返回后释放）
 	skipFiles := FileSkipSet(sub, plan.SkipWorks)
 	progress := newImportByteProgress(h, sub, skipFiles, stagingDir)
 	fileSource := stagedZipFileSource(&reader.Reader, progress)
@@ -149,6 +153,26 @@ func (e *ImportExecution) Execute(h taskManager.StrategyHandle) {
 			ReplaceWorks:   plan.ConfirmedWorks,
 			AutoMergeWorks: plan.AutoMergeWorks,
 		}
+		var window *ReplaceCommitWindow
+		opts.CommitWindow = func(hookCtx context.Context, targetRelPaths []string) error {
+			w, werr := e.planner.OpenCommitWindow(hookCtx, sub, plan, workDir, targetRelPaths)
+			if werr != nil {
+				return werr
+			}
+			window = w
+			_, serr := w.SoftDeleteTargets(h)
+			if serr != nil {
+				return serr
+			}
+			// 软删窗口内暂停/停止（RunCtx 取消）：回滚清单已登记，窗口随 defer 释放，
+			// 中断交控制面接管（恢复全量重跑——zip 整包可重产，无半提交态）
+			return ctx.Err()
+		}
+		defer func() {
+			if window != nil {
+				window.Close()
+			}
+		}()
 	}
 	ingestStart := time.Now()
 	imported, err := e.ingestor.Ingest(ctx, sub, fileSource, layer, opts)

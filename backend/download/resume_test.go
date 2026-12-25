@@ -209,6 +209,11 @@ func (s *stubStoreIngestor) AbortIngest(ctx context.Context, ids []int64) error 
 	return nil
 }
 
+// GetByFilePath 活行查询桩（阶段5 占用核查面）：桩内无既有活行占用（nil）
+func (s *stubStoreIngestor) GetByFilePath(ctx context.Context, filePath string) (*entity.PersistentStore, error) {
+	return nil, nil
+}
+
 // stubIngestSnapshot 事务失败回滚快照（登记行与建行记录）
 type stubIngestSnapshot struct {
 	nextJournalId int64

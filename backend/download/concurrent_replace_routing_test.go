@@ -10,8 +10,9 @@ package download
 //  1. 确认等待期间受害者行被其他路径软删——提交窗口重查 victim 集=空的收口语义两态等价；
 //  2. 确认等待期间所选角色出现新活行——victim 集按提交窗口现状圈定（新行并入本次替换）；
 //  3. 事务提交失败及其补偿——无孤儿文件、无悬空资源记录、登记行收口；
-//  4. 并发替换同一资源（同步点交错）——file_path 活行唯一 + 记录↔文件一致性定点实验；
-//  5. 并发替换同一资源（自然并发）——全局不变量裁决（-race 下并发安全）；
+//  4. 并发替换同一资源（同步点停驻）——提交窗串行不变量：不可进入两个并行提交窗口，
+//     两窗依次执行、哈希/挂载相等、各代备份可核对（阶段4 K）；
+//  5. 并发替换同一资源（自然并发）——提交窗串行化的全局不变量裁决（-race 下并发安全）；
 //  6. 并发下取消传播——被取消方中断交控制面零 DB 副作用，另一方正常完成。
 // 对账断言（assertReplReconciliation）：活 persistent_store 行 ↔ 磁盘文件、同挂载键至多
 // 一条指向活行的关联、store_ingest_journal 清空。
@@ -29,8 +30,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +44,7 @@ import (
 	"github.com/library-squirrel/backend/migration"
 	"github.com/library-squirrel/backend/persistentStore"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/storeRegistry"
 	"github.com/library-squirrel/backend/taskManager"
@@ -168,6 +172,11 @@ func newReplRoutingEnv(t *testing.T, db *gorm.DB) *replRoutingEnv {
 	ps := persistentStore.NewService(psRepo, backupSvc, func() string { return workDir })
 	resSvc := resource.NewService(resRepo, assocRepo, ps)
 	lock := shareLock.NewShareLockRegistry()
+	// 阶段5 交叉入口保护装配（对齐生产 app.go 形态）：软删漏斗自取锁互斥 + 替换链的
+	// 独立入口互斥与持锁凭据原语——提交窗内软删走持锁原语（凭据传递），窗外独立入口
+	// 自取受害者互斥
+	muts := resourceMutation.NewMutex()
+	ps.SetMutationLocker(muts)
 	replace := resource.NewReplacementService(
 		resSvc,    // ReplaceResourceLister
 		assocRepo, // ReplaceResourceStoreLister
@@ -181,6 +190,8 @@ func newReplRoutingEnv(t *testing.T, db *gorm.DB) *replRoutingEnv {
 		assocRepo, // ReplaceAssocRemover
 		ps,        // ReplaceRowHardDeleter
 	)
+	replace.SetMutationLocks(muts)
+	replace.SetLockedDeleter(ps)
 	return &replRoutingEnv{
 		db: db, workDir: workDir,
 		psRepo: psRepo,
@@ -350,6 +361,10 @@ func (s *sequencedIngestor) AbortIngest(ctx context.Context, intentIds []int64) 
 	return s.delegate.AbortIngest(ctx, intentIds)
 }
 
+func (s *sequencedIngestor) GetByFilePath(ctx context.Context, filePath string) (*entity.PersistentStore, error) {
+	return s.delegate.GetByFilePath(ctx, filePath)
+}
+
 // sequencedTransactor 事务前同步点包装
 type sequencedTransactor struct {
 	delegate Transactor
@@ -384,6 +399,15 @@ func (s *sequencedReplaceOps) SoftDeleteWorkStoreRoles(ctx context.Context, work
 
 func (s *sequencedReplaceOps) RestoreReplacedStores(ctx context.Context, scope resource.RestoreScope) error {
 	return s.delegate.RestoreReplacedStores(ctx, scope)
+}
+
+// PlanReplaceVictims / SoftDeleteWorkStoreRolesLocked 阶段5 接口面透传
+func (s *sequencedReplaceOps) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	return s.delegate.PlanReplaceVictims(ctx, workId, roles)
+}
+
+func (s *sequencedReplaceOps) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]resource.StoreRef, error) {
+	return s.delegate.SoftDeleteWorkStoreRolesLocked(ctx, workId, roles, lockedRelPaths)
 }
 
 // ==== 观测与断言 ====
@@ -824,6 +848,10 @@ func (f *failingRealIngestor) AbortIngest(ctx context.Context, intentIds []int64
 	return f.delegate.AbortIngest(ctx, intentIds)
 }
 
+func (f *failingRealIngestor) GetByFilePath(ctx context.Context, filePath string) (*entity.PersistentStore, error) {
+	return f.delegate.GetByFilePath(ctx, filePath)
+}
+
 // scenarioCommitFailureCompensation 提交事务失败（建行段注入失败→事务回滚）：
 // 已落位文件按声明撤回（可续传轨退回暂存保字节）、登记行收口、零新行零新挂载、受害者保留
 // 软删态与回滚登记（复活归控制面 setFailed 单点）——无孤儿文件、无悬空资源记录，两态等价
@@ -883,15 +911,141 @@ func scenarioCommitFailureCompensation(t *testing.T, fx *replRoutingEnv, workId 
 	assertReplReconciliation(t, fx, replDirRel(siteWorkId))
 }
 
-// ==== 场景4：并发替换同一资源（同步点交错） ====
+// ==== 场景4：并发替换同一资源（提交窗串行不变量，阶段4 K） ====
 
-// scenarioConcurrentSameWorkSynced 同步点交错并发替换（两任务同作品同派生路径）：
-// 串行化软删相位后强制交错 A落位→B落位→B事务提交→A事务提交——两请求提交窗口重叠的
-// 静态疑点（方案自曝风险3）定向复现。断言：file_path 活行唯一（部分唯一索引）、
-// 挂载无双活、登记表清空；并定点记录↔文件一致性——后提交事务复用同路径活行全字段覆写
-// （A 元数据）而磁盘文件为先落位后覆写的 B 内容：actual_sha256 与磁盘内容不符
-// （记录↔文件内容失配）。该竞态两态同现=基线既有缺陷（并发同作品替换缺少互斥），
-// 非分流回归
+// windowCountingLocks 提交窗互斥桩观测：并发持窗计数（峰值=同时处于受保护提交窗口的
+// 会话数）与获锁时点回调（确定性屏障的时序锚）
+type windowCountingLocks struct {
+	mu   *resourceMutation.Mutex
+	muMu sync.Mutex
+	live int
+	peak int
+}
+
+func newWindowCountingLocks() *windowCountingLocks {
+	return &windowCountingLocks{mu: resourceMutation.NewMutex()}
+}
+
+func (l *windowCountingLocks) TryAcquire(keys ...string) (CommitLockGuard, bool) {
+	g, ok := l.mu.TryAcquire(keys...)
+	if !ok {
+		return nil, false
+	}
+	counted := hasWorkLockKey(keys)
+	if counted {
+		l.enter()
+	}
+	return countingGuard{inner: g, counter: l, counted: counted}, true
+}
+
+func (l *windowCountingLocks) Acquire(ctx context.Context, keys ...string) (CommitLockGuard, error) {
+	g, err := l.mu.Acquire(ctx, keys...)
+	if err != nil {
+		return nil, err
+	}
+	counted := hasWorkLockKey(keys)
+	if counted {
+		l.enter()
+	}
+	return countingGuard{inner: g, counter: l, counted: counted}, nil
+}
+
+// hasWorkLockKey 键集是否含作品锁键（work\x00 前缀，resourceMutation.WorkLockKey 形态）：
+// 窗口峰值只按作品窗计数（文件键阶段与作品窗同会话并存，属同一窗口内部）
+func hasWorkLockKey(keys []string) bool {
+	for _, k := range keys {
+		if strings.HasPrefix(k, "work\x00") {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *windowCountingLocks) enter() {
+	l.muMu.Lock()
+	defer l.muMu.Unlock()
+	l.live++
+	if l.live > l.peak {
+		l.peak = l.live
+	}
+}
+
+func (l *windowCountingLocks) leave() {
+	l.muMu.Lock()
+	defer l.muMu.Unlock()
+	l.live--
+}
+
+func (l *windowCountingLocks) peakWindows() int {
+	l.muMu.Lock()
+	defer l.muMu.Unlock()
+	return l.peak
+}
+
+func (l *windowCountingLocks) liveWindows() int {
+	l.muMu.Lock()
+	defer l.muMu.Unlock()
+	return l.live
+}
+
+type countingGuard struct {
+	inner   *resourceMutation.Guard
+	counter *windowCountingLocks
+	counted bool
+}
+
+func (g countingGuard) Release() {
+	if g.counted {
+		g.counter.leave()
+	}
+	g.inner.Release()
+}
+
+// backupContents 场景目录域内全部备份文件内容（历史各代备份内容可核对）
+func backupContents(t *testing.T, fx *replRoutingEnv) []string {
+	t.Helper()
+	contents := make([]string, 0)
+	// RouterOn 态六场景共享统一入口库，backup 清单行跨场景不可按行区分——按本场景库根的
+	// 备份目录磁盘扫描取内容（场景目录域隔离）
+	backupRoot := filepath.Join(fx.workDir, "backup")
+	if _, err := os.Stat(backupRoot); os.IsNotExist(err) {
+		return contents
+	}
+	walkErr := filepath.WalkDir(backupRoot, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			// 阶段5：漏斗互斥装配后软删移动带操作标识（claimable 账本，阶段3 既有语义），
+			// recovery/ 收敛账本为诊断文件非保管内容——扫描排除
+			if d.Name() == "recovery" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".json") {
+			return nil // 账本 JSON 防御性排除（按目录已挡，双保险）
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		contents = append(contents, string(got))
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("扫描备份目录失败: %v", walkErr)
+	}
+	sort.Strings(contents)
+	return contents
+}
+
+// scenarioConcurrentSameWorkSynced 提交窗串行不变量（原同步交错缺陷改正向断言，计划 §4.1
+// 图点 ✚1、§7.1 同作品同路径竞争）：会话 A 先进入提交窗并停驻在窗口中部（软删+落位完成、
+// 事务前），会话 B 此刻尝试进入——被作品互斥挡在窗外（不进入第二个并行提交窗口），A 完成
+// 提交后 B 依次进入并按现状重验替换。断言：受保护窗口峰值并发=1；两次提交依次成功；最终
+// 活资源为最后成功提交（B）的产物，逐文件磁盘哈希与数据库哈希相等；两代被替换内容均入
+// 备份可核对
 func scenarioConcurrentSameWorkSynced(t *testing.T, fx *replRoutingEnv, workId int64) {
 	siteWorkId := replSiteWorkId(workId)
 	_, _, finalRel := seedReplVictimWork(t, fx, workId, siteWorkId, "old-image")
@@ -899,95 +1053,165 @@ func scenarioConcurrentSameWorkSynced(t *testing.T, fx *replRoutingEnv, workId i
 	contentA := []byte("content-A")
 	contentB := []byte("content-B")
 
+	locks := newWindowCountingLocks()
 	aPlaced := make(chan struct{})
-	bTxDone := make(chan struct{})
-	aSoftDeleted := make(chan struct{})
-	var once sync.Once
+	aRelease := make(chan struct{})
+	bAcquired := make(chan struct{})
 
-	// 会话 A：软删先行（信号放行 B 的软删），落位后等 B 事务提交完成再进事务
-	//（复用 B 建的同路径活行）
+	// 会话 A：进入提交窗后一路提交，落位完成即停驻（互斥在窗，窗口中部）
 	hA, cancelA := newConfirmHandle()
 	defer cancelA()
+	hA.task.SetID(1) // 双会话暂存目录按任务 ID 分离（fakeHandle 默认任务 ID 恒 1）
 	sessA := newReplSession(t, fx, 1, siteWorkId, replDupResult(duplicate.DuplicateHitNoConflict, workId, nil), hA)
-	sessA.deps.StoreIngestor = &sequencedIngestor{delegate: fx.ps, afterPlace: func() { close(aPlaced) }}
-	sessA.deps.Transactor = &sequencedTransactor{delegate: replTxAdapter{db: fx.db}, beforeTx: func() { <-bTxDone }}
-	sessA.deps.ReplaceStoreOps = &sequencedReplaceOps{delegate: fx.replace, afterSoftDelete: func() { close(aSoftDeleted) }}
+	sessA.deps.CommitLocks = locks
+	sessA.deps.StoreIngestor = &sequencedIngestor{delegate: fx.ps, afterPlace: func() {
+		close(aPlaced)
+		<-aRelease
+	}}
 	sessA.isReplace = true
 	sessA.workId = workId
 	sessA.streams = []*streamController{
 		newReplReadyStream(t, fx, 1, entity.StoreTypeImage, entity.GenerationDownloaded, finalRel, contentA, false),
 	}
 
-	// 会话 B：软删等 A 软删完成（零重复备份移动），落位等 A 落位完成后进行
-	//（覆盖 A 的文件内容），事务先行
+	// 会话 B：A 停驻期间尝试进入提交窗（应阻塞在作品互斥上），获锁后正常提交
 	hB, cancelB := newConfirmHandle()
 	defer cancelB()
+	hB.task.SetID(2)
 	sessB := newReplSession(t, fx, 2, siteWorkId, replDupResult(duplicate.DuplicateHitNoConflict, workId, nil), hB)
-	sessB.deps.StoreIngestor = &sequencedIngestor{delegate: fx.ps, beforePlace: func() { <-aPlaced }}
-	sessB.deps.Transactor = &sequencedTransactor{delegate: replTxAdapter{db: fx.db}, beforeTx: func() { once.Do(func() { close(bTxDone) }) }}
-	sessB.deps.ReplaceStoreOps = &sequencedReplaceOps{delegate: fx.replace, beforeSoftDelete: func() { <-aSoftDeleted }}
+	sessB.deps.CommitLocks = &blockingProbeLocks{windowCountingLocks: locks, onAcquired: func() { close(bAcquired) }}
 	sessB.isReplace = true
 	sessB.workId = workId
 	sessB.streams = []*streamController{
 		newReplReadyStream(t, fx, 2, entity.StoreTypeImage, entity.GenerationDownloaded, finalRel, contentB, false),
 	}
 
-	errA := make(chan error, 1)
-	errB := make(chan error, 1)
-	go func() { errA <- sessA.commitStaged() }()
-	go func() { errB <- sessB.commitStaged() }()
+	doneA := make(chan comboResult, 1)
+	go func() { doneA <- sessA.commitAndFinish() }()
+	<-aPlaced // A 停驻在窗口中部（软删+落位完成，互斥在窗）
 
-	// 时序护栏：交错如未按预期推进（死锁/乱序），2s 内未收口即失败报时序未达成
-	for i := 0; i < 2; i++ {
-		select {
-		case err := <-errA:
-			if err != nil {
-				t.Fatalf("会话 A 提交应成功（复用同路径活行）: %v", err)
-			}
-		case err := <-errB:
-			if err != nil {
-				t.Fatalf("会话 B 提交应成功: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("并发提交窗口交错未按时序收口（可能死锁）")
+	doneB := make(chan comboResult, 1)
+	go func() { doneB <- sessB.commitAndFinish() }()
+	// B 已发起获锁尝试且被挡在窗外：2s 观察窗内 B 不得获锁、不得进入软删（零并行提交窗口）
+	waitForCond(t, 2*time.Second, func() bool {
+		return sessB.deps.CommitLocks.(*blockingProbeLocks).started.Load()
+	})
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if len(hB.rollbacks) > 0 || sessB.deps.CommitLocks.(*blockingProbeLocks).acquired.Load() {
+			t.Fatal("B 不应在 A 持窗期间进入提交窗（并行提交窗口复现）")
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(aRelease)
+
+	select {
+	case res := <-doneA:
+		if res != comboFinished || !replHandleFinished(hA) || replHandleFailed(hA) {
+			t.Fatalf("会话 A 提交应成功: res=%v finished=%v failed=%v(%s)",
+				res, replHandleFinished(hA), replHandleFailed(hA), replHandleFailMsg(hA))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("会话 A 10s 未收口")
+	}
+	select {
+	case <-bAcquired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("A 释放后 B 应获锁进入提交窗")
+	}
+	select {
+	case res := <-doneB:
+		if res != comboFinished || !replHandleFinished(hB) || replHandleFailed(hB) {
+			t.Fatalf("会话 B 提交应成功: res=%v finished=%v failed=%v(%s)",
+				res, replHandleFinished(hB), replHandleFailed(hB), replHandleFailMsg(hB))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("会话 B 10s 未收口")
 	}
 
-	// file_path 活行唯一：本场景目录域内恰一条活行（部分唯一索引下第二事务复用覆写，非二行）
+	// 正向不变量：受保护提交窗口峰值并发=1（串行，不可进入两个并行提交窗口）
+	if got := locks.peakWindows(); got != 1 {
+		t.Fatalf("受保护提交窗口应串行（峰值并发=1），实际 %d", got)
+	}
+	if got := locks.liveWindows(); got != 0 {
+		t.Fatalf("收口后应无在持提交窗，实际 %d", got)
+	}
+	// 最终活资源=最后成功提交（B）的产物，逐文件磁盘哈希与数据库哈希相等
 	if got := liveRowCountInDir(t, fx, replDirRel(siteWorkId)); got != 1 {
-		t.Fatalf("并发替换后应恰一条活行（同路径复用覆写），实际 %d", got)
+		t.Fatalf("应恰一条活行，实际 %d", got)
 	}
 	row := replLiveRowAt(t, fx, finalRel)
-	// 后提交者（A）复用活行全字段覆写：actual_sha256=A 实测哈希；磁盘文件=B 落位内容
-	// → 记录↔文件内容失配（并发窗口竞态的定点证据，两态同现）
-	if !row.ActualSha.Valid || row.ActualSha.String != sha256Hex(contentA) {
-		t.Fatalf("后提交事务（A）应覆写行哈希为 A 实测值，实际 %+v", row.ActualSha)
-	}
 	onDisk, err := os.ReadFile(filepath.Join(fx.workDir, filepath.FromSlash(finalRel)))
 	if err != nil {
 		t.Fatalf("读最终文件失败: %v", err)
 	}
 	if string(onDisk) != string(contentB) {
-		t.Fatalf("后落位者（B）内容应占据磁盘（B 落位晚于 A），实际 %q", onDisk)
+		t.Fatalf("最终活产物应为后提交者（B）内容，实际 %q", onDisk)
 	}
-	if row.ActualSha.String == sha256Hex(onDisk) {
-		t.Fatal("预期复现记录↔文件内容失配（行哈希=A、磁盘=B），实验未达成时序")
+	if !row.ActualSha.Valid || row.ActualSha.String != sha256Hex(onDisk) {
+		t.Fatalf("数据库哈希应与磁盘实测相等: row=%v disk=%s", row.ActualSha, sha256Hex(onDisk))
+	}
+	// 历史各代备份内容可核对：old-image（A 软删的原代）+ content-A（B 软删的 A 代）
+	got := backupContents(t, fx)
+	if len(got) != 2 || got[0] != "content-A" || got[1] != "old-image" {
+		t.Fatalf("两代被替换内容均应入备份，实际 %v", got)
 	}
 	assertReplReconciliation(t, fx, replDirRel(siteWorkId))
 }
 
-// ==== 场景5：并发替换同一资源（自然并发） ====
+// blockingProbeLocks 获锁时点观测桩（时序锚：获锁尝试起点与首次实际获锁点——work 键与
+// 文件键阶段共用本桩，onAcquired 以 sync.Once 只触发一次即首次作品窗获锁）
+type blockingProbeLocks struct {
+	*windowCountingLocks
+	onAcquired func()
+	once       sync.Once
+	started    atomic.Bool
+	acquired   atomic.Bool
+}
 
-// scenarioConcurrentSameWorkNatural 自然并发替换（无同步点，调度自然交错）：
-// 两任务同作品同时越过提交窗口，全局不变量裁决——目录域内至多一条活行、无双活挂载、
-// 登记表清空、两会话各自成功或受控失败（无悬挂半提交态）；-race 下并发安全。两态各跑
+func (l *blockingProbeLocks) TryAcquire(keys ...string) (CommitLockGuard, bool) {
+	l.started.Store(true)
+	g, ok := l.windowCountingLocks.TryAcquire(keys...)
+	if ok {
+		l.acquired.Store(true)
+		if l.onAcquired != nil {
+			l.once.Do(l.onAcquired)
+		}
+	}
+	return g, ok
+}
+
+func (l *blockingProbeLocks) Acquire(ctx context.Context, keys ...string) (CommitLockGuard, error) {
+	l.started.Store(true)
+	g, err := l.windowCountingLocks.Acquire(ctx, keys...)
+	if err == nil {
+		l.acquired.Store(true)
+		if l.onAcquired != nil {
+			l.once.Do(l.onAcquired)
+		}
+	}
+	return g, err
+}
+
+// ==== 场景5：并发替换同一资源（自然并发，提交窗串行化） ====
+
+// scenarioConcurrentSameWorkNatural 自然并发替换（无同步点，提交窗保护串行化，计划 §7.1
+// 同作品同路径竞争）：两会话同时进入提交点，作品互斥使两窗依次执行、零竞争唯一键错误。
+// 断言：两会话依次成功（后提交者为最终产物）；窗口峰值并发=1；活行唯一且磁盘哈希==数据库
+// 哈希；两代被替换内容均入备份。两态各跑
 func scenarioConcurrentSameWorkNatural(t *testing.T, fx *replRoutingEnv, workId int64) {
 	siteWorkId := replSiteWorkId(workId)
 	_, _, finalRel := seedReplVictimWork(t, fx, workId, siteWorkId, "old-image")
 
+	contentA := []byte("content-A")
+	contentB := []byte("content-B")
+
+	locks := newWindowCountingLocks()
 	build := func(taskId int64, content string) (*execSession, *confirmHandle, context.CancelFunc) {
 		h, cancel := newConfirmHandle()
+		h.task.SetID(taskId) // 双会话暂存目录按任务 ID 分离（fakeHandle 默认任务 ID 恒 1）
 		sess := newReplSession(t, fx, taskId, siteWorkId, replDupResult(duplicate.DuplicateHitNoConflict, workId, nil), h)
+		sess.deps.CommitLocks = locks
 		sess.isReplace = true
 		sess.workId = workId
 		sess.streams = []*streamController{
@@ -1000,55 +1224,58 @@ func scenarioConcurrentSameWorkNatural(t *testing.T, fx *replRoutingEnv, workId 
 	sessB, hB, cancelB := build(2, "content-B")
 	defer cancelB()
 
-	type outcome struct {
-		err     error
-		failed  bool
-		victims int
-	}
-	runOne := func(sess *execSession, h *confirmHandle) outcome {
-		err := sess.commitStaged()
-		o := outcome{err: err}
-		if err != nil {
-			sess.comboFail("提交资源失败")
-		}
-		o.failed = h.failed
-		for _, rb := range h.rollbacks {
-			o.victims += len(rb.Victims)
-		}
-		return o
-	}
-	chA := make(chan outcome, 1)
-	chB := make(chan outcome, 1)
-	go func() { chA <- runOne(sessA, hA) }()
-	go func() { chB <- runOne(sessB, hB) }()
+	chA := make(chan comboResult, 1)
+	chB := make(chan comboResult, 1)
+	go func() { chA <- sessA.commitAndFinish() }()
+	go func() { chB <- sessB.commitAndFinish() }()
 
-	collect := func(tag string) outcome {
+	collect := func(tag string, ch chan comboResult, h *confirmHandle) comboResult {
 		select {
-		case o := <-chA:
-			return o
-		case o := <-chB:
-			return o
+		case res := <-ch:
+			if res != comboFinished || !replHandleFinished(h) || replHandleFailed(h) {
+				t.Fatalf("%s 提交应依次成功: res=%v finished=%v failed=%v(%s)",
+					tag, res, replHandleFinished(h), replHandleFailed(h), replHandleFailMsg(h))
+			}
+			return res
 		case <-time.After(10 * time.Second):
 			t.Fatalf("%s 并发提交 10s 未收口（可能死锁）", tag)
 		}
-		return outcome{}
+		return comboFinished
 	}
-	o1 := collect("第一路")
-	o2 := collect("第二路")
-	for tag, o := range map[string]outcome{"第一路": o1, "第二路": o2} {
-		if o.err != nil && !o.failed {
-			t.Fatalf("%s 失败应同步失败收口: err=%v failed=%v", tag, o.err, o.failed)
-		}
+	collect("第一路", chA, hA)
+	collect("第二路", chB, hB)
+
+	// 窗口串行：峰值并发=1、零在持残留
+	if got := locks.peakWindows(); got != 1 {
+		t.Fatalf("受保护提交窗口应串行（峰值并发=1），实际 %d", got)
 	}
-	// 全局不变量：本场景目录域内至多一条活行、无双活挂载、登记表清空（对账内置）
-	if got := liveRowCountInDir(t, fx, replDirRel(siteWorkId)); got > 1 {
-		t.Fatalf("并发替换后活行至多一条（部分唯一索引），实际 %d", got)
+	if got := locks.liveWindows(); got != 0 {
+		t.Fatalf("收口后应无在持提交窗，实际 %d", got)
 	}
-	if got := liveRowCountInDir(t, fx, replDirRel(siteWorkId)); got == 1 {
-		row := replLiveRowAt(t, fx, finalRel)
-		if row.DeletedAt != 0 {
-			t.Fatalf("幸存活行应存活: %+v", row)
-		}
+	// 最终活资源唯一，磁盘哈希==数据库哈希（后提交者产物）
+	if got := liveRowCountInDir(t, fx, replDirRel(siteWorkId)); got != 1 {
+		t.Fatalf("应恰一条活行（后提交者产物），实际 %d", got)
+	}
+	row := replLiveRowAt(t, fx, finalRel)
+	onDisk, err := os.ReadFile(filepath.Join(fx.workDir, filepath.FromSlash(finalRel)))
+	if err != nil {
+		t.Fatalf("读最终文件失败: %v", err)
+	}
+	if !row.ActualSha.Valid || row.ActualSha.String != sha256Hex(onDisk) {
+		t.Fatalf("记录↔文件哈希应相等: row=%v disk=%s", row.ActualSha, sha256Hex(onDisk))
+	}
+	// 历史各代备份可核对：old-image + 未成为最终产物的另一路内容
+	finalContent := string(onDisk)
+	expect := []string{"old-image"}
+	if finalContent == string(contentA) {
+		expect = append(expect, string(contentB))
+	} else {
+		expect = append(expect, string(contentA))
+	}
+	sort.Strings(expect)
+	got := backupContents(t, fx)
+	if len(got) != 2 || got[0] != expect[0] || got[1] != expect[1] {
+		t.Fatalf("备份应含原代与先行替换代，实际 %v 期望 %v", got, expect)
 	}
 	assertReplReconciliation(t, fx, replDirRel(siteWorkId))
 }

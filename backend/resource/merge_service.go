@@ -12,6 +12,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	domain "github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/persistentStore"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/staging"
@@ -119,6 +120,21 @@ type MergeWorkLockChecker interface {
 	IsLocked(ctx context.Context, workID int64) bool
 }
 
+// MergeMutationLocks 资源变更共享互斥（阶段5 接线，resourceMutation.Mutex 实现，经
+// SetMutationProtection 注入）。合并产物落位/建行/挂载与 overwrite 原轨软删在同一互斥窗口
+// 内执行：作品复合键 + 产物目标路径 + 原轨源路径整体获取（多键规范化排序，与下载/导入提交
+// 窗、作品软删、回收站同一单例——同一作品/路径的变更依次执行）。nil=未装配退化无互斥
+// （仅限测试与独立使用，生产装配必须注入）
+type MergeMutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// MergeLockedStoreOps 持锁软删原语（persistentStore.Service 实现，SetMutationProtection
+// 注入）：overwrite 在外层互斥内的凭据传递入口（锁不可重入）
+type MergeLockedStoreOps interface {
+	DeleteWithBackupSourceLocked(ctx context.Context, id int64, lockedRelPath string) (int64, error)
+}
+
 // ResourceRecomputer 资源完整度重算（由 resource.Service 实现）。重算按活行 store 角色计数——
 // 关联保留形态下轨道软删行关联不计入
 type ResourceRecomputer interface {
@@ -156,8 +172,11 @@ type MergeService struct {
 	completer         ResourceRecomputer
 	emitter           MergeEventEmitter
 	workLock          MergeWorkLockChecker // overwrite 原轨道置换前置作品锁守卫
-	jobsMu            sync.Mutex
-	jobs              map[int64]*mergeJob // resourceId → 进行中合并（in-flight 守卫 + cancel 锚点）
+	// 阶段5 交叉入口保护（SetMutationProtection 注入；nil 退化无互斥，仅限测试）
+	mutationLocks  MergeMutationLocks
+	lockedStoreOps MergeLockedStoreOps
+	jobsMu         sync.Mutex
+	jobs           map[int64]*mergeJob // resourceId → 进行中合并（in-flight 守卫 + cancel 锚点）
 }
 
 // NewMergeService 创建合并业务服务。merger 为 nil 时合并功能不可用（调用返回 ErrMergeUnavailable）。
@@ -184,6 +203,13 @@ func NewMergeService(resourceStoreRepo *ResourceStoreRepository, resource Resour
 		workLock:          workLock,
 		jobs:              make(map[int64]*mergeJob),
 	}
+}
+
+// SetMutationProtection 注入阶段5 交叉入口保护（app.go 装配调用）：共享互斥与持锁软删原语。
+// 任一为 nil 退化无互斥（仅限测试与独立使用）
+func (s *MergeService) SetMutationProtection(locks MergeMutationLocks, lockedStoreOps MergeLockedStoreOps) {
+	s.mutationLocks = locks
+	s.lockedStoreOps = lockedStoreOps
 }
 
 // MergeResource 启动指定 Resource 的音视频合并（用户主动触发，异步执行）。
@@ -321,12 +347,48 @@ func (s *MergeService) runMerge(ctx context.Context, resourceId int64, videoRS, 
 	commitCtx := context.Background()
 
 	// 产物路径与文件名：与下载侧同口径派生（store/work/{桶段}/{作品目录}/videoMain_000.{ext}），
-	// 合并产物为单实例派生 store，seq 恒 0；键缺失时按写入路径严格识别失败收口
-	mergedRelPath, mergedFileName, err := s.deriveMergedPaths(commitCtx, resourceId, videoExt)
+	// 合并产物为单实例派生 store，seq 恒 0；键缺失时按写入路径严格识别失败收口。同时返回
+	// 作品复合锁键（阶段5 互斥键）
+	mergedRelPath, mergedFileName, workKey, err := s.deriveMergedPaths(commitCtx, resourceId, videoExt)
 	if err != nil {
 		s.emitter.PushComplete(resourceId, false, 0, fmt.Sprintf("派生合并产物路径失败: %v", err))
 		return
 	}
+
+	// 阶段5 互斥窗口：作品复合键 + 产物目标路径 + 原轨源路径整体获取（多键规范化排序，
+	// 锁等待期间不持数据库连接），覆盖「登记→落位→事务建行挂载→overwrite 原轨软删」全程
+	// ——与下载/导入提交窗、作品软删、回收站对同一作品/路径的变更依次执行
+	lockKeys := make([]string, 0, 4)
+	if workKey != "" {
+		lockKeys = append(lockKeys, workKey)
+	}
+	if mergedRelPath != "" {
+		lockKeys = append(lockKeys, resourceMutation.FileLockKey(workDir, mergedRelPath))
+	}
+	for _, ps := range []*domain.PersistentStore{videoPS, audioPS} {
+		if ps != nil && ps.FilePath.Valid && ps.FilePath.String != "" {
+			lockKeys = append(lockKeys, resourceMutation.FileLockKey(workDir, ps.FilePath.String))
+		}
+	}
+	releaseLocks := func() {}
+	if s.mutationLocks != nil {
+		guard, lerr := s.mutationLocks.Acquire(commitCtx, lockKeys...)
+		if lerr != nil {
+			s.emitter.PushComplete(resourceId, false, 0, fmt.Sprintf("合并等待资源互斥失败: %v", lerr))
+			return
+		}
+		releaseLocks = guard.Release
+	}
+
+	// 锁内复核当前源资源（计划 §3.4 合并行「产物准备后复核当前源资源」）：源行引用在
+	// ffmpeg 前读取，提交前在互斥内重读——轨道行被并发处置（软删/置换/路径变更）时中止
+	// 提交（此刻零资源库变更，暂存产物随退出收尾回收）
+	if err := s.revalidateMergeSources(commitCtx, videoPS, audioPS); err != nil {
+		releaseLocks()
+		s.emitter.PushComplete(resourceId, false, 0, err.Error())
+		return
+	}
+	defer releaseLocks()
 
 	// 入库事务提交点：登记意图 → 落位 → 事务内建行挂载。合并产物是 derived 一次性产物
 	// （可整轨重产、无续传语义），撤回处置恒声明丢弃。落位把同卷 rename 与其操作抑制登记
@@ -405,6 +467,19 @@ func (s *MergeService) overwriteOriginalTracks(ctx context.Context, resourceId i
 	} else {
 		logger.Log.Warnf("[MergeService] 作品锁守卫反查资源 %d 失败（放行继续）: %v", resourceId, err)
 	}
+	// 阶段5：互斥窗口在位走持锁凭据（锁不可重入）；互斥未装配退化普通入口（自取锁原语）
+	if s.mutationLocks != nil {
+		if s.lockedStoreOps == nil {
+			return fmt.Errorf("持锁软删原语未注入，无法在资源互斥范围内置换原轨道（装配缺陷）")
+		}
+		if _, err := s.lockedStoreOps.DeleteWithBackupSourceLocked(ctx, videoPS.GetID(), videoPS.FilePath.String); err != nil {
+			return fmt.Errorf("软删原视频轨失败: %w", err)
+		}
+		if _, err := s.lockedStoreOps.DeleteWithBackupSourceLocked(ctx, audioPS.GetID(), audioPS.FilePath.String); err != nil {
+			return fmt.Errorf("软删原音频轨失败: %w", err)
+		}
+		return nil
+	}
 	if _, err := s.storeOps.DeleteWithBackup(ctx, videoPS.GetID()); err != nil {
 		return fmt.Errorf("软删原视频轨失败: %w", err)
 	}
@@ -430,40 +505,57 @@ func (s *MergeService) CancelMerge(resourceId int64) {
 	s.jobsMu.Unlock()
 }
 
-// deriveMergedPaths 派生合并产物的落盘相对路径与文件名，与下载侧同口径：
+// deriveMergedPaths 派生合并产物的落盘相对路径与文件名及作品复合锁键，与下载侧同口径：
 // store/work/{桶段}/{storepath.WorkDirName(siteKey, siteWorkId)}/videoMain_000.{ext}。
 // 桶段 = 复合键 SHA256 前 2 位 hex（storepath.BucketSegment，摊薄根目录扇出；同键恒同桶）。
 // 身份输入经 resource → work → site 反查站点复合键；键缺失或站点行查不到时显式报错
-// （写入路径严格识别，不回落），由调用方按合并失败收口。ext 为合并产物实际扩展名（含点）
-func (s *MergeService) deriveMergedPaths(ctx context.Context, resourceId int64, ext string) (string, string, error) {
+// （写入路径严格识别，不回落），由调用方按合并失败收口。ext 为合并产物实际扩展名（含点）。
+// workKey 为作品复合互斥键（resourceMutation.WorkLockKey；复合键必在——写入路径严格识别，
+// 缺键走错误分支不会到达返回点）
+func (s *MergeService) deriveMergedPaths(ctx context.Context, resourceId int64, ext string) (string, string, string, error) {
 	res, err := s.resource.GetById(ctx, resourceId)
 	if err != nil || res == nil {
-		return "", "", fmt.Errorf("资源 %d 反查所属作品失败: %v", resourceId, err)
+		return "", "", "", fmt.Errorf("资源 %d 反查所属作品失败: %v", resourceId, err)
 	}
 	w, err := s.work.GetById(ctx, res.WorkID)
 	if err != nil || w == nil {
-		return "", "", fmt.Errorf("作品 %d 读取失败: %v", res.WorkID, err)
+		return "", "", "", fmt.Errorf("作品 %d 读取失败: %v", res.WorkID, err)
 	}
 	if !w.SiteID.Valid || !w.SiteWorkID.Valid || w.SiteWorkID.String == "" {
-		return "", "", fmt.Errorf("作品 %d 缺少站点复合键（siteId valid=%v, siteWorkId valid=%v）",
+		return "", "", "", fmt.Errorf("作品 %d 缺少站点复合键（siteId valid=%v, siteWorkId valid=%v）",
 			w.GetID(), w.SiteID.Valid, w.SiteWorkID.Valid)
 	}
 	site, err := s.site.GetById(ctx, w.SiteID.Int64)
 	if err != nil || site == nil {
-		return "", "", fmt.Errorf("站点行缺失（siteId=%d）: %v", w.SiteID.Int64, err)
+		return "", "", "", fmt.Errorf("站点行缺失（siteId=%d）: %v", w.SiteID.Int64, err)
 	}
 	dirName, err := storepath.WorkDirName(site.SiteKey, w.SiteWorkID.String)
 	if err != nil {
-		return "", "", fmt.Errorf("派生作品目录名失败: %w", err)
+		return "", "", "", fmt.Errorf("派生作品目录名失败: %w", err)
 	}
 	bucket := storepath.BucketSegment(site.SiteKey, w.SiteWorkID.String)
 	// 合并产物为 videoMain 单实例派生 store，seq 恒 0
 	fileName, err := storepath.StoreFileName(domain.StoreTypeVideoMain, 0, ext)
 	if err != nil {
-		return "", "", fmt.Errorf("派生合并产物文件名失败: %w", err)
+		return "", "", "", fmt.Errorf("派生合并产物文件名失败: %w", err)
 	}
 	// relPath 域用 path.Join（正斜杠），与落库/查重基准一致
-	return path.Join("store", "work", bucket, dirName, fileName), fileName, nil
+	return path.Join("store", "work", bucket, dirName, fileName), fileName, resourceMutation.WorkLockKey(site.SiteKey, w.SiteWorkID.String), nil
+}
+
+// revalidateMergeSources 互斥窗口内的源轨复核（§3.4 合并行）：源行引用在 ffmpeg 前读取，
+// 提交前在互斥内重读——行被并发软删/置换（活行查询不可见）或路径变更时中止提交
+func (s *MergeService) revalidateMergeSources(ctx context.Context, videoPS, audioPS *domain.PersistentStore) error {
+	for _, ps := range []*domain.PersistentStore{videoPS, audioPS} {
+		fresh, err := s.storeOps.GetById(ctx, ps.GetID())
+		if err != nil || fresh == nil {
+			return fmt.Errorf("复核源轨道(id=%d)失败：行已被其他操作变更或查询出错，中止合并提交: %v", ps.GetID(), err)
+		}
+		if ps.FilePath.Valid && fresh.FilePath.String != ps.FilePath.String {
+			return fmt.Errorf("复核源轨道(id=%d)失败：文件路径已变更(%s → %s)，中止合并提交", ps.GetID(), ps.FilePath.String, fresh.FilePath.String)
+		}
+	}
+	return nil
 }
 
 // wailsMergeEmitter 基于 Wails Events 的合并事件推送器，推 merge-events topic。

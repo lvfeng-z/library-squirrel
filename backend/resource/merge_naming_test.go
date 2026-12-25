@@ -64,7 +64,7 @@ func TestDeriveMergedPathsMatchesDownloadLayout(t *testing.T) {
 		},
 		mergeNamingSite{siteKey: "bilibili"},
 	)
-	relPath, fileName, err := s.deriveMergedPaths(t.Context(), 700, ".mp4")
+	relPath, fileName, _, err := s.deriveMergedPaths(t.Context(), 700, ".mp4")
 	if err != nil {
 		t.Fatalf("派生应成功，实际失败: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestDeriveMergedPathsRejectsMissingSiteKey(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newMergeNamingService(tt.work, mergeNamingSite{siteKey: "pixiv"})
-			if _, _, err := s.deriveMergedPaths(t.Context(), 700, ".mp4"); err == nil {
+			if _, _, _, err := s.deriveMergedPaths(t.Context(), 700, ".mp4"); err == nil {
 				t.Errorf("复合键缺失应报错，实际通过")
 			}
 		})

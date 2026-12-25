@@ -25,11 +25,15 @@ import (
 // fakeDupChecker 查重判定桩:预置判定结果并记录查询次数供"未查重"断言
 type fakeDupChecker struct {
 	result duplicate.DuplicateCheckResult
+	err    error
 	calls  int
 }
 
 func (f *fakeDupChecker) Check(ctx context.Context, items []duplicate.DuplicateCheckItem) ([]duplicate.DuplicateCheckResult, error) {
 	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
 	out := make([]duplicate.DuplicateCheckResult, len(items))
 	for i := range items {
 		out[i] = f.result
@@ -154,6 +158,9 @@ func (h *confirmHandle) WaitReplaceConfirm(conflicts []taskManager.ConflictInfo)
 	defer h.mu.Unlock()
 	h.confirmCalls++
 	h.conflicts = append(h.conflicts, conflicts)
+	// 与控制面答复路径同构（§4.2 授权并集只增不减）：当轮冲突明细并集进既有授权，
+	// 最近答复覆盖整体决策——提交窗重验的再次核对据此放行
+	h.memo = unionMemo(h.memo, conflicts, h.decision)
 	return h.decision, h.canceled
 }
 
@@ -462,7 +469,13 @@ func TestCheckDuplicate_MemoHitReusesDecision(t *testing.T) {
 			checker, &fakeSiteKeyResolver{keys: map[int64]string{1: "test-site"}}, &fakePluginExec{},
 			nil, newRealReplacementService(stubs, nil))
 		defer cancel()
-		h.memo = &taskManager.ReplaceConfirmMemo{ConflictWorkIds: []int64{500}, Decision: taskManager.ReplaceDecisionReplace}
+		h.memo = &taskManager.ReplaceConfirmMemo{
+			ConflictWorkIds: []int64{500},
+			Conflicts: []taskManager.ConflictInfo{{
+				WorkID: 500, WorkName: "已存在作品", ConflictRoles: []string{entity.StoreTypeImage},
+			}},
+			Decision: taskManager.ReplaceDecisionReplace,
+		}
 		res := entity.NewResource()
 		res.ID = 700
 		res.WorkID = 500
@@ -484,7 +497,13 @@ func TestCheckDuplicate_MemoHitReusesDecision(t *testing.T) {
 			checker, &fakeSiteKeyResolver{keys: map[int64]string{1: "test-site"}}, &fakePluginExec{},
 			nil, newRealReplacementService(stubs, nil))
 		defer cancel()
-		h.memo = &taskManager.ReplaceConfirmMemo{ConflictWorkIds: []int64{500}, Decision: taskManager.ReplaceDecisionSkip}
+		h.memo = &taskManager.ReplaceConfirmMemo{
+			ConflictWorkIds: []int64{500},
+			Conflicts: []taskManager.ConflictInfo{{
+				WorkID: 500, WorkName: "已存在作品", ConflictRoles: []string{entity.StoreTypeImage},
+			}},
+			Decision: taskManager.ReplaceDecisionSkip,
+		}
 
 		sess.runSectionCombo()
 

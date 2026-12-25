@@ -43,6 +43,17 @@ type execSession struct {
 	// 软暂停广播通道（构建时自 handle 获取缓存；控制面进入软暂停时 close，
 	// 下载循环以非阻塞探测消费，作为收尾退出依据）
 	softPauseCh <-chan struct{}
+
+	// ==== 提交窗保护状态（阶段4 K；仅执行 goroutine 访问）====
+	// commitWorkGuard 作品互斥凭据（enterCommitWindow 取得、exitCommitWindow 释放；
+	// 窗口全程持有：重验→确认→提交→补偿）
+	commitWorkGuard CommitLockGuard
+	// commitFileGuard 文件互斥凭据（软删完成后取得，覆盖落位/建行/挂载与撤回复活全程）
+	commitFileGuard CommitLockGuard
+	// commitVictimPaths 本窗口软删的受害者文件路径（文件锁范围扩展与诊断留痕）
+	commitVictimPaths []string
+	// windowExit 提交窗提前收口结果（enterCommitWindow 返回 false 时为本次执行的收口）
+	windowExit comboResult
 }
 
 // newExecSession 构建执行会话：workTask 为执行入口按 taskId 查得的领域行

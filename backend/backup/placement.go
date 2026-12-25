@@ -19,6 +19,7 @@ import (
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/storeRegistry"
 	"github.com/library-squirrel/backend/util"
@@ -386,11 +387,31 @@ func kindOf(copyKind bool) string {
 	return kindMove
 }
 
+// lockSourceForPlacement 取源文件的落位互斥（库根内源文件）；返回释放函数（永不为 nil）。
+// 库根外源文件（相对化逃逸）跳过加锁——其身份无法表达为 relPath 锁键，落位竞争由
+// 禁止覆盖原语与占用消解兜底
+func (s *Service) lockSourceForPlacement(ctx context.Context, workDir, sourcePath string) (func(), error) {
+	if s.mutationLocker == nil {
+		return func() {}, nil
+	}
+	rel, err := filepath.Rel(workDir, sourcePath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return func() {}, nil
+	}
+	guard, err := s.mutationLocker.Acquire(ctx, resourceMutation.FileLockKey(workDir, filepath.ToSlash(rel)))
+	if err != nil {
+		return nil, fmt.Errorf("备份落位等待同源互斥失败: %w", err)
+	}
+	return guard.Release, nil
+}
+
 // placeStoreFile 备份收存汇口：copyKind=true 复制保留源文件，false 移动（唯一副本转移）。
 // opID 为操作标识（调用方提供用于重试认领，或内部生成）；claimable 表示调用方持有该标识、
 // 完成后账本保留供同标识重入认领，内部标识则在完成返回后即时撤账本。
+// sourceLocked=true 表示调用方已持有源文件的 resourceMutation 文件锁（业务链锁凭据显式
+// 传递，本方法不再重复取锁——锁不可重入）。
 // 返回的 row 与 err 可同时非空（跨卷移动源删除待核验：备份已建成，错误仅描述源删除待收敛）
-func (s *Service) placeStoreFile(ctx context.Context, sourcePath string, opID string, copyKind bool, claimable bool) (*entity.Backup, error) {
+func (s *Service) placeStoreFile(ctx context.Context, sourcePath string, opID string, copyKind bool, claimable bool, sourceLocked bool) (*entity.Backup, error) {
 	// 备份目录与清单行 Workdir 都以已配置的库根为基准，未配置即拒绝
 	if err := settings.RefuseIfUnconfigured(s.getWorkDir(), "backup"); err != nil {
 		return nil, err
@@ -399,6 +420,23 @@ func (s *Service) placeStoreFile(ctx context.Context, sourcePath string, opID st
 		return nil, err
 	}
 	workDir := s.getWorkDir()
+
+	// 同源落位串行（阶段2 L 基础）：源文件在库根内时以共享互斥的文件锁串行化对同一
+	// 源文件的并发落位——Windows MoveFileEx 无替换标志对同源同目标并发双成功（阶段1
+	// 取证场景D），同源互斥是「同源移动仅消费一次」的既定主线（计划 §5.1）；锁等待
+	// 期间不持任何数据库连接（本方法在锁后才触库）。库根外源文件（如插件安装包暂存）
+	// 无 relPath 身份，不取锁，由禁止覆盖原语与占用消解兜底。锁不可重入：调用方已持有
+	// 源文件锁的业务链（阶段3 软删链经 MoveToBackupSourceLocked 传入）跳过取锁；本方法内
+	// 无嵌套落位，其余调用方按 作品锁 → 文件锁 顺序申请（阶段4/5 接入）
+	releaseSourceLock := func() {}
+	if !sourceLocked {
+		var err error
+		releaseSourceLock, err = s.lockSourceForPlacement(ctx, workDir, sourcePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer releaseSourceLock()
 
 	// 同操作标识重入：先按恢复状态机收敛既有账本，收敛为已提交即按认领返回既有清单行
 	if existing, err := loadJournal(workDir, opID); err != nil {
@@ -488,15 +526,16 @@ func (s *Service) placeStoreFile(ctx context.Context, sourcePath string, opID st
 			return nil, err
 		}
 	} else {
+		backupPlacementFault("before_move", j)
 		consumed, err := s.placeByMove(ctx, workDir, j, baseName)
 		if err != nil {
 			return nil, err
 		}
+		backupPlacementFault("after_move_before_manifest", j)
 		// 清单提交；同卷移动源已消费，清单失败须恢复原路径（补偿在 compensateRecordFailure）
-		relPath := path.Join(relativeDir, filepath.Base(j.TargetPath))
-		row, err := s.createBackupRow(ctx, filepath.Base(j.TargetPath), relPath, workDir)
+		row, err := s.commitManifestRow(ctx, workDir, j, relativeDir, consumed)
 		if err != nil {
-			return nil, s.compensateRecordFailure(workDir, j, consumed, err)
+			return nil, err
 		}
 		j.ManifestID = row.GetID()
 		if j.CrossVolume {
@@ -516,10 +555,9 @@ func (s *Service) placeStoreFile(ctx context.Context, sourcePath string, opID st
 	}
 
 	// 复制形态：清单提交（源文件全程保留，清单失败清理已发布副本即干净失败）
-	relPath := path.Join(relativeDir, filepath.Base(j.TargetPath))
-	row, err := s.createBackupRow(ctx, filepath.Base(j.TargetPath), relPath, workDir)
+	row, err := s.commitManifestRow(ctx, workDir, j, relativeDir, false)
 	if err != nil {
-		return nil, s.compensateRecordFailure(workDir, j, false, err)
+		return nil, err
 	}
 	j.ManifestID = row.GetID()
 	j.Phase = string(phaseRecordCommitted)
@@ -649,9 +687,97 @@ func (s *Service) publishStaged(ctx context.Context, workDir string, j *recovery
 	return fmt.Errorf("备份失败，目标名称冲突重试次数超限: %s", filepath.Base(j.TargetPath))
 }
 
+// commitManifestRow 发布后建清单行，并对「确定的目标占用」做有界换名兜底（阶段2 L
+// 基础防御，计划 §5.1：仅对确定的目标占用换名，真实磁盘/数据库错误按失败补偿）。
+// 占用判定不以错误文本为准，以插入失败后的占用查询复核为准：键被其他清单行占用
+// （清单占用预检与建行之间的 TOCTOU）→ 占用行文件在位 = 文件归属占用行（或同源并发
+// 双成功的共享副本），唯一副本保留、本操作转失败补偿（补偿按占用分支干净失败）；
+// 占用行文件缺失（陈旧行让位）且目标位文件经身份核验确为本操作所放 → 有界换名
+// 重发布+重试建行，本操作保留成功语义。非占用（真实磁盘/数据库错误）→ 直接失败补偿，
+// 不做无界重试
+func (s *Service) commitManifestRow(ctx context.Context, workDir string, j *recoveryJournal, relativeDir string, consumedSource bool) (*entity.Backup, error) {
+	var cause error
+	for attempt := 0; attempt < maxTargetNameRetries; attempt++ {
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+			break
+		}
+		relPath := path.Join(relativeDir, filepath.Base(j.TargetPath))
+		row, err := s.createBackupRow(ctx, filepath.Base(j.TargetPath), relPath, workDir)
+		if err == nil {
+			return row, nil
+		}
+		cause = err
+		if !s.manifestPathOccupied(ctx, workDir, relPath) {
+			// 非占用（真实磁盘/数据库错误）→ 按失败补偿，不做换名重试（真实失败不被无界重试掩盖）
+			break
+		}
+		// 确定的目标占用（TOCTOU）：按占用行文件在位与否与目标位归属判定能否换名。
+		// 换名兜底以同源互斥已装配为前提（s.mutationLocker != nil）——同源双成功形态下
+		// 目标位文件与本操作同源同身份，无法凭身份消歧归属，未装配互斥时退回补偿占用
+		// 分支干净失败（不换名）
+		if s.mutationLocker == nil || !s.occupationResolvableByRename(ctx, workDir, j) {
+			break
+		}
+		nextName := s.nextManifestFreeName(ctx, workDir, relativeDir, filepath.Base(j.TargetPath))
+		newTarget := filepath.Join(filepath.Dir(j.TargetPath), nextName)
+		if moveErr := moveNoReplace(j.TargetPath, newTarget); moveErr != nil {
+			if isTargetOccupiedErr(moveErr) {
+				continue // 新候选位被并发抢占：循环重取（占用上限由 maxTargetNameRetries 把守）
+			}
+			cause = fmt.Errorf("占用换名移动失败: %w", moveErr)
+			break
+		}
+		j.TargetPath = newTarget
+		if writeErr := writeJournal(workDir, j); writeErr != nil {
+			logger.Log.Warnw("恢复账本目标推进失败（文件已就位，待启动恢复收敛）", "opId", j.OpID, "error", writeErr)
+		}
+	}
+	if cause == nil {
+		cause = fmt.Errorf("清单占用换名重试次数超限: %s", filepath.Base(j.TargetPath))
+	}
+	return nil, s.compensateRecordFailure(ctx, workDir, j, consumedSource, cause)
+}
+
+// occupationResolvableByRename 判定确定的清单占用能否以换名兜底（调用前提：同源互斥
+// 已装配——否则同源双成功共享副本无法凭身份消歧，一律不换名）。逐占用行核验：
+// 占用位文件在位且身份与本操作不符 = 他人文件，不换名；占用位文件在位且身份核验即
+// 本操作所放 = 占用行为陈旧行（其保管文件已让位，本操作文件经禁止覆盖原语合法落位
+// 于该路径），换名让位不破坏任何在位文件。查询失败保守判定不可换名（转失败补偿按
+// 占用分支干净失败）
+func (s *Service) occupationResolvableByRename(ctx context.Context, workDir string, j *recoveryJournal) bool {
+	rel, relErr := relSlashPath(workDir, j.TargetPath)
+	if relErr != nil {
+		return false
+	}
+	workdirKey := entity.NormalizeBackupWorkdirKey(workDir)
+	if workdirKey == "" {
+		return false
+	}
+	rows, err := s.repo.ListByKey(ctx, workdirKey, entity.NormalizeBackupRelPathKey(rel))
+	if err != nil {
+		logger.Log.Warnw("清单占用归属查询失败（按不可换名处理）", "relPath", rel, "error", err)
+		return false
+	}
+	for _, row := range rows {
+		if row.FilePath.Valid && row.FilePath.String != "" {
+			p := s.GetBackupPath(row)
+			if fileExistsAt(p) && !placedIdentityMatches(j, p) {
+				return false
+			}
+		}
+	}
+	return placedIdentityMatches(j, j.TargetPath)
+}
+
 // compensateRecordFailure 清单写入失败的补偿：复制/跨卷（源仍在）清理已发布副本即干净失败；
-// 同卷移动（源已消费）先以禁止覆盖方式恢复原路径，原路径被占用则保留已移动文件与账本待恢复
-func (s *Service) compensateRecordFailure(workDir string, j *recoveryJournal, consumedSource bool, cause error) error {
+// 同卷移动（源已消费）回移前核验目标位文件归属（阶段2 L 基础防御——阶段1取证缺陷机制：
+// 败者补偿回移共享目标位上胜者的备份文件，胜者清单行悬空、备份副本实际丢失）：
+// ① 目标键已被其他清单行占用 → 文件归属既有清单行，唯一副本保留、账本撤除、干净失败
+// （账本不保留——恢复流程按目标路径找回清单行会误认领他人清单行）；
+// ② 目标位文件身份核验不过（非本操作所放）→ 不回移他人文件，保留待决账本由启动恢复收敛；
+// ③ 归属核验通过 → 禁止覆盖回移原路径，原路径被占用或回移失败则保留已移动文件与账本待恢复
+func (s *Service) compensateRecordFailure(ctx context.Context, workDir string, j *recoveryJournal, consumedSource bool, cause error) error {
 	if !consumedSource {
 		_ = os.Remove(j.TargetPath)
 		if j.TempPath != "" {
@@ -660,7 +786,17 @@ func (s *Service) compensateRecordFailure(workDir string, j *recoveryJournal, co
 		_ = deleteJournal(workDir, j.OpID)
 		return fmt.Errorf("备份失败，清单写入出错（已发布副本已清理，源文件保留）: %w", cause)
 	}
-	// 原路径被占用（占用类错误）或恢复失败：保留已移动文件与账本，由启动恢复收敛
+	// ① 目标键被其他清单行占用：文件归属既有清单行，唯一副本保留
+	if rel, relErr := relSlashPath(workDir, j.TargetPath); relErr == nil && s.manifestPathOccupied(ctx, workDir, rel) {
+		_ = deleteJournal(workDir, j.OpID)
+		return fmt.Errorf("备份失败，清单写入出错（目标保管位已被其他清单行占用，备份文件归属既有清单行，唯一副本保留）: %w", cause)
+	}
+	// ② 目标位文件身份核验不过：非本操作所放，不回移，保留待决现场（恢复流程对身份
+	// 不符同样保留待决，不猜测处置）
+	if !placedIdentityMatches(j, j.TargetPath) {
+		return fmt.Errorf("备份失败，清单写入出错且目标位文件身份核验未通过（非本操作所放），文件保留于 %s 待恢复流程收敛: %w", j.TargetPath, cause)
+	}
+	// ③ 原路径被占用（占用类错误）或恢复失败：保留已移动文件与账本，由启动恢复收敛
 	// （恢复受阻时源父目录可能已被清理，补偿回源前先确保存在；恢复流程同）
 	if err := util.CreateDirIfNotExists(filepath.Dir(j.SourcePath)); err == nil {
 		release := s.suppressWithinWorkDir(j.SourcePath)
@@ -755,4 +891,18 @@ func (s *Service) resumeJournalOperation(ctx context.Context, workDir string, j 
 		return row, false, nil
 	}
 	return nil, true, nil
+}
+
+// backupPlacementFault 在指定测试标记存在时终止移动进程，保留操作账本。
+func backupPlacementFault(point string, j *recoveryJournal) {
+	marker := os.Getenv("LIBSQ_TEST_BACKUP_FAULT_FILE")
+	if marker == "" {
+		return
+	}
+	value, err := os.ReadFile(marker)
+	if err != nil || string(value) != point {
+		return
+	}
+	logger.Log.Warnw("备份移动故障注入命中", "point", point, "opId", j.OpID, "source", j.SourcePath, "target", j.TargetPath)
+	os.Exit(70)
 }

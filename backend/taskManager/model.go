@@ -97,6 +97,10 @@ type TaskDeps struct {
 	Pusher          TaskEventPusher          // 状态/进度/事件推送
 	WorkLockChecker WorkLockChecker          // 替换确认投递前置作品锁守卫（Manager 确认答复面使用）
 	ReplaceStoreOps resource.ReplaceStoreOps // 替换链复活能力（终态回滚单点触发登记的受害者清单）
+	// CommitLocks 提交窗互斥协调（阶段4 决策6：下载/恢复下载提交窗等待与并发额度协调；
+	// 装配层经 NewCommitLockCoordinator 注入与 backup/persistentStore 软删链同一互斥单例。
+	// nil=未装配，执行面提交窗等待返回装配缺陷错误）
+	CommitLocks CommitLockManager
 	// InterruptContract 中断通知跳过的插件契约查询（extension.Loader 实现，装配注入）：
 	// actor 处理暂停/停止时对「从未实际执行」的任务按（插件, 条目）核实 interruptOnlyAfter
 	// Execution 声明，允许才跳过中断通知；nil=契约源未装配，一律照发通知

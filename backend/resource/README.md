@@ -60,5 +60,6 @@ Resource 实体管理与资源编排：一份 Resource 关联一个作品，通�
 ## 关键设计
 
 - **合并的模块边界**：merge 包输入输出均为文件路径，不感知 store/work；产物路径派生（`store/work/{桶段}/{作品目录}/videoMain_000.{ext}`）、暂存作用域编排与同卷 rename 落位归发起方本模块（路径派生经 SDK storepath 与下载侧同口径），persistentStore 只承接建行与行管理。
+- **合并互斥窗口与源复核（联合治理方案阶段5）**：`runMerge` 在产物路径派生后取得 作品复合键+产物目标路径+原轨源路径 的整体互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationProtection` 装配），覆盖「登记→落位→事务建行挂载→overwrite 原轨软删」全程；锁内复核当前源轨（行被并发软删/置换/路径变更即中止提交——§3.4「产物准备后复核当前源资源」闭合）。overwrite 原轨软删在互斥内走持锁凭据（`MergeLockedStoreOps.DeleteWithBackupSourceLocked`）。互斥未装配（nil）退化无互斥链（仅限测试）。
 
 > 历史 `Enabled` 字段已移除（无激活/禁用 UI，恒为 true，过滤冗余）；`GetEnabledByWorkId` 已删，改用 `ListByWorkId`。

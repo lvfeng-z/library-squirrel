@@ -904,6 +904,215 @@ func (m *Manager) nextConfirmRequestID() string {
 	return fmt.Sprintf("confirm-%d", m.confirmRequestSeq.Add(1))
 }
 
+// ==== 提交窗互斥协调器（阶段4 决策6/计划 §3.3：装配层经 NewCommitLockCoordinator 构建）====
+
+// commitLockWaiter 一条提交等待资格：有效等待轮身份（任务+执行轮）+ 规范化键集 + 合并
+// 唤醒信号通道（容量 1：多次通知只保留一个待消费信号，事件驱动不忙循环）
+type commitLockWaiter struct {
+	taskID   int64
+	runRound uint64
+	keys     []string
+	wake     chan struct{}
+}
+
+// commitLockCoordinator 提交窗互斥协调器实现（CommitLockManager）。等待登记 FIFO（登记序
+// 先到先得）；同键存在更早等待者时快路径拒绝（锁可用也不被后来任务旁路超越）；锁释放
+// 事件经装配层挂接的互斥释放观察者回流 OnKeysReleased，按同键等待者的登记序唤醒最早者。
+// 线程约定：TryAcquire/RegisterWaiter/UnregisterWaiter 仅任务 actor 调用（互斥等待是执行
+// 轮的一部分）；OnKeysReleased 仅互斥释放路径调用。登记表自有锁，与底层互斥零交互
+// （观察者回调不得重入互斥，见 resourceMutation.Mutex.SetReleaseObserver 契约）
+type commitLockCoordinator struct {
+	core CommitLockCore
+
+	mu     sync.Mutex
+	order  []*commitLockWaiter           // 登记序（FIFO 唤醒与先到先得依据）
+	byTask map[int64]*commitLockWaiter   // 任务 → 当前有效登记（同任务至多一条）
+	held   map[int64]CommitLockCoreGuard // 任务 → 经本协调器取得的在持凭据（释放观测用）
+}
+
+// NewCommitLockCoordinator 创建提交窗互斥协调器（app.go 装配：core 适配共享互斥单例，
+// 并把互斥释放观察者接到本协调器的 OnKeysReleased）。返回具体类型以便装配层直连
+// OnKeysReleased；经 CommitLockManager 接口注入 Manager 依赖
+func NewCommitLockCoordinator(core CommitLockCore) *commitLockCoordinator {
+	return &commitLockCoordinator{
+		core:   core,
+		byTask: make(map[int64]*commitLockWaiter),
+		held:   make(map[int64]CommitLockCoreGuard),
+	}
+}
+
+// OnKeysReleased 锁释放事件回流（装配层经 resourceMutation.Mutex.SetReleaseObserver 注入）：
+// keys 为规范化键集快照。按登记序唤醒最早一位键集相交的等待者（其重新取槽后非阻塞尝试，
+// 失败自动回到等待——通知只保证事件可达，不保证授予）
+func (c *commitLockCoordinator) OnKeysReleased(keys []string) {
+	c.mu.Lock()
+	w := c.oldestSharingLocked(keys)
+	var wake chan struct{}
+	if w != nil {
+		wake = w.wake
+	}
+	c.mu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+			// 已有待消费信号：合并（事件驱动，禁重复唤醒与忙循环）
+		}
+	}
+}
+
+// TryAcquire 实现 CommitLockManager：同键存在更早等待登记（不含本任务自身登记）时拒绝，
+// 锁空闲才经底层原语取得
+func (c *commitLockCoordinator) TryAcquire(taskID int64, keys []string) CommitLockGuard {
+	c.mu.Lock()
+	if c.hasEarlierWaiterLocked(taskID, keys) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+	g, ok := c.core.TryLock(keys)
+	if !ok {
+		return nil
+	}
+	c.mu.Lock()
+	c.held[taskID] = g
+	c.mu.Unlock()
+	return &coordGuard{c: c, taskID: taskID, inner: g}
+}
+
+// RegisterWaiter 实现 CommitLockManager：同任务同轮幂等（保持原位与原唤醒通道）；换轮
+// 替换旧登记（新登记排到队尾——新执行轮次的新资格）
+func (c *commitLockCoordinator) RegisterWaiter(taskID int64, runRound uint64, keys []string) <-chan struct{} {
+	normalized := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		normalized = append(normalized, k)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur, ok := c.byTask[taskID]; ok && cur.runRound == runRound {
+		return cur.wake // 同轮重复登记：保留原登记与唤醒通道（等待资格不重复登记）
+	}
+	if cur, ok := c.byTask[taskID]; ok {
+		// 旧轮次登记残留（取消路径已撤销，此处为防御）：摘除后按新轮重新登记
+		c.removeLocked(cur)
+	}
+	w := &commitLockWaiter{taskID: taskID, runRound: runRound, keys: normalized, wake: make(chan struct{}, 1)}
+	c.order = append(c.order, w)
+	c.byTask[taskID] = w
+	return w.wake
+}
+
+// UnregisterWaiter 实现 CommitLockManager：撤销登记并把可授予机会传递给同键下一位等待者
+// （「释放先于登记」与「撤销吞掉唤醒」两类丢失唤醒窗口的收口——撤销本身也是一次锁机会
+// 变化：登记表少了一个竞争者）
+func (c *commitLockCoordinator) UnregisterWaiter(taskID int64) {
+	c.mu.Lock()
+	removed, ok := c.byTask[taskID]
+	if ok {
+		c.removeLocked(removed)
+		next := c.oldestSharingLocked(removed.keys)
+		var wake chan struct{}
+		if next != nil {
+			wake = next.wake
+		}
+		c.mu.Unlock()
+		if wake != nil {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		return
+	}
+	c.mu.Unlock()
+}
+
+// coordGuard 协调器持有的凭据包装：释放时清在持登记（释放通知由互斥释放观察者统一回流，
+// 本包装不重复通知）
+type coordGuard struct {
+	c        *commitLockCoordinator
+	taskID   int64
+	inner    CommitLockCoreGuard
+	released bool
+}
+
+// Release 释放凭据（幂等）
+func (g *coordGuard) Release() {
+	g.c.mu.Lock()
+	if g.released {
+		g.c.mu.Unlock()
+		return
+	}
+	g.released = true
+	if cur, ok := g.c.held[g.taskID]; ok && cur == g.inner {
+		delete(g.c.held, g.taskID)
+	}
+	g.c.mu.Unlock()
+	g.inner.Release()
+}
+
+// hasEarlierWaiterLocked 同键是否存在排在本任务之前的等待登记（FIFO 队首者=被唤醒候选，
+// 其自身获锁不受更晚登记阻挡）。「锁可用但未获槽者不被无界被后来同身份任务超越」：更早
+// 等待者在位时快路径拒绝，新来任务只能登记排队（持有 c.mu）
+func (c *commitLockCoordinator) hasEarlierWaiterLocked(taskID int64, keys []string) bool {
+	keySet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		keySet[k] = struct{}{}
+	}
+	for _, w := range c.order {
+		for _, k := range w.keys {
+			if _, hit := keySet[k]; hit {
+				// FIFO 队首命中：排在本任务之前才拒绝（命中者即本任务的登记=队首自身，放行）
+				return w.taskID != taskID
+			}
+		}
+	}
+	return false
+}
+
+// oldestSharingLocked 键集相交的最早登记等待者（FIFO 唤醒；无登记返回 nil）（持有 c.mu）
+func (c *commitLockCoordinator) oldestSharingLocked(keys []string) *commitLockWaiter {
+	if len(keys) == 0 {
+		return nil
+	}
+	keySet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		keySet[k] = struct{}{}
+	}
+	for _, w := range c.order {
+		for _, k := range w.keys {
+			if _, hit := keySet[k]; hit {
+				return w
+			}
+		}
+	}
+	return nil
+}
+
+// removeLocked 摘除登记（FIFO 序与成员登记同步移除；编译期接口断言见文件尾）（持有 c.mu）
+func (c *commitLockCoordinator) removeLocked(w *commitLockWaiter) {
+	for i, cand := range c.order {
+		if cand == w {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
+		}
+	}
+	if cur, ok := c.byTask[w.taskID]; ok && cur == w {
+		delete(c.byTask, w.taskID)
+	}
+}
+
+// 编译期接口断言：提交窗互斥协调器实现 CommitLockManager
+var _ CommitLockManager = (*commitLockCoordinator)(nil)
+
 // ListConfirmRequests 按当前等待确认记录分页读取冲突作品项（子任务、确认请求标识、轮次与冲突明细）
 func (m *Manager) ListConfirmRequests(pageNumber, pageSize int) *TaskConfirmRequestPage {
 	if pageNumber < 1 {

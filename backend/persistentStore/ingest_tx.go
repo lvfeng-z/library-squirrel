@@ -126,6 +126,20 @@ func (s *Service) CommitIngest(ctx context.Context, intentId int64, relPath stri
 	if _, ok := ctx.Value(database.TxKey).(*gorm.DB); !ok {
 		return 0, ErrCommitIngestOutsideTransaction
 	}
+	// 本次所有权验证（计划 §4.3「登记 ID/落位/建行验证本次所有权」）：建行必须对应本操作
+	// 自己登记的声明路径——登记行缺失（未登记/已收口）或与传入路径不符（误用他方登记）即
+	// 显式拒绝，不静默按传入路径建行
+	rows, err := s.repo.ListIngestJournalsByIds(ctx, []int64{intentId})
+	if err != nil {
+		return 0, fmt.Errorf("查询入库登记行失败: %w", err)
+	}
+	if len(rows) != 1 {
+		return 0, fmt.Errorf("入库登记行不存在(intentId=%d)，无法验证本次建行所有权", intentId)
+	}
+	if rows[0].Workdir != s.getWorkDir() || rows[0].FilePath != filepath.ToSlash(relPath) {
+		return 0, fmt.Errorf("入库登记与本次建行身份不符(登记 workdir=%s path=%s，本次 path=%s)",
+			rows[0].Workdir, rows[0].FilePath, filepath.ToSlash(relPath))
+	}
 	storeId, err := s.CommitStore(ctx, relPath, fileName, expectedSha, actualSha)
 	if err != nil {
 		return 0, err
@@ -207,13 +221,27 @@ func revertIngestFile(row *domain.StoreIngestJournal, workDir string, suppressed
 
 // RecoverIngest 启动恢复：逐登记行按「文件在最终路径与否 × 登记处置」收口——退回暂存
 // （退回不可达时删除文件兜底）、丢弃删文件、未落位仅删登记行；登记行所属库根与当前工作
-// 目录不匹配时保留不动（对应库根恢复时再收口）。单行失败不阻断其余行（登记行保留，下次
-// 启动重试），整体错误仅来自登记行查询失败。工作目录未配置（空串）时短路返回。返回收口
-// 行数。恢复动作发生在 fsmonitor 启动之前，无须操作抑制
+// 目录不匹配时保留不动（对应库根恢复时再收口）。已被未收口业务操作记录关联的登记行跳过
+// 保全（计划 §6.3：通用恢复不得先撤回已有业务关联登记——关联登记随其操作记录收口）。
+// 单行失败不阻断其余行（登记行保留，下次启动重试），整体错误仅来自登记行查询失败。工作
+// 目录未配置（空串）时短路返回。返回收口行数。恢复动作发生在 fsmonitor 启动之前，无须
+// 操作抑制
 func (s *Service) RecoverIngest(ctx context.Context) (int, error) {
 	workDir := s.getWorkDir()
 	if workDir == "" {
 		return 0, nil
+	}
+	// 未收口业务操作记录关联的登记行集合（记录能力未装配或查询失败时保全优先：整体跳过
+	// 本轮收口——对关联登记执行撤回会撤销在途操作的登记基础）
+	claimed := map[int64]struct{}{}
+	if s.mutationJournal != nil {
+		ids, err := s.mutationJournal.ListPendingIngestIntentIds(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("查询未收口操作记录关联登记失败（本轮跳过收口保全在途操作）: %w", err)
+		}
+		for _, id := range ids {
+			claimed[id] = struct{}{}
+		}
 	}
 	rows, err := s.repo.ListIngestJournals(ctx)
 	if err != nil {
@@ -225,6 +253,10 @@ func (s *Service) RecoverIngest(ctx context.Context) (int, error) {
 	logger.Log.Infof("[persistentStore] 发现 %d 条未收口入库登记行，开始恢复", len(rows))
 	recovered := 0
 	for _, row := range rows {
+		if _, hit := claimed[row.GetID()]; hit {
+			logger.Log.Infow("入库登记行已被未收口业务操作记录关联，跳过通用收口", "filePath", row.FilePath)
+			continue
+		}
 		if row.Workdir != workDir {
 			logger.Log.Warnw("入库登记行所属库根与当前工作目录不匹配，保留待对应库根恢复", "filePath", row.FilePath, "journalWorkdir", row.Workdir)
 			continue

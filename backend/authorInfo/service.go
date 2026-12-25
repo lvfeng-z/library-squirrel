@@ -29,6 +29,7 @@ import (
 	"github.com/library-squirrel/backend/base/model/dto"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/persistentStore"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/settings"
 	"github.com/library-squirrel/backend/staging"
 	"github.com/library-squirrel/backend/storeRegistry"
@@ -69,7 +70,14 @@ type Service struct {
 	storeOps     AvatarStoreOps
 	fetchCfg     AuthorFetchSettings
 	workDir      WorkDirProvider
-	transactor   Transactor
+	// mutationLocks 资源变更共享互斥（阶段5 接线，resourceMutation.Mutex 实现，经
+	// SetMutationLocks 注入；SERVICE_DEPENDENCY_VIA_INTERFACE）：头像提交窗/换删以头像
+	// 文件键互斥（FileLockKey），头像域内并发变更串行。头像路径域（store/avatar/*）与作品
+	// 路径域（store/work/*）不相交——跨入口作品路径竞争不涉及头像，互斥承载头像域自身
+	// 的变更串行（同作者重拉有 in-flight 去重，本地头像导入/移除无去重——互斥补位）。
+	// nil=未装配退化无互斥（仅限测试与独立使用）
+	mutationLocks MutationLocks
+	transactor    Transactor
 	// memory 候选冲突显选的粘性记忆（手动面冲突分支读、该站点拉取成功且勾选记住后写）
 	memory DisambiguationMemory
 
@@ -104,6 +112,35 @@ func NewService(
 		memory:       memory,
 		inFlight:     make(map[int64]struct{}),
 	}
+}
+
+// MutationLocks 资源变更共享互斥（resourceMutation.Mutex 实现，消费方窄接口）
+type MutationLocks interface {
+	Acquire(ctx context.Context, keys ...string) (*resourceMutation.Guard, error)
+}
+
+// SetMutationLocks 注入资源变更共享互斥（app.go 装配调用）。nil 退化无互斥（仅限测试）
+func (s *Service) SetMutationLocks(l MutationLocks) {
+	s.mutationLocks = l
+}
+
+// acquireAvatarFileLock 头像文件互斥（阶段5）：relPaths 为头像最终路径与旧头像路径
+// （relPath 域正斜杠），多键整体获取。互斥未装配或键集为空返回 nil 凭据（退化无互斥）
+func (s *Service) acquireAvatarFileLock(ctx context.Context, relPaths ...string) (*resourceMutation.Guard, error) {
+	if s.mutationLocks == nil {
+		return nil, nil
+	}
+	workDir := s.workDir.GetWorkDir()
+	keys := make([]string, 0, len(relPaths))
+	for _, p := range relPaths {
+		if p != "" {
+			keys = append(keys, resourceMutation.FileLockKey(workDir, p))
+		}
+	}
+	if len(resourceMutation.NormalizeKeys(keys)) == 0 {
+		return nil, nil
+	}
+	return s.mutationLocks.Acquire(ctx, keys...)
 }
 
 // SetSiteAuthorFetcher 注入站点作者信息拉取能力桥（plugin 模块在插件装配段接线）
@@ -436,7 +473,7 @@ func (sess *avatarFetchSession) onMeta(meta *pluginsdkdto.AuthorInfoMeta) (bool,
 		siteAuthorId := sess.target.ID
 		if err := sess.svc.deleteAvatarByReference(sess.ctx, sess.target.AvatarStoreID.Int64, func(txCtx context.Context) error {
 			return sess.svc.siteAuthors.UpdateAvatarStoreId(txCtx, siteAuthorId, sql.NullInt64{})
-		}); err != nil {
+		}, ""); err != nil {
 			return false, err
 		}
 	}
@@ -495,6 +532,14 @@ func (sess *avatarFetchSession) commitIngest(ctx context.Context) error {
 	}
 	if err := sess.closeFile(); err != nil {
 		return err
+	}
+	// 阶段5 头像文件互斥（提交窗）：目标路径键在登记/落位/建行挂载/引用写回全程持有
+	guard, lerr := sess.svc.acquireAvatarFileLock(ctx, sess.finalRelPath)
+	if lerr != nil {
+		return fmt.Errorf("头像提交等待文件互斥失败: %w", lerr)
+	}
+	if guard != nil {
+		defer guard.Release()
 	}
 	intentIds, err := sess.svc.ingestor.PrepareIngest(ctx, []persistentStore.IngestItem{{
 		FilePath:    sess.finalRelPath,
@@ -579,7 +624,9 @@ func (s *Service) writeBackMeta(ctx context.Context, target *dto.SiteAuthorFetch
 // 按行内 file_path 物理删文件（含操作抑制登记——文件离开 store/ 白名单子树会触发 fsmonitor 外部
 // 变更裁决）。clearRef 为引用列清理动作（调用方闭包携带作者行身份与置 NULL 写入）。
 // 引用指向的行若为软删行（外部裁决失效态），GetById 经软删 scope 不可见，仅清引用列
-func (s *Service) deleteAvatarByReference(ctx context.Context, storeId int64, clearRef func(ctx context.Context) error) error {
+// heldRelPath 非 nil 语义=调用方已持有该路径互斥（换头像主链的内部删旧，凭据传递——锁不可
+// 重入）；传空串走自取锁
+func (s *Service) deleteAvatarByReference(ctx context.Context, storeId int64, clearRef func(ctx context.Context) error, heldRelPath string) error {
 	var relForFile string
 	store, err := s.storeOps.GetById(ctx, storeId)
 	if err != nil {
@@ -590,6 +637,15 @@ func (s *Service) deleteAvatarByReference(ctx context.Context, storeId int64, cl
 	}
 	if store != nil && store.FilePath.Valid {
 		relForFile = store.FilePath.String
+	}
+	if heldRelPath == "" && relForFile != "" {
+		guard, lerr := s.acquireAvatarFileLock(ctx, relForFile)
+		if lerr != nil {
+			return fmt.Errorf("头像删除等待文件互斥失败: %w", lerr)
+		}
+		if guard != nil {
+			defer guard.Release()
+		}
 	}
 	if err := s.transactor.ExecInTransaction(ctx, func(txCtx context.Context) error {
 		if err := clearRef(txCtx); err != nil {
@@ -647,6 +703,21 @@ func (s *Service) SetLocalAuthorAvatar(ctx context.Context, localAuthorId int64,
 	if err != nil {
 		return fmt.Errorf("派生本地作者头像落盘路径失败: %w", err)
 	}
+	// 阶段5 头像文件互斥：新头像路径 + 旧头像路径（换删让位）整窗持有——本地头像导入/
+	// 移除无同作者去重，互斥补位串行化对同一路径的并发换删与提交
+	oldAvatarRel := ""
+	if author.AvatarStoreID.Valid {
+		if old, oerr := s.storeOps.GetById(ctx, author.AvatarStoreID.Int64); oerr == nil && old != nil && old.FilePath.Valid {
+			oldAvatarRel = old.FilePath.String
+		}
+	}
+	guard, lerr := s.acquireAvatarFileLock(ctx, finalRel, oldAvatarRel)
+	if lerr != nil {
+		return fmt.Errorf("头像导入等待文件互斥失败: %w", lerr)
+	}
+	if guard != nil {
+		defer guard.Release()
+	}
 	scopeKey := localAvatarScopeKeyPrefix + strconv.FormatInt(localAuthorId, 10)
 	// 作用域先清后建：本作者私有暂存目录自愈残留（上次会话未回收的作用域内容已无消费价值）
 	if err := staging.RemoveScope(ctx, workDir, staging.OwnerAuthorInfo, scopeKey); err != nil {
@@ -668,7 +739,7 @@ func (s *Service) SetLocalAuthorAvatar(ctx context.Context, localAuthorId int64,
 	if author.AvatarStoreID.Valid {
 		if err := s.deleteAvatarByReference(ctx, author.AvatarStoreID.Int64, func(txCtx context.Context) error {
 			return s.localAuthors.UpdateAvatarStoreId(txCtx, localAuthorId, sql.NullInt64{})
-		}); err != nil {
+		}, finalRel); err != nil {
 			return err
 		}
 	}
@@ -721,7 +792,7 @@ func (s *Service) RemoveLocalAuthorAvatar(ctx context.Context, localAuthorId int
 	}
 	return s.deleteAvatarByReference(ctx, author.AvatarStoreID.Int64, func(txCtx context.Context) error {
 		return s.localAuthors.UpdateAvatarStoreId(txCtx, localAuthorId, sql.NullInt64{})
-	})
+	}, "")
 }
 
 // copyCappedFile 拷贝文件到目标路径（目标目录须已存在；上限 maxBytes 超限报错——读取侧

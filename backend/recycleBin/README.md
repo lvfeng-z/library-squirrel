@@ -58,3 +58,4 @@
 - **TTL 三轮清理**：第一轮过期作品条目（PurgeWork 级联），第二轮过期文件条目（圈定与列表同谓词——「作品已删」聚合行不被圈定，保护作品条目复原能力），第三轮过期作品集条目（PurgeWorkSet 级联清关联行）；三类条目共享 `settings.recycleBin.retentionDays` 保留期。
 - **文件条目清理的终态清理义务**：事务内先摘指向该行的 resource_store 关联再物理删行（外键强制下的删除前置义务；关联摘除经 resource 的 ResourceStoreRepository `DeleteByStoreIds` 能力注入）+ 消费式删备份 + 尽力删行内 file_path 指向的文件（正常软删行扑空无害；file_path 指向 backup/ 域的残迹行——无保管清单行的散落文件——随行清除，不删即不可见垃圾）。不产生「删行不清备份」的通路（backupGovernance 引用集语义不受破坏）。
 - **best-effort 文件链**：文件还原在清标志前、失败警告后继续（部分复原语义）；彻底删除的级联链内 store 原路径文件删除对已移 backup 的文件扑空无害。
+- **资源互斥（联合治理方案阶段5）**：复原（RestoreWork/RestoreStore）与彻底删除（PurgeWork/PurgeStore 及其仅删记录变体）在键集预读后、首个文件/行动作前取得 作品复合键+文件键 的整体互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationProtection` 装配：互斥+作品键解析适配+持锁软删作品+持锁软删原语），锁内重验条目仍为已删（并发复原/彻底删除交错时后者可判定拒绝——不删刚复原的文件/行）；复原覆盖转移与置换在外层互斥内走持锁凭据（`SoftDeleteWorkSourceLocked` / `DeleteWithBackupSourceLocked`）。互斥未装配（nil）退化无互斥链（仅限测试）。

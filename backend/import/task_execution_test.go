@@ -21,6 +21,7 @@ import (
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/export"
 	"github.com/library-squirrel/backend/resource"
+	"github.com/library-squirrel/backend/resourceMutation"
 	"github.com/library-squirrel/backend/task"
 	"github.com/library-squirrel/backend/taskManager"
 )
@@ -143,6 +144,20 @@ func (f *fakeExecIngestor) Ingest(ctx context.Context, manifest *export.Manifest
 	f.gotOpts = opts
 	f.mu.Unlock()
 	defer staging.Release(ctx) // 对齐真实 ingest 的退出收尾（成功/失败统一回收暂存作用域）
+	// 阶段5 受保护提交窗口：真实 ingestor 在相位二完成后、相位三前调用一次——桩对齐该契约
+	// （软删已从 PlanReplace 推迟至此）
+	if opts != nil && opts.CommitWindow != nil {
+		targets := make([]string, 0, len(manifest.Files))
+		for i := range manifest.Files {
+			entry := &manifest.Files[i]
+			if entry.Path != "" && !entry.Missing {
+				targets = append(targets, entry.Path)
+			}
+		}
+		if err := opts.CommitWindow(ctx, targets); err != nil {
+			return nil, err
+		}
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -215,6 +230,19 @@ type fakeExecReplaceOps struct {
 }
 
 func (o *fakeExecReplaceOps) SoftDeleteWorkStoreRoles(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.calls = append(o.calls, workId)
+	return o.refs, nil
+}
+
+// PlanReplaceVictims / SoftDeleteWorkStoreRolesLocked 阶段5 接口面桩（编排测试无提交窗
+// 装配，主链仍走 SoftDeleteWorkStoreRoles 观测点）
+func (o *fakeExecReplaceOps) PlanReplaceVictims(ctx context.Context, workId int64, roles []string) ([]resource.StoreRef, error) {
+	return nil, nil
+}
+
+func (o *fakeExecReplaceOps) SoftDeleteWorkStoreRolesLocked(ctx context.Context, workId int64, roles []string, lockedRelPaths []string) ([]resource.StoreRef, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.calls = append(o.calls, workId)
@@ -299,7 +327,7 @@ func TestImportExecutionFinishWithByteProgress(t *testing.T) {
 	fx := newExecFixture(t)
 	h := fx.handle(context.Background())
 	ing := &fakeExecIngestor{result: &ImportResult{CreatedWorks: 1, CreatedStoreIDs: []int64{11, 12}}}
-	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil)
+	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil, nil)
 
 	e.Execute(h)
 
@@ -350,7 +378,7 @@ func TestImportExecutionStagedBypassSkipsUnpack(t *testing.T) {
 		t.Fatalf("写预暂存文件失败: %v", err)
 	}
 	ing := &fakeExecIngestor{}
-	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil)
+	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil, nil)
 
 	e.Execute(h)
 
@@ -384,7 +412,7 @@ func TestImportExecutionInjectsReplaceOptions(t *testing.T) {
 	victims := []resource.StoreRef{{StoreID: 77, ResourceID: 8801}}
 	ops := &fakeExecReplaceOps{refs: victims}
 	ing := &fakeExecIngestor{result: &ImportResult{ReplacedConfirmed: 1, CreatedStoreIDs: []int64{11}}}
-	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, checker, ops, nil)
+	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, checker, ops, resourceMutation.NewMutex(), nil)
 
 	e.Execute(h)
 
@@ -421,7 +449,7 @@ func TestImportExecutionCanceledRunReportsNoTerminal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h := fx.handle(ctx)
 	ing := &fakeExecIngestor{err: errors.New("解包被暂停/停止中断")}
-	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil)
+	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, nil, nil, nil, nil)
 
 	cancel()
 	e.Execute(h)
@@ -442,7 +470,7 @@ func TestImportExecutionConfirmCanceledNoTerminal(t *testing.T) {
 		ConflictRoles: []string{entity.StoreTypeImage},
 	}}
 	ing := &fakeExecIngestor{}
-	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, checker, &fakeExecReplaceOps{}, nil)
+	e := NewImportExecution(func() string { return fx.workDir }, fx.store, ing, checker, &fakeExecReplaceOps{}, nil, nil)
 
 	e.Execute(h)
 
@@ -458,7 +486,7 @@ func TestImportExecutionConfirmCanceledNoTerminal(t *testing.T) {
 // （包被移动/删除）、工作目录未配置。
 func TestImportExecutionFailPaths(t *testing.T) {
 	newExec := func(fx *execFixture, ing *fakeExecIngestor, workDir func() string) *ImportExecution {
-		return NewImportExecution(workDir, fx.store, ing, nil, nil, nil)
+		return NewImportExecution(workDir, fx.store, ing, nil, nil, nil, nil)
 	}
 
 	t.Run("领域行缺失", func(t *testing.T) {
