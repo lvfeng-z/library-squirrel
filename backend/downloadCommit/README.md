@@ -86,7 +86,9 @@
 6. `MutationJournal.ResolvePendingOperations`（既有：复原旧文件等）
 7. `DownloadCommitService.RecoverStartup`（提交记录收口）
 8. `TaskService.RecomputeParentStatusesFromLeaves`（从叶状态全量重算父任务状态，恢复链写完叶终态后的重聚合）
-9. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
+9. `DownloadCommitService.PublishOutbox`（待发事件重放：接收端 `journal.AppendOnce` 同事务唯一键去重）
+10. `DownloadCommitService.RetryStagingCleanups`（暂存清理凭据幂等重试；受保护路径暂缓）
+11. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
 
 ## 阶段 3 接线
 
@@ -102,5 +104,28 @@
   `SetCommitDeleteProtection` 核对）与暂存清理适配（`taskStagingCleaner` 跳过受保护任务、
   全局保护时暂缓）均先核保护。任务派发前守卫与终态写核对沿用阶段 2 接入（含终态写失败回灌
   重试仍携带执行编号）。
-- 未在阶段 3 实现的部分：待发事件 outbox 的持久化登记/去重消费与暂存清理失败凭据的独立持久
-  重试（当前仍为提交后尽力事件与日志留痕）。
+- **可靠事件 outbox**（`download_commit_outbox`）：`download` 的 `commitStaged`/`commitWorkInfoTxOnly` 在
+  业务事务内 `EnqueueOutbox`（稳定事件键 = `executionID:work_ingested:workID`；唯一索引，重复
+  登记幂等）；事务提交后 `PublishOutbox` 投递，失败保留待发行（attempts/last_error）；启动重放。
+  接收端 `journal.Service.AppendOnce` 以 `journal_event_dedupe(event_key 唯一)` 与账行同事务
+  去重——投递成功后删除待发行前崩溃导致重复投递只产生一条账行（一次业务效果）。outbox 行独立
+  于提交记录与叶终态销记保留。
+- **暂存清理凭据**（`download_commit_cleanup`，任务唯一）：提交/停止等待/跳过路径的暂存清理
+  失败经 `cleanupStagingDir` → `EnqueueStagingCleanup(taskID, stagingRel, cause)` 持久留据；
+  启动 `RetryStagingCleanups` 幂等重试（成功后删除凭据，失败累计 attempts/last_error；任务或
+  路径仍受保护时暂缓），只清理本任务下载暂存根下的路径。
+- **补偿结果与销记**：`failCommitAndDiscard` 先 `closeStreamWriters` + 控制面 `setFailed`
+  （同步替换复原），再读 `TerminalRollbackReporter.TerminalRollbackError` 与会话
+  `ingestAbortErr`；任一失败（撤回入库失败/替换复原失败）即**保留 pending 记录**与保护范围，
+  下次启动 `PreparePendingCompensation` 用 `PrepareCommitCompensationForPendingRecord` 把
+  committed 的替换操作也转为补偿后由既有复原协议重试，`RecoverStartup` 再次撤回意图并写终态。
+  操作记录尚不存在（Attach 之后、persistentStore 建账之前崩溃）视为旧文件移动未开始，自动
+  恢复收口（不因缺失操作永久滞留）。
+- **事务结果未知**：事务报错后 `recheckCommittedAfterTxError` 用不带事务的默认连接池上下文
+  重试 `Inspect`（新查询，不复用失败事务）；已 committed 按记录实际 ID 继续成功；复核错误则
+  `commitOutcomeUnknownError` → 执行面 `Skip` 交回、不撤回文件、不销记记录（保留保护待启动
+  恢复核实）。
+- **旧轮迟到写阻断**：`taskManager` 的批量/即时状态写携带执行对象 `owner`（`taskOwners`
+  身份表）；对象已被同 taskId 的新执行轮取代时丢弃旧轮写回。叶终态同事务在
+  `downloadCommit.CommitTaskTerminal` 内按可见兄弟叶重算父状态；重启 `RecomputeParentStatusesFromLeaves`
+  补齐中断。

@@ -51,6 +51,17 @@ func (f *fakeMutationRecovery) OperationStage(_ context.Context, opID string) (s
 	return stage, ok, nil
 }
 
+func (f *fakeMutationRecovery) PrepareCommitCompensationForPendingRecord(_ context.Context, opIDs []string) error {
+	f.prepareCalls++
+	if f.prepareErr != nil {
+		return f.prepareErr
+	}
+	for _, op := range opIDs {
+		f.stages[op] = string(entity.StageMutationCompensating)
+	}
+	return nil
+}
+
 // TestPendingRecoveryFailureProtectsThenRepeats 待提交记录补偿失败时保留记录/文件并继续
 // 保护关联任务与路径；再次启动重复恢复成功后才写中断失败终态并销记。
 func TestPendingRecoveryFailureProtectsThenRepeats(t *testing.T) {

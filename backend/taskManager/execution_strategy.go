@@ -84,6 +84,12 @@ type CommitGateHandle interface {
 	TryAcquireCommitRight() bool
 }
 
+// TerminalRollbackReporter 可选句柄能力：失败收口同步触发的替换复原结果（nil=成功/无需
+// 复原）。下载执行面据此判断补偿是否完成；失败时必须保留 pending 提交记录待启动恢复。
+type TerminalRollbackReporter interface {
+	TerminalRollbackError() error
+}
+
 // ReplaceConfirmMemo 覆盖确认决策记忆（阶段4 §4.2 授权记忆）：用户对某冲突作品集作出的
 // 整体答复及其明确授权的作品身份+冲突板块集合（既有作品 ID 集合比较扩板块维度）。
 // 跨暂停/恢复保留（同一任务执行轮内不重复弹窗）；每轮替换答复对当轮集合取并集（只增不减
@@ -530,6 +536,11 @@ func (h *strategyHandle) TryAcquireCommitRight() bool {
 }
 
 var _ CommitGateHandle = (*strategyHandle)(nil)
+
+// TerminalRollbackError 最近一次失败收口同步触发的替换复原结果（见 TerminalRollbackReporter）
+func (h *strategyHandle) TerminalRollbackError() error { return h.m.terminalRollbackErr }
+
+var _ TerminalRollbackReporter = (*strategyHandle)(nil)
 
 // ==== 提交窗互斥协调（阶段4 决策6/计划 §3.3）====
 

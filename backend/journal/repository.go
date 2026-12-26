@@ -66,3 +66,34 @@ func (r *JournalRepository) RotateOldest(ctx context.Context, expiredBefore int6
 	}
 	return res.RowsAffected, nil
 }
+
+// AppendDeduped 接收端去重追加：同一事务内先按 event_key 插入去重行（唯一索引冲突即
+// 重复投递、不写账行返回 inserted=false），成功占用后写入账行并回填 journal_id。
+func (r *JournalRepository) AppendDeduped(ctx context.Context, eventKey string, entry *entity.JournalEntry) (bool, error) {
+	inserted := false
+	err := database.WithTransactionContext(ctx, r.BaseRepository.GORM(), func(tx *gorm.DB) error {
+		dedupe := entity.NewJournalEventDedupe()
+		dedupe.EventKey = eventKey
+		res := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "event_key"}},
+			DoNothing: true,
+		}).Create(dedupe)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		txCtx := context.WithValue(ctx, database.TxKey, tx)
+		if err := r.Create(txCtx, entry); err != nil {
+			return err
+		}
+		inserted = true
+		return tx.Model(&entity.JournalEventDedupe{}).Where("event_key = ?", eventKey).
+			Update("journal_id", entry.GetID()).Error
+	})
+	if err != nil {
+		return false, err
+	}
+	return inserted, nil
+}

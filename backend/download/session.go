@@ -63,6 +63,8 @@ type execSession struct {
 	commitRightHeld bool
 	// commitRegistered 本轮已登记下载提交记录（失败收口后需补偿并销记）
 	commitRegistered bool
+	// ingestAbortErr 本轮失败补偿的入库撤回结果（非 nil = 撤回未完成，提交记录不得销记）
+	ingestAbortErr error
 }
 
 // newExecSession 构建执行会话：workTask 为执行入口按 taskId 查得的领域行

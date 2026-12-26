@@ -869,6 +869,17 @@ func (c taskStagingCleaner) CleanStagingByTaskIds(ctx context.Context, taskIds [
 	return task.CleanupStagingByTaskIds(c.workDirGetter(), taskIds)
 }
 
+// outboxJournalPublisher 下载提交待发事件的接收端：journal.Service.AppendOnce 在同一事务内
+// 以事件键唯一去重（重复投递只产生一次账行）；下载待发事件都是入库域 work_ingested。
+type outboxJournalPublisher struct {
+	svc *journal.Service
+}
+
+func (p outboxJournalPublisher) DeliverOnce(ctx context.Context, eventKey, eventType string, subjectID int64, payload string) error {
+	_, err := p.svc.AppendOnce(ctx, eventKey, entity2.JournalDomainIngest, eventType, subjectID, payload)
+	return err
+}
+
 // pluginExecFactoryAdapter 实现 download.PluginExecFactory：经作品拉取注册表取插件任务执行器
 type pluginExecFactoryAdapter struct {
 	registry *extension2.WorkFetchRegistry
@@ -1012,6 +1023,7 @@ func (app *App) initBaseServices(dataDir string) {
 	app.DownloadCommitService.SetMutex(app.MutationLocks)
 	app.DownloadCommitService.SetIngestAborter(app.PersistentStoreService)
 	app.DownloadCommitService.SetMutationRecovery(app.MutationJournal)
+	app.DownloadCommitService.SetOutboxPublisher(outboxJournalPublisher{svc: app.JournalService})
 	app.PersistentStoreService.SetCommitProtection(app.DownloadCommitService)
 	app.StoreFileHandler.SetStateResolver(app.PersistentStoreService)
 	// /store/ 状态路由：软删记录的文件在 backup/，按 original_file_path 反查服务
@@ -1348,6 +1360,16 @@ func (app *App) initAdvancedServices() error {
 		logger.Log.Warnf("[task] 启动父任务状态重算失败（下次启动重试）: %v", err)
 	} else if n > 0 {
 		logger.Log.Infof("[task] 启动父任务状态重算完成: %d 行", n)
+	}
+	// 提交后可靠事件 outbox 启动重放（独立于提交记录/终态销记保留）：投递失败保留待发项；
+	// 接收端 journal.AppendOnce 同事务唯一键去重（崩溃在投递成功后删除待发行前只产生一次效果）
+	if outbox := app.DownloadCommitService.PublishOutbox(context.Background()); outbox.Delivered > 0 || outbox.Failed > 0 {
+		logger.Log.Infof("[downloadCommit] 启动待发事件重放：投递 %d 条，失败 %d 条", outbox.Delivered, outbox.Failed)
+	}
+	// 暂存清理凭据启动重试（独立于提交记录与任务行保留；成功后删除凭据，受保护路径暂缓）
+	if cleanup := app.DownloadCommitService.RetryStagingCleanups(context.Background()); cleanup.Scanned > 0 {
+		logger.Log.Infof("[downloadCommit] 暂存清理凭据重试：扫描 %d 条，清理 %d 条，失败 %d 条，受保护暂缓 %d 条",
+			cleanup.Scanned, cleanup.Cleaned, cleanup.Failed, cleanup.Deferred)
 	}
 	// store 存储目录注册（须先于 fsmonitor 启动——对账扫描根与 USN 缓存种子在监控启动时取注册
 	// 快照）：各业务域的库内持久数据子树在此登记，persistentStore 据白名单代管（落盘校验、指纹、

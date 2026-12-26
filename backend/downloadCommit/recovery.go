@@ -35,6 +35,9 @@ type MutationRecovery interface {
 	// PrepareCommitCompensation 把指定操作记录转入 compensating（待复原），随后由既有
 	// ResolvePendingOperations 按复原协议收口；记录缺失/已提交/已收口时返回错误。
 	PrepareCommitCompensation(ctx context.Context, opIDs []string) error
+	// PrepareCommitCompensationForPendingRecord 同转入补偿，但接受 committed 阶段的替换
+	// 操作（下载提交记录仍 pending：整笔业务事务未提交，局部软删提交不构成最终业务标记）。
+	PrepareCommitCompensationForPendingRecord(ctx context.Context, opIDs []string) error
 	// OperationStage 查询操作记录当前阶段（found=false 表示记录不存在）
 	OperationStage(ctx context.Context, opID string) (stage string, found bool, err error)
 }
@@ -83,7 +86,34 @@ func (s *Service) PreparePendingCompensation(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		if err := s.mutationRecovery.PrepareCommitCompensation(ctx, ops); err != nil {
+		// 尚未创建操作记录的标识视为文件移动从未开始（操作记录在移动前持久化）：无需补偿，
+		// 不阻断本轮收口（Attach 后、persistentStore 建记录前崩溃的自动恢复）。
+		kept := make([]string, 0, len(ops))
+		lookupErr := error(nil)
+		for _, op := range ops {
+			_, found, stageErr := s.mutationRecovery.OperationStage(ctx, op)
+			if stageErr != nil {
+				lookupErr = fmt.Errorf("查询关联替换操作 %s 阶段失败: %w", op, stageErr)
+				break
+			}
+			if !found {
+				logger.Log.Infow("下载提交待提交记录关联的替换操作记录尚未创建（旧文件未移动），视为无需补偿",
+					"taskId", rec.TaskID, "opId", op)
+				continue
+			}
+			kept = append(kept, op)
+		}
+		if lookupErr != nil {
+			s.markRecoveryFailed(ctx, rec, lookupErr, rec.RecoveryAttempts)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("任务 %d: %w", rec.TaskID, lookupErr)
+			}
+			continue
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		if err := s.mutationRecovery.PrepareCommitCompensationForPendingRecord(ctx, kept); err != nil {
 			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
 			logger.Log.Warnw("下载提交记录关联的替换备份操作转入补偿失败（保留待下次启动重试）",
 				"taskId", rec.TaskID, "executionId", rec.ExecutionID, "error", err)
@@ -217,7 +247,9 @@ func (s *Service) finalizePending(ctx context.Context, rec *entity.DownloadCommi
 			return fmt.Errorf("查询关联替换操作 %s 阶段失败: %w", op, err)
 		}
 		if !found {
-			return fmt.Errorf("关联替换操作记录 %s 不存在，无法确认旧文件已恢复", op)
+			// 操作记录在旧文件移动前才创建；缺失意味着该操作的移动从未开始，无需补偿。
+			logger.Log.Infow("下载提交待提交记录关联的替换操作记录不存在（移动未开始），跳过", "taskId", rec.TaskID, "opId", op)
+			continue
 		}
 		if stage != string(entity.StageMutationDone) {
 			return fmt.Errorf("关联替换操作 %s 尚未收口（阶段 %s），旧文件未确认恢复", op, stage)

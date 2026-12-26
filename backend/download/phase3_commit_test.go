@@ -26,22 +26,28 @@ import (
 // ==== 提交记录/作品事务桩 ====
 
 type fakeCommitRecorder struct {
-	registered   bool
-	reg          *downloadCommit.RegisterParams
-	record       *entity.DownloadCommitJournal
-	state        string
-	actualWorkID int64
-	markErr      error
-	registerErr  error
-	attachErr    error
-	commitCalls  []downloadCommit.CommitParams
-	backupOps    []string
-	backupPaths  []string
-	intents      []int64
-	intentPaths  []string
-	discardCalls int
-	closeCalls   int
-	order        *[]string
+	registered        bool
+	reg               *downloadCommit.RegisterParams
+	record            *entity.DownloadCommitJournal
+	state             string
+	actualWorkID      int64
+	markErr           error
+	markErrAfterApply error
+	inspectErr        error
+	registerErr       error
+	attachErr         error
+	commitCalls       []downloadCommit.CommitParams
+	backupOps         []string
+	backupPaths       []string
+	intents           []int64
+	intentPaths       []string
+	discardCalls      int
+	closeCalls        int
+	order             *[]string
+	outbox            []downloadCommit.OutboxParams
+	outboxInTx        bool
+	published         int
+	cleanupCreds      []string
 }
 
 func (f *fakeCommitRecorder) note(s string) {
@@ -98,6 +104,9 @@ func (f *fakeCommitRecorder) MarkCommitted(ctx context.Context, p downloadCommit
 	f.state = string(entity.DownloadCommitCommitted)
 	f.record.State = f.state
 	f.note("markCommitted")
+	if f.markErrAfterApply != nil {
+		return f.markErrAfterApply
+	}
 	return nil
 }
 
@@ -110,6 +119,9 @@ func (f *fakeCommitRecorder) CheckPathsAllowed(ctx context.Context, relPaths ...
 }
 
 func (f *fakeCommitRecorder) Inspect(ctx context.Context, taskID int64, executionID string) (*entity.DownloadCommitJournal, error) {
+	if f.inspectErr != nil {
+		return nil, f.inspectErr
+	}
 	if f.record == nil || f.state == "" {
 		return nil, downloadCommit.ErrRecordNotFound
 	}
@@ -129,6 +141,24 @@ func (f *fakeCommitRecorder) DiscardPendingAfterCompensation(ctx context.Context
 func (f *fakeCommitRecorder) CloseCommittedWithoutTerminal(ctx context.Context, taskID int64, executionID string) error {
 	f.closeCalls++
 	f.state = ""
+	return nil
+}
+
+func (f *fakeCommitRecorder) EnqueueOutbox(ctx context.Context, p downloadCommit.OutboxParams) error {
+	f.outbox = append(f.outbox, p)
+	if ctx.Value(txMarkerKey{}) != nil {
+		f.outboxInTx = true
+	}
+	return nil
+}
+
+func (f *fakeCommitRecorder) PublishOutbox(ctx context.Context) downloadCommit.OutboxReport {
+	f.published++
+	return downloadCommit.OutboxReport{}
+}
+
+func (f *fakeCommitRecorder) EnqueueStagingCleanup(ctx context.Context, taskID int64, stagingRel, cause string) error {
+	f.cleanupCreds = append(f.cleanupCreds, stagingRel)
 	return nil
 }
 
@@ -265,6 +295,17 @@ func TestMixedCommit_WorkAndResourceInOneTx(t *testing.T) {
 	}
 	if len(h.rollbacks) != 0 {
 		t.Fatalf("新建成功不应登记回滚: %+v", h.rollbacks)
+	}
+	// 可靠事件 outbox：业务事务内登记稳定事件键，提交后才投递
+	if len(rec.outbox) != 1 || !rec.outboxInTx {
+		t.Fatalf("作品入库事件应在业务事务内登记 outbox 一条: n=%d inTx=%v", len(rec.outbox), rec.outboxInTx)
+	}
+	ev := rec.outbox[0]
+	if ev.EventKey != "test-execution:work_ingested:100" || ev.EventType != "work_ingested" || ev.SubjectID != 100 {
+		t.Fatalf("待发事件稳定键应为 executionID:eventType:subjectID: %+v", ev)
+	}
+	if rec.published == 0 {
+		t.Fatal("事务提交成功后应触发达发事件投递")
 	}
 }
 
@@ -527,5 +568,152 @@ func TestFreshRetryStagingCleanupFailureBlocksWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(finalAbsPath(env, "image_000.png")); !os.IsNotExist(err) {
 		t.Fatalf("清理失败不得有正式文件: %v", err)
+	}
+}
+
+// abortFailIngestor 撤回入库失败的桩（模拟补偿失败）
+type abortFailIngestor struct {
+	*stubStoreIngestor
+	err error
+}
+
+func (f *abortFailIngestor) AbortIngest(ctx context.Context, ids []int64) error { return f.err }
+
+// TestCommitCompensationFailureKeepsPendingRecord 替换复原失败（业务挂载/旧文件补偿未完成）：
+// 不得销记 pending 记录，保留保护范围供启动恢复重试补偿；任务按实际错误失败。
+func TestCommitCompensationFailureKeepsPendingRecord(t *testing.T) {
+	exec := &fakePluginExec{startSpecs: []*sdkdto.StoreSpec{downloadableImageSpec()}}
+	sess, h, cancel, env, saver := newPostDownloadInfoSession(t, exec)
+	defer cancel()
+	rec := &fakeCommitRecorder{markErr: errors.New("条件更新未命中")}
+	ft := &fakeWorkInfoTx{saver: saver}
+	h.rollbackErr = errors.New("injected restore failure")
+	sess.deps.DownloadCommits = rec
+	sess.deps.WorkInfoTx = ft
+	sess.deps.Transactor = rollbackTransactor{ingestor: env.streamer, assoc: env.assocWrite}
+
+	res := sess.runSectionCombo()
+
+	if res != comboFinished || !h.failed {
+		t.Fatalf("补偿失败仍应按实际错误失败收口: res=%v failed=%v", res, h.failed)
+	}
+	if rec.discardCalls != 0 || rec.state != string(entity.DownloadCommitPending) {
+		t.Fatalf("补偿失败不得销记待提交记录: discard=%d state=%q", rec.discardCalls, rec.state)
+	}
+}
+
+// TestCommitAbortFailureKeepsPendingRecord 入库撤回失败：不得销记 pending 记录，登记行与
+// 文件保留待启动恢复再次 AbortIngest。
+func TestCommitAbortFailureKeepsPendingRecord(t *testing.T) {
+	exec := &fakePluginExec{startSpecs: []*sdkdto.StoreSpec{downloadableImageSpec()}}
+	sess, h, cancel, env, saver := newPostDownloadInfoSession(t, exec)
+	defer cancel()
+	rec := &fakeCommitRecorder{markErr: errors.New("条件更新未命中")}
+	ft := &fakeWorkInfoTx{saver: saver}
+	sess.deps.DownloadCommits = rec
+	sess.deps.WorkInfoTx = ft
+	sess.deps.StoreIngestor = &abortFailIngestor{stubStoreIngestor: env.streamer, err: errors.New("injected abort failure")}
+	sess.deps.Transactor = rollbackTransactor{ingestor: env.streamer, assoc: env.assocWrite}
+	h.rollbackErr = nil
+
+	res := sess.runSectionCombo()
+
+	if res != comboFinished || !h.failed {
+		t.Fatalf("撤回失败应按实际错误失败收口: res=%v failed=%v", res, h.failed)
+	}
+	if rec.discardCalls != 0 || rec.state != string(entity.DownloadCommitPending) {
+		t.Fatalf("撤回失败不得销记待提交记录: discard=%d state=%q", rec.discardCalls, rec.state)
+	}
+	if sess.ingestAbortErr == nil {
+		t.Fatal("失败会话应记住撤回失败结果")
+	}
+}
+
+// TestUnknownCommitOutcomeSkipsRollbackAndKeepsRecord 事务返回错误后按新查询复核仍失败（结果
+// 未知）：不得撤回文件、不得销记记录（交启动恢复按持久状态核实），任务非终态交回（Skip）。
+func TestUnknownCommitOutcomeSkipsRollbackAndKeepsRecord(t *testing.T) {
+	exec := &fakePluginExec{startSpecs: []*sdkdto.StoreSpec{downloadableImageSpec()}}
+	sess, h, cancel, env, saver := newPostDownloadInfoSession(t, exec)
+	defer cancel()
+	rec := &fakeCommitRecorder{markErr: errors.New("事务提交错误"), inspectErr: errors.New("复核连接失败")}
+	ft := &fakeWorkInfoTx{saver: saver}
+	sess.deps.DownloadCommits = rec
+	sess.deps.WorkInfoTx = ft
+	sess.deps.Transactor = rollbackTransactor{ingestor: env.streamer, assoc: env.assocWrite}
+
+	res := sess.runSectionCombo()
+
+	if res != comboFinished {
+		t.Fatalf("未知结果应收口返回: %d", res)
+	}
+	if h.failed || h.finished || !h.skipped() || !strings.Contains(h.lastSkipMsg(), "提交结果待恢复核实") {
+		t.Fatalf("结果未知不得上报终态/不得回滚，应留待恢复核实: failed=%v finished=%v skipped=%v msg=%q",
+			h.failed, h.finished, h.skipped(), h.lastSkipMsg())
+	}
+	if rec.discardCalls != 0 {
+		t.Fatalf("结果未知不得销记记录: discard=%d", rec.discardCalls)
+	}
+	if _, err := os.Stat(finalAbsPath(env, "image_000.png")); err != nil {
+		t.Fatalf("结果未知不得撤回已落位文件: %v", err)
+	}
+	if n := len(env.streamer.commits); n != 0 {
+		t.Fatalf("测试桩事务错误应回滚建行（记录保留）：commits=%d", n)
+	}
+}
+
+// TestTxErrorThenInspectCommittedContinuesSuccess 事务返回错误但按编号新查询确认记录已
+// committed：按记录实际 ID 继续成功收口，不撤回文件、不重复标记失败。
+func TestTxErrorThenInspectCommittedContinuesSuccess(t *testing.T) {
+	exec := &fakePluginExec{startSpecs: []*sdkdto.StoreSpec{downloadableImageSpec()}}
+	sess, h, cancel, env, saver := newPostDownloadInfoSession(t, exec)
+	defer cancel()
+	rec := &fakeCommitRecorder{markErrAfterApply: errors.New("提交确认丢失")}
+	ft := &fakeWorkInfoTx{saver: saver}
+	sess.deps.DownloadCommits = rec
+	sess.deps.WorkInfoTx = ft
+	sess.deps.Transactor = rollbackTransactor{ingestor: env.streamer, assoc: env.assocWrite}
+
+	res := sess.runSectionCombo()
+
+	if res != comboFinished || !h.finished || h.failed {
+		t.Fatalf("复核已提交应按成功收口: res=%v finished=%v failed=%v msg=%q", res, h.finished, h.failed, h.failMsg)
+	}
+	if rec.state != string(entity.DownloadCommitCommitted) || rec.discardCalls != 0 {
+		t.Fatalf("已提交记录不得被销记: state=%q discard=%d", rec.state, rec.discardCalls)
+	}
+	if sess.workId != 100 || sess.currentResourceId == 0 {
+		t.Fatalf("应按记录实际 ID 收口: workId=%d resourceId=%d", sess.workId, sess.currentResourceId)
+	}
+}
+
+// TestCommitSuccessStagingCleanupFailureRegistersCredential 提交成功后暂存清理失败：业务仍成功，
+// 持久登记清理凭据（独立于提交记录/任务行保留，待启动幂等重试）。
+func TestCommitSuccessStagingCleanupFailureRegistersCredential(t *testing.T) {
+	exec := &fakePluginExec{startSpecs: []*sdkdto.StoreSpec{downloadableImageSpec()}}
+	sess, h, cancel, env, saver := newPostDownloadInfoSession(t, exec)
+	defer cancel()
+	rec := &fakeCommitRecorder{}
+	ft := &fakeWorkInfoTx{saver: saver}
+	sess.deps.DownloadCommits = rec
+	sess.deps.WorkInfoTx = ft
+	sess.deps.Transactor = marksTransactor{stubTransactor: stubTransactor{ingestor: env.streamer}}
+	orig := removeStagingDir
+	removeStagingDir = func(string) error { return errors.New("injected staging cleanup failure") }
+	defer func() { removeStagingDir = orig }()
+
+	res := sess.runSectionCombo()
+
+	if res != comboFinished || !h.finished || h.failed {
+		t.Fatalf("暂存清理失败不影响已提交业务成功: res=%v finished=%v failed=%v", res, h.finished, h.failed)
+	}
+	wantRel, rerr := stagingRelPath(env.workDir, env.stagingDir)
+	if rerr != nil {
+		t.Fatalf("stagingRelPath: %v", rerr)
+	}
+	if len(rec.cleanupCreds) != 1 || rec.cleanupCreds[0] != wantRel {
+		t.Fatalf("应登记一条暂存清理凭据 %q，实际 %v", wantRel, rec.cleanupCreds)
+	}
+	if _, err := os.Stat(finalAbsPath(env, "image_000.png")); err != nil {
+		t.Fatalf("正式文件应已落位: %v", err)
 	}
 }

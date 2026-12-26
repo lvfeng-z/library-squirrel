@@ -373,7 +373,25 @@ func (s *Service) cleanupStagingAfterCommit(deletedIds []int64) {
 	if len(deletedIds) == 0 || s.workDirGetter == nil {
 		return
 	}
-	if err := CleanupStagingByTaskIds(s.workDirGetter(), deletedIds); err != nil {
+	ids := deletedIds
+	if s.commitProtection != nil {
+		if s.commitProtection.GloballyBlocked() {
+			logger.Log.Warnw("下载提交保护范围不确定，暂缓创建清理链的暂存回收", "任务数", len(deletedIds))
+			return
+		}
+		ids = make([]int64, 0, len(deletedIds))
+		for _, id := range deletedIds {
+			if s.commitProtection.TaskProtected(id) {
+				logger.Log.Infow("任务存在未收口下载提交记录，保留其暂存作用域", "任务", id)
+				continue
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			return
+		}
+	}
+	if err := CleanupStagingByTaskIds(s.workDirGetter(), ids); err != nil {
 		logger.Log.Warnw("清理被删任务下载暂存目录失败", "错误", err)
 	}
 }

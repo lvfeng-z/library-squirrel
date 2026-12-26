@@ -157,7 +157,8 @@ type confirmHandle struct {
 	memo         *taskManager.ReplaceConfirmMemo
 	skipMsgs     []string
 	rollbacks    []taskManager.TerminalRollback
-	resumeFlag   bool // 预设恢复信号（控制面在本次执行进入策略前置位）
+	resumeFlag   bool  // 预设恢复信号（控制面在本次执行进入策略前置位）
+	rollbackErr  error // 预设失败收口替换复原结果（TerminalRollbackReporter）
 }
 
 func newConfirmHandle() (*confirmHandle, context.CancelFunc) {
@@ -170,8 +171,9 @@ var _ taskManager.StrategyHandle = (*confirmHandle)(nil)
 
 func (h *confirmHandle) ConfirmMemo() *taskManager.ReplaceConfirmMemo { return h.memo }
 
-func (h *confirmHandle) ResumeRequested() bool { return h.resumeFlag }
-func (h *confirmHandle) ExecutionID() string   { return "test-execution" }
+func (h *confirmHandle) ResumeRequested() bool        { return h.resumeFlag }
+func (h *confirmHandle) ExecutionID() string          { return "test-execution" }
+func (h *confirmHandle) TerminalRollbackError() error { return h.rollbackErr }
 
 func (h *confirmHandle) SetTerminalRollback(rollback taskManager.TerminalRollback) {
 	h.mu.Lock()

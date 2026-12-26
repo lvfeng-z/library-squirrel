@@ -151,6 +151,11 @@ func AutoMigrate(db *gorm.DB) error {
 		// 下载提交记录（叶任务一轮正式执行的提交账本：执行编号唯一、任务唯一，无外键/
 		// 无软删列；任务行删除后记录仍须保留以识别保护范围，纯 AutoMigrate 建表）
 		entity2.NewDownloadCommitJournal(),
+		// 下载提交的可靠事件 outbox（稳定事件键唯一）、暂存清理凭据（独立持久、幂等重试）与
+		// 记账事件接收端去重键（与账行同事务写入）
+		entity2.NewDownloadCommitOutbox(),
+		entity2.NewDownloadCommitCleanup(),
+		entity2.NewJournalEventDedupe(),
 		entity2.NewFsmonitorCursor(),
 		// 粘性记忆（交互冲突面的显选记录；独立 KV 表，无外键依赖）
 		entity2.NewStickyMemory(),

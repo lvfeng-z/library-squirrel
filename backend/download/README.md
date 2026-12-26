@@ -43,6 +43,7 @@
 - **续传（暂存锚）**：暂停/崩溃后恢复——枚举暂存 role_seq 键文件 stat 得各轨偏移（文件名扩展名段随条目携带）→ Resume RPC StreamOffsets 全量下发 → 返回 spec 按角色配对暂存轨队列消费全局 seq，认领轨把暂存文件名所载扩展名回填 `spec.Format`（认领轨命名真源=磁盘——恢复轮当次响应不复现创建期声明，如 416 转译空 Header 得空 Format；无扩展名形态回填空串一致命名）；认领的 downloaded 轨按偏移续接（`spec.ResumeWriteOffset` 插件指定优先，前缀读入哈希器保证跨会话实测哈希一致；暂存残留超声明大小截断重下；续传打开失败降级整轨全新写并记 Warn 日志含原因与目标名），未认领轨（derived 一次性产物未完成须整轨重产等）经 Start(role) 整轨重产（当次声明即新命名）。同一 (role,seq) 键多文件并存（不同扩展名）按字节数最多者择取、字节数并列丢弃该键走全新写，处置均记日志。任务所属作品按领域复合键 (site, site_work_id) 定位（暂存模式暂停任务无 pending/资源行）。
 - **软暂停**：控制面进入软暂停时 close 广播通道，copyLoop 完成当前在途读取并落盘后收尾退出（磁盘落点对齐真实中断点，供 Range 续传）；排空超时（控制面 2s 兜底）强制取消退化为有损暂停。
 
+- **提交后可靠事件与补偿销记（阶段3补全）**：作品入库事件在业务事务内 `EnqueueOutbox`（稳定事件键 `executionID:work_ingested:workID`），提交成功后 `PublishOutbox` 才投递，失败保留待发项、启动重放，接收端 `journal.AppendOnce` 同事务唯一键去重。提交失败时 `failCommitAndDiscard` 读 `TerminalRollbackReporter.TerminalRollbackError` 与会话 `ingestAbortErr`：撤回或替换复原任一步失败即保留 pending 记录（不销记），启动恢复重试补偿。事务报错后 `recheckCommittedAfterTxError` 以不带事务的新查询复核（committed 按记录继续成功；复核失败则 `Skip` 交回、不撤回文件、不销记记录）。暂存清理失败经 `cleanupStagingDir` → `EnqueueStagingCleanup` 持久凭据，启动 `RetryStagingCleanups` 幂等重试。
 ## 依赖关系
 
 - 依赖（`Deps`，接口由本模块定义、提供方实现、app.go 装配）：插件执行器工厂（plugin 扩展桥）、作品信息保存/作品复合键定位（work）、资源保存/关联写入/完整度重算（resource）、查重判定（duplicate）、站点键解析（site，查重输入键与目录段派生共用）、提交点入库事务（persistentStore StoreIngestor）、替换链能力（resource）、工作目录（settings）、事务执行器、pending 直写、任务核心行查询（task）、暂存目录派生（task 基建适配）

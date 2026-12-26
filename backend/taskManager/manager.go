@@ -69,6 +69,8 @@ type StagingCleaner interface {
 type Manager struct {
 	// 任务Map（所有运行中的任务）
 	taskMap map[int64]*ManagedTask
+	// taskOwners taskId → 当前执行对象（旧轮迟到写阻断：批量/终态写前确认对象仍是当前对象）
+	taskOwners sync.Map
 	// 父任务Map
 	parentMap map[int64]*ParentTask
 	// 等待信号量的任务队列（FIFO）
@@ -3071,6 +3073,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	mt := NewManagedTask(t.GetID(), parentId, t, m.deps, m, m.semaphore)
 	mt.strategy = strategy
 	mt.runRound = m.nextRunRound()
+	m.taskOwners.Store(mt.taskId, mt)
 	// 冷加载持久化证据：DB 行是上一会话落定的执行前稳态（仅稳定态落库），稳定态行即
 	// 无内存写入历史的暂停请求的已提交复用证据；接受运行命令后由 actor 清除
 	if isStableState(TaskState(t.Status)) {
@@ -3082,7 +3085,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	mt.SetOnStateChange(func(taskId int64, oldState, newState TaskState, errMsg string) {
 		// 仅稳定状态写入数据库，瞬态只更新内存和前端（跳过收口回执行前状态，非稳定态天然不落盘）
 		if isStableState(newState) {
-			m.addToPending(taskId, task.TaskStatusEnum(newState), errMsg, mt.executionID)
+			m.addToPendingOwned(taskId, task.TaskStatusEnum(newState), errMsg, mt.executionID, mt)
 		}
 
 		// 推送状态到前端
@@ -3145,6 +3148,9 @@ type pendingStatusEntry struct {
 	// executionID 终态行所属执行轮编号：终态写失败回灌重试时仍按编号核对提交记录，
 	// 不经普通批量写绕过（旧轮迟到写回与未确认提交被拒绝，记录保留禁止开新轮）
 	executionID string
+	// owner 产生该状态写的执行对象（旧轮迟到写阻断：对象已被同 taskId 的新执行轮取代时
+	// 丢弃该条目；nil=父任务聚合/测试直写等非叶执行对象写）
+	owner *ManagedTask
 }
 
 // persistOutcome 单个持久化等待的发射结果：零值=目标版本已实际提交（成功块证明）；
@@ -3307,6 +3313,19 @@ func (m *Manager) doFlush() flushOutcome {
 	}
 	pendingStatus := m.pendingStatusUpdates
 	m.pendingStatusUpdates = make(map[int64]pendingStatusEntry)
+	// 旧轮迟到写阻断：批量通道条目的 owner 若已被同 taskId 的新执行对象取代，丢弃该旧轮
+	// 状态写回（不覆盖新一轮状态），其持久化等待以被取代收尾。
+	for id, entry := range pendingStatus {
+		if entry.owner == nil {
+			continue
+		}
+		if cur, ok := m.taskOwners.Load(id); ok && cur == entry.owner {
+			continue
+		}
+		delete(pendingStatus, id)
+		m.emitPersistWaitersLocked(id, persistOutcome{superseded: true})
+		logger.Log.Infof("[TaskManager] 批量状态写丢弃旧执行对象的迟到条目: task=%d status=%d", id, entry.update.Status)
+	}
 	var writeErr error
 	var retriedRows int
 	var missingIds []int64
@@ -3481,6 +3500,19 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 	if len(executionID) > 0 {
 		execID = executionID[0]
 	}
+	m.addToPendingOwned(taskId, status, errMsg, execID, nil)
+}
+
+// addToPendingOwned 同 addToPending，owner 为产生状态写的执行对象。旧轮迟到写阻断：owner
+// 已被同 taskId 的新执行轮对象取代时不写回（旧对象延迟状态回调/重试不覆盖新一轮状态）。
+// owner 为 nil 表示父任务聚合/测试直写等非叶执行对象写，沿用原语义。
+func (m *Manager) addToPendingOwned(taskId int64, status task.TaskStatusEnum, errMsg, execID string, owner *ManagedTask) {
+	if owner != nil {
+		if cur, ok := m.taskOwners.Load(taskId); !ok || cur != owner {
+			logger.Log.Infof("[TaskManager] 任务 %d 旧执行对象状态写回已阻断（对象已被新的执行轮取代）", taskId)
+			return
+		}
+	}
 	if isImmediateTerminal(TaskState(status)) {
 		// 终态即时落盘:同步写库,不进批量通道,进程崩溃也不丢失终态
 		unlock := m.pendingLockAcquire("add_terminal")
@@ -3513,6 +3545,7 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 				update:      task.StatusUpdate{Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
 				gen:         gen,
 				executionID: execID,
+				owner:       owner,
 			}
 			select {
 			case m.flushCh <- struct{}{}:
@@ -3539,7 +3572,8 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 			Status:       status,
 			ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""},
 		},
-		gen: gen,
+		gen:   gen,
+		owner: owner,
 	}
 	unlock()
 

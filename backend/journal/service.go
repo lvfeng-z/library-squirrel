@@ -112,6 +112,46 @@ func (s *Service) Append(ctx context.Context, domain, eventType string, subjectI
 	return nil
 }
 
+// dedupeAppender 接收端同事务去重写入能力（JournalRepository 实现；旧测试桩未实现时
+// AppendOnce 退化为普通追加）。
+type dedupeAppender interface {
+	AppendDeduped(ctx context.Context, eventKey string, entry *entity.JournalEntry) (bool, error)
+}
+
+// ErrEventKeyEmpty 去重事件键为空
+var ErrEventKeyEmpty = errors.New("记账事件去重键不能为空")
+
+// AppendOnce 接收端同事务唯一键去重追加：先按 eventKey 插入去重行（唯一索引），已存在即
+// 视为重复投递不再写入账行（只产生一次业务效果）；去重行与账行写入同一事务，任一失败
+// 整体回滚。返回 whether=本次是否实际写入账行。
+func (s *Service) AppendOnce(ctx context.Context, eventKey, domain, eventType string, subjectID int64, payload string) (bool, error) {
+	if eventKey == "" {
+		return false, ErrEventKeyEmpty
+	}
+	if domain == "" {
+		return false, ErrDomainEmpty
+	}
+	if eventType == "" {
+		return false, ErrEventTypeEmpty
+	}
+	if subjectID <= 0 {
+		return false, ErrSubjectIDInvalid
+	}
+	entry := entity.NewJournalEntry()
+	entry.Domain = domain
+	entry.EventType = eventType
+	entry.SubjectID = subjectID
+	entry.Payload = payload
+	if dr, ok := s.repo.(dedupeAppender); ok {
+		return dr.AppendDeduped(ctx, eventKey, entry)
+	}
+	// 退化（测试桩无去重仓储）：按普通追加写一条
+	if err := s.Append(ctx, domain, eventType, subjectID, payload); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ListSince 游标读取：返回 cursor 之后（id 严格大于 cursor）的账行集（id 升序）、
 // 下一游标、是否还有后续行、游标过期标记。cursor=0 表示从头消费；limit<=0 取缺省批量
 func (s *Service) ListSince(ctx context.Context, cursor int64, limit int) (*ListResult, error) {

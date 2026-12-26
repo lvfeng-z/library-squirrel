@@ -94,6 +94,8 @@ type Service struct {
 	ingestAborter IngestAborter
 	// mutationRecovery 替换备份操作记录的补偿协作（resourceMutation.JournalService）
 	mutationRecovery MutationRecovery
+	// outboxPublisher 提交后待发事件的接收端（journal.Service 去重追加适配器）
+	outboxPublisher OutboxPublisher
 }
 
 // NewService 创建下载提交记录服务
@@ -378,7 +380,7 @@ func (s *Service) CommitTaskTerminal(ctx context.Context, p TerminalParams) erro
 			if rows == 0 {
 				return ErrTaskRowMissing
 			}
-			return nil
+			return recomputeParentFromLeavesTx(tx, p.TaskID)
 		case lookupErr != nil:
 			return lookupErr
 		}
@@ -395,6 +397,9 @@ func (s *Service) CommitTaskTerminal(ctx context.Context, p TerminalParams) erro
 		}
 		if rows == 0 {
 			return ErrTaskRowMissing
+		}
+		if err := recomputeParentFromLeavesTx(tx, p.TaskID); err != nil {
+			return err
 		}
 		res := tx.Where("task_id = ? AND execution_id = ? AND state = ?",
 			p.TaskID, p.ExecutionID, string(entity.DownloadCommitCommitted)).
@@ -413,6 +418,51 @@ func (s *Service) CommitTaskTerminal(ctx context.Context, p TerminalParams) erro
 	}
 	s.refreshProtection(ctx)
 	return nil
+}
+
+// recomputeParentFromLeavesTx 叶终态写入的同一事务里按可见兄弟行状态重算父任务状态（父
+// 状态从叶重算；重算中断由启动时全量重算补齐）。仍有非终态兄弟时不动父行（父状态由
+// 控制面内存聚合维持），避免把未落盘的运行态误判为部分完成。
+func recomputeParentFromLeavesTx(tx *gorm.DB, leafID int64) error {
+	var pid sql.NullInt64
+	if err := tx.Raw("SELECT pid FROM task WHERE id = ?", leafID).Scan(&pid).Error; err != nil {
+		return err
+	}
+	if !pid.Valid || pid.Int64 <= 0 {
+		return nil
+	}
+	var rows []struct {
+		Status int
+		Cnt    int64
+	}
+	if err := tx.Raw("SELECT status, COUNT(1) AS cnt FROM task WHERE pid = ? GROUP BY status", pid.Int64).Scan(&rows).Error; err != nil {
+		return err
+	}
+	var total, finished, failed int64
+	for _, r := range rows {
+		switch r.Status {
+		case 6:
+			finished += r.Cnt
+			total += r.Cnt
+		case 7:
+			failed += r.Cnt
+			total += r.Cnt
+		case 8:
+			total += r.Cnt
+		default:
+			return nil // 仍有非终态兄弟：父状态由控制面内存聚合维持
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	newStatus := 8
+	if finished == total {
+		newStatus = 6
+	} else if failed == total {
+		newStatus = 7
+	}
+	return tx.Exec("UPDATE task SET status = ? WHERE id = ? AND has_child = 1", newStatus, pid.Int64).Error
 }
 
 // updateTaskTerminal 单条 UPDATE ... RETURNING 写叶终态（保留原 error_message 空值语义）

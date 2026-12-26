@@ -879,3 +879,22 @@ func parseIDs(t *testing.T, s string) []int64 {
 	}
 	return ids
 }
+
+// TestJournalPrepareCommitCompensationForPendingRecordAllowsCommitted 下载提交记录仍 pending
+// 时关联的替换操作即使是 committed（局部软删已落库）仍须转入补偿（整笔业务事务未提交）；
+// done 仍拒绝。
+func TestJournalPrepareCommitCompensationForPendingRecordAllowsCommitted(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	f.insertJournalRow(t, "op-committed-pending", entity.StageMutationCommitted, 1, "store/work/x.png", f.workDir, nil, "", 1)
+	if err := f.journal.PrepareCommitCompensationForPendingRecord(ctx, []string{"op-committed-pending"}); err != nil {
+		t.Fatalf("pending 下载记录关联的 committed 替换操作应可转入补偿: %v", err)
+	}
+	if row := f.journalRow(t, "op-committed-pending"); row.Stage != string(entity.StageMutationCompensating) {
+		t.Fatalf("committed 操作应转 compensating，实际 %s", row.Stage)
+	}
+	f.insertJournalRow(t, "op-done-pending", entity.StageMutationDone, 1, "store/work/y.png", f.workDir, nil, "", 1)
+	if err := f.journal.PrepareCommitCompensationForPendingRecord(ctx, []string{"op-done-pending"}); err == nil {
+		t.Fatal("done 操作仍应拒绝转入补偿")
+	}
+}

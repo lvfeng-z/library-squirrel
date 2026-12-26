@@ -8,11 +8,13 @@ package download
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
@@ -246,8 +248,15 @@ func (sess *execSession) commitAndFinish() comboResult {
 	defer sess.exitCommitWindow()
 	if err := sess.commitStaged(); err != nil {
 		logger.Log.Errorf("[Download] 任务 %d 提交资源失败: %v", sess.taskId, err)
+		var unknown *commitOutcomeUnknownError
+		if errors.As(err, &unknown) {
+			logger.Log.Warnf("[Download] 任务 %d 提交结果未知，保留提交记录与文件交启动恢复核实: %v", sess.taskId, err)
+			sess.handle.Skip(fmt.Sprintf("提交结果待恢复核实: %v", err))
+			return comboFinished
+		}
 		return sess.failCommitAndDiscard(fmt.Sprintf("提交资源失败: %v", err))
 	}
+	sess.publishCommitOutbox()
 	// 阶段6 终验专用确定性故障注入（kp3 语义：业务事务〔含 CommitIngest 建行删登记〕已提交
 	// 成功、任务收尾/终态发布〔完整度重算+Finish〕之前崩溃）。仅 LIBSQ_TEST_FAULT 设置时生效，
 	// 未设置环境变量时本行零行为差异
@@ -255,6 +264,26 @@ func (sess *execSession) commitAndFinish() comboResult {
 	sess.markResourceComplete(sess.runCtx(), sess.currentResourceId)
 	sess.handle.Finish()
 	return comboFinished
+}
+
+// commitOutcomeUnknownError 业务事务返回错误且提交记录按新查询复核失败：结果未知，禁止
+// 直接撤回文件或销记记录（保留记录交启动恢复按持久状态核实与收口）。
+type commitOutcomeUnknownError struct{ err error }
+
+func (e *commitOutcomeUnknownError) Error() string {
+	return fmt.Sprintf("提交事务结果未知（未能按执行编号核实持久状态）: %v", e.err)
+}
+func (e *commitOutcomeUnknownError) Unwrap() error { return e.err }
+
+// publishCommitOutbox 提交成功后投递待发事件（失败保留待发项，下次启动重放；接收端唯一键去重）。
+func (sess *execSession) publishCommitOutbox() {
+	if !sess.commitRegistered || sess.deps.DownloadCommits == nil {
+		return
+	}
+	report := sess.deps.DownloadCommits.PublishOutbox(context.Background())
+	if report.Failed > 0 {
+		logger.Log.Warnf("[Download] 任务 %d 待发事件投递未全部完成（待发项保留，稍后重放）: 失败 %d", sess.taskId, report.Failed)
+	}
 }
 
 // failCommitAndDiscard 提交权已取得后的失败收口：按实际错误报终态（暂停/停止的取消不再
@@ -267,10 +296,22 @@ func (sess *execSession) failCommitAndDiscard(errMsg string) comboResult {
 	} else {
 		sess.handle.Skip(errMsg)
 	}
-	if sess.commitRegistered && sess.deps.DownloadCommits != nil {
-		if derr := sess.deps.DownloadCommits.DiscardPendingAfterCompensation(context.Background(), sess.taskId, sess.handle.ExecutionID()); derr != nil {
-			logger.Log.Warnf("[Download] 任务 %d 失败后销记待提交记录失败（记录保留待恢复）: %v", sess.taskId, derr)
-		}
+	if !sess.commitRegistered || sess.deps.DownloadCommits == nil {
+		return comboFinished
+	}
+	// 补偿未完成（入库撤回失败或替换复原失败）：不得销记 pending 记录，保留记录与保护范围交
+	// 启动恢复重试补偿。控制面 setFailed 已同步触发替换复原；这里读其失败结果。
+	var rollbackErr error
+	if reporter, ok := sess.handle.(interface{ TerminalRollbackError() error }); ok {
+		rollbackErr = reporter.TerminalRollbackError()
+	}
+	if sess.ingestAbortErr != nil || rollbackErr != nil {
+		logger.Log.Warnf("[Download] 任务 %d 补偿未完成，保留待提交记录待启动恢复补偿（撤回=%v 复原=%v）",
+			sess.taskId, sess.ingestAbortErr, rollbackErr)
+		return comboFinished
+	}
+	if derr := sess.deps.DownloadCommits.DiscardPendingAfterCompensation(context.Background(), sess.taskId, sess.handle.ExecutionID()); derr != nil {
+		logger.Log.Warnf("[Download] 任务 %d 失败后销记待提交记录失败（记录保留待恢复）: %v", sess.taskId, derr)
 	}
 	return comboFinished
 }
@@ -409,8 +450,34 @@ func (sess *execSession) abandonForStop() {
 		return
 	}
 	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
-	if err := os.RemoveAll(stagingDir); err != nil {
-		logger.Log.Warnf("[Download] 任务 %d 停止先取得执行权后清理暂存失败: dir=%s err=%v", sess.taskId, stagingDir, err)
+	sess.cleanupStagingDir(workDir, stagingDir)
+}
+
+// cleanupStagingDir 清理本轮暂存目录并复查；失败时持久登记清理凭据供启动幂等重试（清理
+// 失败不影响已提交业务；凭据独立于提交记录与任务行保留）。
+func (sess *execSession) cleanupStagingDir(workDir, stagingDir string) {
+	err := removeStagingDir(stagingDir)
+	if err == nil {
+		if _, statErr := os.Stat(stagingDir); statErr == nil {
+			err = fmt.Errorf("暂存目录仍存在")
+		} else if !os.IsNotExist(statErr) {
+			err = statErr
+		}
+	}
+	if err == nil {
+		return
+	}
+	logger.Log.Warnf("[Download] 任务 %d 清理暂存目录失败（登记持久清理凭据待重试）: dir=%s err=%v", sess.taskId, stagingDir, err)
+	if sess.deps.DownloadCommits == nil {
+		return
+	}
+	stagingRel, rerr := stagingRelPath(workDir, stagingDir)
+	if rerr != nil {
+		logger.Log.Warnf("[Download] 任务 %d 暂存清理凭据登记失败（路径派生失败）: %v", sess.taskId, rerr)
+		return
+	}
+	if cerr := sess.deps.DownloadCommits.EnqueueStagingCleanup(context.Background(), sess.taskId, stagingRel, err.Error()); cerr != nil {
+		logger.Log.Warnf("[Download] 任务 %d 暂存清理凭据登记失败（残留暂存待下次启动清扫）: %v", sess.taskId, cerr)
 	}
 }
 
@@ -536,12 +603,7 @@ func (sess *execSession) skipAfterWindowConfirm() {
 	sess.closeStreamWriters()
 	workDir := sess.deps.WorkDirProvider.GetWorkDir()
 	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
-	if err := os.RemoveAll(stagingDir); err != nil {
-		logger.Log.Errorf("[Download] 任务 %d 二次跳过清理暂存失败（暂存保留可重试，下次执行整批丢弃重下）: dir=%s err=%v",
-			sess.taskId, stagingDir, err)
-	} else if _, statErr := os.Stat(stagingDir); !os.IsNotExist(statErr) {
-		logger.Log.Errorf("[Download] 任务 %d 二次跳过清理核对失败：暂存目录仍存在 dir=%s", sess.taskId, stagingDir)
-	}
+	sess.cleanupStagingDir(workDir, stagingDir)
 	sess.handle.Skip("")
 }
 
@@ -663,16 +725,24 @@ func (sess *execSession) commitStaged() error {
 			}); merr != nil {
 				return fmt.Errorf("写入提交标记失败: %w", merr)
 			}
+			if sess.mode.hasWorkInfo() && actualWorkID > 0 {
+				if oerr := sess.enqueueWorkIngestOutbox(txCtx, execID, actualWorkID); oerr != nil {
+					return oerr
+				}
+			}
 		}
 		return nil
 	})
 	if txErr != nil {
 		// 事务结果未知时先按编号复核持久状态：已提交则按记录继续成功收口，不得撤回文件。
-		if rec, committed := sess.recheckCommittedAfterTxError(execID); committed {
+		rec, committed, verifyErr := sess.recheckCommittedAfterTxError(execID)
+		if committed {
 			actualWorkID = rec.ActualWorkID
 			resourceId = rec.ResourceID.Int64
 			savedWorkID = actualWorkID
 			txErr = nil
+		} else if verifyErr != nil {
+			return &commitOutcomeUnknownError{err: fmt.Errorf("原错误: %v；复核: %w", txErr, verifyErr)}
 		}
 	}
 	if txErr != nil {
@@ -690,8 +760,31 @@ func (sess *execSession) commitStaged() error {
 
 	// 暂存目录收尾：全部轨道已落位消费，目录（含未被认领的残留文件）一并回收
 	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
-	if err := os.RemoveAll(stagingDir); err != nil {
-		logger.Log.Warnf("[Download] 任务 %d 清理暂存目录失败: %v", sess.taskId, err)
+	sess.cleanupStagingDir(workDir, stagingDir)
+	return nil
+}
+
+// enqueueWorkIngestOutbox 在业务事务内登记作品入库待发事件：稳定事件键由执行编号、事件类型
+// 与作品 ID 构成；payload 与既有入库账行摘要形态一致。提交成功后由 PublishOutbox 投递。
+func (sess *execSession) enqueueWorkIngestOutbox(ctx context.Context, execID string, workID int64) error {
+	if !sess.commitRegistered || sess.deps.DownloadCommits == nil || workID <= 0 {
+		return nil
+	}
+	title := ""
+	if sess.workResp != nil && sess.workResp.Work != nil && sess.workResp.Work.SiteWorkName != nil {
+		title = *sess.workResp.Work.SiteWorkName
+	}
+	payload, err := json.Marshal(map[string]any{"workId": workID, "title": title, "source": "plugin_download"})
+	if err != nil {
+		return fmt.Errorf("待发事件载荷序列化失败: %w", err)
+	}
+	const eventType = "work_ingested"
+	eventKey := fmt.Sprintf("%s:%s:%d", execID, eventType, workID)
+	if err := sess.deps.DownloadCommits.EnqueueOutbox(ctx, downloadCommit.OutboxParams{
+		EventKey: eventKey, ExecutionID: execID, TaskID: sess.taskId,
+		EventType: eventType, SubjectID: workID, Payload: string(payload),
+	}); err != nil {
+		return fmt.Errorf("登记提交后待发事件失败: %w", err)
 	}
 	return nil
 }
@@ -806,13 +899,21 @@ func (sess *execSession) commitWorkInfoTxOnly() error {
 			}); merr != nil {
 				return fmt.Errorf("写入提交标记失败: %w", merr)
 			}
+			if savedID > 0 {
+				if oerr := sess.enqueueWorkIngestOutbox(txCtx, execID, savedID); oerr != nil {
+					return oerr
+				}
+			}
 		}
 		return nil
 	})
 	if txErr != nil {
-		if rec, committed := sess.recheckCommittedAfterTxError(execID); committed {
+		rec, committed, verifyErr := sess.recheckCommittedAfterTxError(execID)
+		if committed {
 			savedID = rec.ActualWorkID
 			txErr = nil
+		} else if verifyErr != nil {
+			return &commitOutcomeUnknownError{err: fmt.Errorf("原错误: %v；复核: %w", txErr, verifyErr)}
 		}
 	}
 	if txErr != nil {
@@ -825,21 +926,29 @@ func (sess *execSession) commitWorkInfoTxOnly() error {
 	return nil
 }
 
-// recheckCommittedAfterTxError 事务返回错误后按 task + execution 复核持久状态（新查询）；
-// 确认已提交时返回记录。
-func (sess *execSession) recheckCommittedAfterTxError(execID string) (*entity.DownloadCommitJournal, bool) {
+// recheckCommittedAfterTxError 事务返回错误后按 task + execution 复核持久状态（新查询）：
+// 不复用失败事务上下文，走默认连接池的独立查询（新连接），避免把未提交事务内旧视图当
+// 结果。返回 (记录, 是否已提交, 复核错误)；复核错误表示结果未知，禁止后续文件撤回。
+func (sess *execSession) recheckCommittedAfterTxError(execID string) (*entity.DownloadCommitJournal, bool, error) {
 	if !sess.commitRegistered || sess.deps.DownloadCommits == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	rec, err := sess.deps.DownloadCommits.Inspect(context.Background(), sess.taskId, execID)
-	if err != nil {
-		logger.Log.Warnf("[Download] 任务 %d 提交事务结果复核失败（保留记录待恢复）: %v", sess.taskId, err)
-		return nil, false
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		rec, err := sess.deps.DownloadCommits.Inspect(context.Background(), sess.taskId, execID)
+		if err == nil {
+			if entity.DownloadCommitState(rec.State) == entity.DownloadCommitCommitted {
+				return rec, true, nil
+			}
+			return rec, false, nil
+		}
+		lastErr = err
+		if !errors.Is(err, downloadCommit.ErrRecordNotFound) {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
-	if entity.DownloadCommitState(rec.State) == entity.DownloadCommitCommitted {
-		return rec, true
-	}
-	return nil, false
+	logger.Log.Warnf("[Download] 任务 %d 提交事务结果复核失败（结果未知，保留记录待恢复）: %v", sess.taskId, lastErr)
+	return nil, false, lastErr
 }
 
 // commitInfoOnly 纯作品信息提交：进入提交窗（作品锁/提交权判定）后走独立短事务，成功后
@@ -851,8 +960,15 @@ func (sess *execSession) commitInfoOnly() comboResult {
 	defer sess.exitCommitWindow()
 	if err := sess.commitStaged(); err != nil {
 		logger.Log.Errorf("[Download] 任务 %d 提交作品信息失败: %v", sess.taskId, err)
+		var unknown *commitOutcomeUnknownError
+		if errors.As(err, &unknown) {
+			logger.Log.Warnf("[Download] 任务 %d 提交结果未知，保留提交记录与文件交启动恢复核实: %v", sess.taskId, err)
+			sess.handle.Skip(fmt.Sprintf("提交结果待恢复核实: %v", err))
+			return comboFinished
+		}
 		return sess.failCommitAndDiscard(fmt.Sprintf("提交作品信息失败: %v", err))
 	}
+	sess.publishCommitOutbox()
 	sess.handle.Skip("")
 	if sess.commitRegistered && sess.deps.DownloadCommits != nil {
 		if cerr := sess.deps.DownloadCommits.CloseCommittedWithoutTerminal(context.Background(), sess.taskId, sess.handle.ExecutionID()); cerr != nil {
@@ -930,6 +1046,7 @@ func stagingRelPath(workDir, stagingAbs string) (string, error) {
 // 由启动恢复收口，触发撤回的失败原因照常上抛
 func (sess *execSession) abortIngested(intentIds []int64, cause error) error {
 	if err := sess.deps.StoreIngestor.AbortIngest(context.Background(), intentIds); err != nil {
+		sess.ingestAbortErr = err
 		logger.Log.Errorf("[Download] 任务 %d 撤回入库失败（登记行保留，启动恢复收口）: %v", sess.taskId, err)
 	}
 	return cause

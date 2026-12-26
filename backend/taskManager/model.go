@@ -185,6 +185,9 @@ type ManagedTask struct {
 	// 策略任务终态回滚登记（软删成功后执行器经 SetTerminalRollback 登记；setFailed 单点
 	// 触发后清空，Finish 清空；仅 actor goroutine 访问）
 	terminalRollback *TerminalRollback
+	// terminalRollbackErr 最近一次失败收口同步触发的替换复原结果（nil=成功/无需复原）。
+	// 下载执行面据此判断补偿是否完成、能否销记 pending 提交记录。
+	terminalRollbackErr error
 	// 覆盖确认决策记忆（WaitReplaceConfirm 答复到达时记录；跨暂停/恢复保留，终态
 	// Finish/setFailed 清空——重跑重新弹窗）。原子指针承载：写（答复记录/终态清空）
 	// 在 actor goroutine，读可来自任意 goroutine（消费方经 ConfirmMemo 取快照副本）
@@ -1252,12 +1255,18 @@ func (m *ManagedTask) setFailed(errMsg string) {
 // setFailed 单点触发）。受害者清单为空即本任务未发生软删替换——新建行清单随之作废
 // （非替换失败保留已下载成果，不清理）。一次性：触发后清空登记，重试从空态重新登记
 func (m *ManagedTask) triggerTerminalRollback() {
-	if m.terminalRollback == nil || m.deps == nil || m.deps.ReplaceStoreOps == nil {
+	m.terminalRollbackErr = nil
+	if m.terminalRollback == nil {
 		return
 	}
 	rb := m.terminalRollback
 	m.terminalRollback = nil
 	if len(rb.Victims) == 0 {
+		return
+	}
+	if m.deps == nil || m.deps.ReplaceStoreOps == nil {
+		m.terminalRollbackErr = fmt.Errorf("替换复原能力未装配，无法回滚已软删的受害者")
+		logger.Log.Warnf("[TaskManager] 任务 %d 终态回滚失败: %v", m.taskId, m.terminalRollbackErr)
 		return
 	}
 	logger.Log.Infof("[TaskManager] 任务 %d 终态回滚: 丢弃 %d 个新建 store 行, 复活 %d 个被替换 store 行",
@@ -1266,6 +1275,7 @@ func (m *ManagedTask) triggerTerminalRollback() {
 		Victims:         rb.Victims,
 		DiscardStoreIDs: rb.CreatedStoreIDs,
 	}); err != nil {
+		m.terminalRollbackErr = err
 		logger.Log.Warnf("[TaskManager] 任务 %d 终态回滚失败: %v", m.taskId, err)
 	}
 }

@@ -66,6 +66,12 @@ type CommitRecorder interface {
 	Inspect(ctx context.Context, taskID int64, executionID string) (*entity.DownloadCommitJournal, error)
 	DiscardPendingAfterCompensation(ctx context.Context, taskID int64, executionID string) error
 	CloseCommittedWithoutTerminal(ctx context.Context, taskID int64, executionID string) error
+	// EnqueueOutbox 在业务事务内登记提交后待发事件（稳定事件键唯一）
+	EnqueueOutbox(ctx context.Context, p downloadCommit.OutboxParams) error
+	// PublishOutbox 投递待发事件（接收端同事务唯一键去重；失败保留待发项待启动重放）
+	PublishOutbox(ctx context.Context) downloadCommit.OutboxReport
+	// EnqueueStagingCleanup 暂存清理失败时登记持久清理凭据（恢复启动幂等重试）
+	EnqueueStagingCleanup(ctx context.Context, taskID int64, stagingRel, cause string) error
 }
 
 // ResourceSaver 资源保存接口
