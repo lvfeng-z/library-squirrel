@@ -627,6 +627,11 @@ func (sess *execSession) commitStaged() error {
 			return err
 		}
 	}
+	// 仅供实机测试：在 pending 记录已登记、任何正式变更之前暂停，便于强杀出「仅登记」记录
+	// 验证重启恢复优先；未设置环境变量时零行为差异。
+	if sess.commitRegistered {
+		waitAfterRegisterTestBarrier(sess.taskId)
+	}
 
 	// 纯作品信息：独立短事务（保存作品 + 条件提交标记同事务），无文件/资源/挂载变更。
 	if !sess.mode.storeScope.coversStores() {

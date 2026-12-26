@@ -31,6 +31,11 @@ const lockBarrierEnvVar = "LIBSQ_TEST_LOCK_BARRIER"
 // 用于实机验证提交权取得后停止被拒原文、任务继续完成，以及此时尚无正式业务写的行为。
 const commitRightBarrierEnvVar = "LIBSQ_TEST_COMMIT_RIGHT_BARRIER"
 
+// afterRegisterBarrierEnvVar 提交登记完成后的测试屏障文件（值=屏障文件绝对路径）：文件不存在时
+// 在 `Register` 成功（pending 记录已落库）之后、任何正式文件/业务变更之前轮询等待。用于实机
+// 强杀出「仅登记、无正式改动」的 pending 记录，验证重启恢复先收口该意图再允许人工重试。
+const afterRegisterBarrierEnvVar = "LIBSQ_TEST_AFTER_REGISTER_BARRIER"
+
 // 屏障轮询间隔与长上限（超时仅保护测试退出，不改变提交语义——到点记日志后继续照常提交）
 const (
 	lockBarrierPollInterval = 200 * time.Millisecond
@@ -129,5 +134,22 @@ func waitCommitRightTestBarrier(taskID int64) {
 		return
 	}
 	logger.Log.Warnw("[Download] 提交权测试屏障超时（仅保护测试退出，继续提交）",
+		"path", path, "maxWait", lockBarrierMaxWait.String())
+}
+
+// waitAfterRegisterTestBarrier 登记后的测试屏障入口（仅 LIBSQ_TEST_AFTER_REGISTER_BARRIER 设置
+// 时生效）：调用点位于 Register 成功之后、替换软删/入库意图/落位/业务事务之前。
+func waitAfterRegisterTestBarrier(taskID int64) {
+	path := os.Getenv(afterRegisterBarrierEnvVar)
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path+".reached", []byte(strconv.FormatInt(taskID, 10)), 0600); err != nil {
+		logger.Log.Warnw("登记后屏障观测写入失败", "error", err)
+	}
+	if waitLockBarrierFile(path, lockBarrierPollInterval, lockBarrierMaxWait) {
+		return
+	}
+	logger.Log.Warnw("[Download] 登记后测试屏障超时（仅保护测试退出，继续提交）",
 		"path", path, "maxWait", lockBarrierMaxWait.String())
 }
