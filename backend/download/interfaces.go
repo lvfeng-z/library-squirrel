@@ -8,6 +8,7 @@ import (
 	"database/sql"
 
 	"github.com/library-squirrel/backend/base/model/entity"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/persistentStore"
 	"github.com/library-squirrel/backend/resource"
@@ -42,6 +43,29 @@ type PluginExecFactory interface {
 // WorkInfoSaver 作品完整信息保存接口
 type WorkInfoSaver interface {
 	SaveWorkInfo(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, workResp *sdkdto.WorkResponse) (int64, error)
+}
+
+// WorkInfoTx 作品信息的事务内保存与提交后副作用（由 work.Service 实现，装配层适配注入）。
+// SaveWorkInfoTx 只在调用方业务事务内写入（不开新事务、不发事件/异步同步）；提交后副作用
+// 仅在业务事务成功提交后由调用方调用 AfterWorkInfoCommit。
+type WorkInfoTx interface {
+	SaveWorkInfoTx(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, workResp *sdkdto.WorkResponse) (int64, error)
+	AfterWorkInfoCommit(workTask *entity.WorkTask, workResp *sdkdto.WorkResponse, workID int64)
+}
+
+// CommitRecorder 下载提交记录数据面（由 downloadCommit.Service 实现）：取得提交权后、首次
+// 正式变更前 Register；旧文件移动前 AttachBackupOperations；新文件落位前 AttachIngestIntents；
+// 业务事务内 MarkCommitted（条件失效整体回滚）；执行入口/文件路径的保护判定。
+type CommitRecorder interface {
+	Register(ctx context.Context, p downloadCommit.RegisterParams) (*entity.DownloadCommitJournal, error)
+	AttachBackupOperations(ctx context.Context, taskID int64, executionID string, opIDs []string, protectPaths []string) error
+	AttachIngestIntents(ctx context.Context, taskID int64, executionID string, intentIDs []int64, protectPaths []string) error
+	MarkCommitted(ctx context.Context, p downloadCommit.CommitParams) error
+	CheckExecutionAllowed(ctx context.Context, taskID int64) error
+	CheckPathsAllowed(ctx context.Context, relPaths ...string) error
+	Inspect(ctx context.Context, taskID int64, executionID string) (*entity.DownloadCommitJournal, error)
+	DiscardPendingAfterCompensation(ctx context.Context, taskID int64, executionID string) error
+	CloseCommittedWithoutTerminal(ctx context.Context, taskID int64, executionID string) error
 }
 
 // ResourceSaver 资源保存接口
@@ -195,4 +219,8 @@ type Deps struct {
 	CommitLocks CommitLocks
 	// PendingMutationReader 未收口操作记录查询（阶段4 提交窗重验；nil=跳过该项重验）
 	PendingMutationReader PendingMutationReader
+	// WorkInfoTx 作品信息事务内保存 + 提交后副作用（nil 时退回 WorkInfoSaver，仅限测试桩）
+	WorkInfoTx WorkInfoTx
+	// DownloadCommits 下载提交记录（nil=未装配，仅限测试与独立使用）
+	DownloadCommits CommitRecorder
 }

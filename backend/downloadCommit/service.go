@@ -452,6 +452,69 @@ func (s *Service) getWorkDir() string {
 	return s.workDirGetter()
 }
 
+// Inspect 按任务与执行编号读取当前记录（补偿判定/事务结果未知时复核用；无记录返回
+// ErrRecordNotFound，执行编号不符返回 ErrExecutionMismatch）。
+func (s *Service) Inspect(ctx context.Context, taskID int64, executionID string) (*entity.DownloadCommitJournal, error) {
+	rec, err := s.repo.GetByTaskID(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if rec.ExecutionID != executionID {
+		return nil, fmt.Errorf("%w（任务 %d 记录执行 %s 与调用执行 %s 不符）",
+			ErrExecutionMismatch, taskID, rec.ExecutionID, executionID)
+	}
+	return rec, nil
+}
+
+// DiscardPendingAfterCompensation 本轮业务事务确认未提交、调用方已按登记完成补偿（撤回
+// 入库意图、复原替换文件）后，删除仍处 pending 的本轮记录。不写叶终态：任务终态已由
+// 控制面按实际错误写入。仅 task_id + execution_id + state=pending 命中一行才销记。
+func (s *Service) DiscardPendingAfterCompensation(ctx context.Context, taskID int64, executionID string) error {
+	rec, err := s.requireRecord(ctx, taskID, executionID)
+	if err != nil {
+		return err
+	}
+	if entity.DownloadCommitState(rec.State) != entity.DownloadCommitPending {
+		return fmt.Errorf("%w（任务 %d 状态 %s）", ErrInvalidStateTransition, taskID, rec.State)
+	}
+	res := s.repo.dbFromCtx(ctx).WithContext(ctx).
+		Where("task_id = ? AND execution_id = ? AND state = ?", taskID, executionID, string(entity.DownloadCommitPending)).
+		Delete(&entity.DownloadCommitJournal{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("%w（任务 %d 执行 %s 待提交记录销记未命中）", ErrExecutionMismatch, taskID, executionID)
+	}
+	s.refreshProtection(ctx)
+	return nil
+}
+
+// CloseCommittedWithoutTerminal 纯作品信息提交成功沿用跳过收口（不写叶任务行）时销记本轮
+// 已提交记录：仅 task_id + execution_id + state=committed + target_status=0 命中一行才删除。
+func (s *Service) CloseCommittedWithoutTerminal(ctx context.Context, taskID int64, executionID string) error {
+	rec, err := s.requireRecord(ctx, taskID, executionID)
+	if err != nil {
+		return err
+	}
+	if entity.DownloadCommitState(rec.State) != entity.DownloadCommitCommitted || rec.TargetStatus != 0 {
+		return fmt.Errorf("%w（任务 %d 状态 %s 目标终态 %d 不允许跳过销记）",
+			ErrInvalidStateTransition, taskID, rec.State, rec.TargetStatus)
+	}
+	res := s.repo.dbFromCtx(ctx).WithContext(ctx).
+		Where("task_id = ? AND execution_id = ? AND state = ? AND target_status = 0",
+			taskID, executionID, string(entity.DownloadCommitCommitted)).
+		Delete(&entity.DownloadCommitJournal{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("%w（任务 %d 执行 %s 提交记录销记未命中）", ErrExecutionMismatch, taskID, executionID)
+	}
+	s.refreshProtection(ctx)
+	return nil
+}
+
 // refreshProtection 重新加载保护范围快照（失败时快照转全局保护，宁停勿写）
 func (s *Service) refreshProtection(ctx context.Context) {
 	if _, err := s.LoadProtection(ctx); err != nil {

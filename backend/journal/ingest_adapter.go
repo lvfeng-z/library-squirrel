@@ -100,6 +100,36 @@ func (d *SaveWorkInfoIngestDecorator) SaveWorkInfo(ctx context.Context, task *en
 	return workID, nil
 }
 
+// WorkInfoTxSaver 作品信息的事务内保存 + 提交后异步副作用（work.Service 实现）。
+type WorkInfoTxSaver interface {
+	SaveWorkInfoInTx(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, workResp *sdkdto.WorkResponse) (int64, error)
+	AfterSaveWorkInfoCommitted(workTask *entity.WorkTask, workResp *sdkdto.WorkResponse)
+}
+
+// SaveWorkInfoTxCommitter 下载提交期作品信息保存：事务内透传 work.Service 的保存（不发
+// 事件/异步同步）；业务事务成功提交后由调用方触发 AfterWorkInfoCommit，先跑提交后异步
+// 同步，再按实际作品 ID 落入库事件（提交后发布）。
+type SaveWorkInfoTxCommitter struct {
+	inner    WorkInfoTxSaver
+	recorder *WorkIngestRecorder
+}
+
+// NewSaveWorkInfoTxCommitter 创建提交期作品信息保存适配器
+func NewSaveWorkInfoTxCommitter(inner WorkInfoTxSaver, recorder *WorkIngestRecorder) *SaveWorkInfoTxCommitter {
+	return &SaveWorkInfoTxCommitter{inner: inner, recorder: recorder}
+}
+
+// SaveWorkInfoTx 调用方事务内保存作品信息（只写事务内部分）。
+func (d *SaveWorkInfoTxCommitter) SaveWorkInfoTx(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, workResp *sdkdto.WorkResponse) (int64, error) {
+	return d.inner.SaveWorkInfoInTx(ctx, task, workTask, workResp)
+}
+
+// AfterWorkInfoCommit 提交成功后才调用：异步同步 + 入库事件落账（按实际作品 ID）。
+func (d *SaveWorkInfoTxCommitter) AfterWorkInfoCommit(workTask *entity.WorkTask, workResp *sdkdto.WorkResponse, workID int64) {
+	d.inner.AfterSaveWorkInfoCommitted(workTask, workResp)
+	d.recorder.RecordWorkIngest(workID, workTitleFromResponse(workResp), IngestSourcePluginDownload)
+}
+
 // workTitleFromResponse 作品标题：WorkResponse.Work.SiteWorkName（*string 逐级判空，缺省空串）
 func workTitleFromResponse(workResp *sdkdto.WorkResponse) string {
 	if workResp == nil || workResp.Work == nil || workResp.Work.SiteWorkName == nil {

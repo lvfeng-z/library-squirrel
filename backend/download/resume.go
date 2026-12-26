@@ -66,22 +66,11 @@ func (sess *execSession) resumeFromPersistedState() comboResult {
 		return sess.runSectionCombo()
 	}
 
-	// 2. 定位任务所属作品（暂存模式暂停任务无 pending/资源行，按领域复合键回填 workId；
-	// 供提交点 find-or-create 与命名元数据加载）。作品已删除等定位失败降级完整重新执行
-	if sess.deps.WorkLocator == nil || !sess.workTask.SiteID.Valid || !sess.workTask.SiteWorkID.Valid || sess.workTask.SiteWorkID.String == "" {
-		logger.Log.Warnf("[Download] 任务 %d 缺少站点复合键，降级为完整重新执行", sess.taskId)
-		return sess.runSectionCombo()
+	// 2. 重验目标身份与替换授权（不因作品存在就当作替换，不因作品不存在就把已删除的
+	// 替换目标自动改成新建；确认记忆跨重启缺失时经既有确认机制重新确认）
+	if result, done := sess.resolveResumeTarget(); done {
+		return result
 	}
-	work, err := sess.deps.WorkLocator.GetBySiteAndSiteWorkID(sess.runCtx(), sess.workTask.SiteID.Int64, sess.workTask.SiteWorkID.String)
-	if err != nil || work == nil {
-		logger.Log.Warnf("[Download] 任务 %d 定位所属作品失败(site=%d siteWorkId=%s): %v，降级为完整重新执行",
-			sess.taskId, sess.workTask.SiteID.Int64, sess.workTask.SiteWorkID.String, err)
-		return sess.runSectionCombo()
-	}
-	sess.workId = work.GetID()
-	// 已有作品上的资源重执行即替换：暂停期间软删尚未发生（软删在提交窗口），恢复会话的
-	// 提交点须补位软删——旧 store 让位与回滚登记与全新执行同构
-	sess.isReplace = true
 
 	// 3. 调用插件 Resume：全部暂存轨按当前已落盘偏移下发（含已写满轨——多轨并发下小轨先
 	// 写满、等待其余轨道写满一起提交是常态），身份化 role+store_seq。单轨完成状态的确认是
@@ -188,10 +177,11 @@ func (sess *execSession) resumeFromPersistedState() comboResult {
 	}
 
 	sess.streams = streams
+	sess.writeTargetAnchor()
 	switch sess.downloadLoop() {
 	case loopDone:
 		if sess.allStreamsCompleted() {
-			return sess.commitAndFinish()
+			return sess.finishDownloadedTracks()
 		}
 		return comboFinished
 	default:

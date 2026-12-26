@@ -17,6 +17,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/base/probe"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/persistentStore"
 	"github.com/library-squirrel/backend/resource"
@@ -49,7 +50,24 @@ func (sess *execSession) softDeleteReplacedStores() error {
 	var victims []resource.StoreRef
 	var err error
 	if sess.commitFileGuard != nil {
-		victims, err = sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRolesLocked(context.Background(), sess.workId, roles, sess.commitVictimPaths)
+		deleted := false
+		// 下载提交记录要求在旧文件移动前持久关联本轮替换备份操作：支持预分配标识的
+		// 替换链在软删前经回调交出操作标识与受害者路径（旧文件仍未移动）。
+		if sess.commitRegistered && sess.deps.DownloadCommits != nil {
+			if withOps, ok := sess.deps.ReplaceStoreOps.(interface {
+				SoftDeleteWorkStoreRolesLockedWithOps(ctx context.Context, workId int64, roles []string, lockedRelPaths []string, beforeMove func(opIDs []string, victimPaths []string) error) ([]resource.StoreRef, error)
+			}); ok {
+				victims, err = withOps.SoftDeleteWorkStoreRolesLockedWithOps(context.Background(), sess.workId, roles, sess.commitVictimPaths,
+					func(opIDs []string, victimPaths []string) error {
+						return sess.deps.DownloadCommits.AttachBackupOperations(context.Background(),
+							sess.taskId, sess.handle.ExecutionID(), opIDs, victimPaths)
+					})
+				deleted = true
+			}
+		}
+		if !deleted {
+			victims, err = sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRolesLocked(context.Background(), sess.workId, roles, sess.commitVictimPaths)
+		}
 	} else {
 		victims, err = sess.deps.ReplaceStoreOps.SoftDeleteWorkStoreRoles(context.Background(), sess.workId, roles)
 	}
@@ -85,6 +103,18 @@ func (sess *execSession) openStagingTracks(specs []*sdkdto.StoreSpec, baseRelPat
 		}
 		stagingName := sess.deps.StagingPaths.StagingFileName(spec.Role, seq, normalizeExt(spec.Format))
 		stagingAbs := filepath.Join(stagingDir, stagingName)
+		// 打开写入器前核对下载提交保护：本任务受保护或目标/暂存路径落在未收口记录范围时
+		// 拒绝写入（保护范围无法确定同样拒绝）。
+		if sess.deps.DownloadCommits != nil {
+			if perr := sess.deps.DownloadCommits.CheckExecutionAllowed(sess.runCtx(), sess.taskId); perr != nil {
+				return nil, fmt.Errorf("暂存写入被下载提交保护阻止: %w", perr)
+			}
+			if stagingRel, serr := stagingRelPath(workDir, stagingAbs); serr == nil {
+				if perr := sess.deps.DownloadCommits.CheckPathsAllowed(sess.runCtx(), stagingRel, relPath); perr != nil {
+					return nil, fmt.Errorf("暂存写入被下载提交保护阻止(%s): %w", relPath, perr)
+				}
+			}
+		}
 		expected := ""
 		if spec.ExpectedSha256 != nil {
 			expected = *spec.ExpectedSha256
@@ -166,16 +196,31 @@ func (sess *execSession) startDownload(specs []*sdkdto.StoreSpec) comboResult {
 	}
 
 	sess.streams = streams
+	sess.writeTargetAnchor()
 	switch sess.downloadLoop() {
 	case loopDone:
 		// 失败终态已在循环内上报；成功转提交点（提交点内部完成收口）
 		if sess.allStreamsCompleted() {
-			return sess.commitAndFinish()
+			return sess.finishDownloadedTracks()
 		}
 		return comboFinished
 	default:
 		return comboInterrupted
 	}
+}
+
+// finishDownloadedTracks 全部轨道写满并关流后的公共提交前入口（新下载与续传共用）：
+// 需要作品信息的交给 CreateWorkInfo（元数据只留在会话内存），随后进入提交窗。
+func (sess *execSession) finishDownloadedTracks() comboResult {
+	if sess.mode.hasWorkInfo() {
+		if err := sess.fetchWorkInfo(); err != nil {
+			if sess.runAborted() {
+				return comboInterrupted
+			}
+			return sess.comboFail(err.Error())
+		}
+	}
+	return sess.commitAndFinish()
 }
 
 // allStreamsCompleted 全部流写满收尾（提交点的前置判定；失败路径的流为 failed 态）
@@ -201,7 +246,7 @@ func (sess *execSession) commitAndFinish() comboResult {
 	defer sess.exitCommitWindow()
 	if err := sess.commitStaged(); err != nil {
 		logger.Log.Errorf("[Download] 任务 %d 提交资源失败: %v", sess.taskId, err)
-		return sess.comboFail(fmt.Sprintf("提交资源失败: %v", err))
+		return sess.failCommitAndDiscard(fmt.Sprintf("提交资源失败: %v", err))
 	}
 	// 阶段6 终验专用确定性故障注入（kp3 语义：业务事务〔含 CommitIngest 建行删登记〕已提交
 	// 成功、任务收尾/终态发布〔完整度重算+Finish〕之前崩溃）。仅 LIBSQ_TEST_FAULT 设置时生效，
@@ -209,6 +254,24 @@ func (sess *execSession) commitAndFinish() comboResult {
 	crashPointAfterCommit()
 	sess.markResourceComplete(sess.runCtx(), sess.currentResourceId)
 	sess.handle.Finish()
+	return comboFinished
+}
+
+// failCommitAndDiscard 提交权已取得后的失败收口：按实际错误报终态（暂停/停止的取消不再
+// 命中中断分支），并在补偿完成后销记仍 pending 的本轮提交记录。记录若已提交（事务结果
+// 实际成功）不会在此出现——commitStaged 已按记录复核为成功。
+func (sess *execSession) failCommitAndDiscard(errMsg string) comboResult {
+	sess.closeStreamWriters()
+	if sess.mode.storeScope.coversStores() {
+		sess.failTerminal(errMsg)
+	} else {
+		sess.handle.Skip(errMsg)
+	}
+	if sess.commitRegistered && sess.deps.DownloadCommits != nil {
+		if derr := sess.deps.DownloadCommits.DiscardPendingAfterCompensation(context.Background(), sess.taskId, sess.handle.ExecutionID()); derr != nil {
+			logger.Log.Warnf("[Download] 任务 %d 失败后销记待提交记录失败（记录保留待恢复）: %v", sess.taskId, derr)
+		}
+	}
 	return comboFinished
 }
 
@@ -222,6 +285,11 @@ func (sess *execSession) commitAndFinish() comboResult {
 func (sess *execSession) enterCommitWindow() bool {
 	if sess.deps.CommitLocks == nil {
 		// 未装配提交窗保护（测试/独立使用退化）：按原链路提交，生产装配必须注入
+		if !sess.claimCommitRight() {
+			sess.abandonForStop()
+			sess.windowExit = comboInterrupted
+			return false
+		}
 		return true
 	}
 	workKey := sess.commitWorkKey()
@@ -265,6 +333,14 @@ func (sess *execSession) enterCommitWindow() bool {
 			// 「已登记等锁+已释放执行槽位」（提交等待语义）供驱动发送暂停并取证；未设置
 			// 环境变量时本行零行为差异
 			waitLockBarrierForCommitWindowTest(sess.taskId)
+			// 首次正式变更前原子判定停止权与提交权：停止先取得执行权则撤销等待、清理
+			// 本轮暂存，不写正式作品；提交权取得后到达的停止不生效。
+			if !sess.claimCommitRight() {
+				sess.exitCommitWindow()
+				sess.abandonForStop()
+				sess.windowExit = comboInterrupted
+				return false
+			}
 			return true
 		}
 		// 新增未授权冲突：释放锁（图点 ✚2 前置）并经既有确认机制展示当前新增冲突——
@@ -310,6 +386,31 @@ func (sess *execSession) exitCommitWindow() {
 	if sess.commitWorkGuard != nil {
 		sess.commitWorkGuard.Release()
 		sess.commitWorkGuard = nil
+	}
+}
+
+// claimCommitRight 在首次正式变更前取得提交权（与停止请求同一原子状态竞争）。句柄未实现
+// 提交权能力（测试桩）时视为允许提交。
+func (sess *execSession) claimCommitRight() bool {
+	if gate, ok := sess.handle.(taskManager.CommitGateHandle); ok {
+		if !gate.TryAcquireCommitRight() {
+			return false
+		}
+	}
+	sess.commitRightHeld = true
+	return true
+}
+
+// abandonForStop 停止先取得执行权：本轮尚未写任何正式结果，清理本任务暂存后按中断交
+// 控制面（停止终态由控制面收口）。清理失败仅留日志——暂存不是正式业务数据。
+func (sess *execSession) abandonForStop() {
+	workDir := sess.deps.WorkDirProvider.GetWorkDir()
+	if workDir == "" {
+		return
+	}
+	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
+	if err := os.RemoveAll(stagingDir); err != nil {
+		logger.Log.Warnf("[Download] 任务 %d 停止先取得执行权后清理暂存失败: dir=%s err=%v", sess.taskId, stagingDir, err)
 	}
 }
 
@@ -444,37 +545,37 @@ func (sess *execSession) skipAfterWindowConfirm() {
 	sess.handle.Skip("")
 }
 
-// commitStaged 提交点序列：替换软删（首步，腾空落位目标并登记回滚清单）→ 登记入库意图
-// （每文件一行独立事务立即提交，撤回处置按轨声明）→ 落位（暂存同卷 rename 进最终路径，
-// store/ 白名单内文件操作，操作抑制由落位内置登记——rename→建行窗口内 fsmonitor 收 Create
-// 事件不落入外部变更误裁决）→ 业务事务内建 persistent_store 行 + 删登记行（同事务）+
-// resource_store 挂载 + Resource Save（find-or-create）→ 暂存目录回收。替换场景 rename 目标
-// 已无活文件——软删分流保证（已完成行移入 backup、未完成行废弃）；非替换场景同键活行不存在
-// ——查重确认环保证。
-// 失败补偿=按声明撤回（可续传轨退回暂存保住已下载字节、一次性轨删文件；建行段由事务原子性
-// 兜底）+ 软删受害者复活经 Fail 上报由 setFailed 单点同步触发，同步完成不跨会话；撤回失败的
-// 登记行保留，由启动恢复收口。序列不随执行 ctx 中断——暂停/停止落进窗口时序列走完，
-// 不留半提交态
+// commitStaged 提交期序列（提交权已取得）：登记本轮待提交记录 → 替换软删（旧文件移动前持久
+// 关联备份操作）→ 登记入库意图并关联（新文件落位前）→ 落位 → 单业务事务（作品信息保存/
+// 资源/挂载 + 仅用本次解析 ID + 条件提交标记）→ 事务提交后副作用（入库事件/异步同步）→
+// 暂存回收。纯作品信息走独立短事务。失败按声明撤回并销记本轮待提交记录。
 func (sess *execSession) commitStaged() error {
-	if sess.deps.StoreIngestor == nil {
+	if sess.mode.storeScope.coversStores() && sess.deps.StoreIngestor == nil {
 		return fmt.Errorf("提交点入库事务能力未注入")
 	}
 	workDir := sess.deps.WorkDirProvider.GetWorkDir()
+	execID := sess.handle.ExecutionID()
 
-	// 替换场景首步：软删所选板块对应的旧 store（下载窗口零 DB 副作用的坍缩落点——
-	// 软删延后至此，全部暂存写满、提交开始才触碰旧 store）。受害者文件互斥已在窗口
-	// 入口整体取得（阶段5 连续覆盖），软删经持锁原语衔接不再重复取锁
-	if sess.isReplace && sess.mode.storeScope.coversStores() {
+	// 取得提交权后、首次正式变更前登记本轮待提交记录（短事务立即提交）。登记失败不得继续。
+	if sess.deps.DownloadCommits != nil {
+		if err := sess.registerCommitRecord(workDir); err != nil {
+			return err
+		}
+	}
+
+	// 纯作品信息：独立短事务（保存作品 + 条件提交标记同事务），无文件/资源/挂载变更。
+	if !sess.mode.storeScope.coversStores() {
+		return sess.commitWorkInfoTxOnly()
+	}
+
+	// 替换场景首步：软删所选板块旧 store（旧文件移动前已持久关联替换备份操作）
+	if sess.isReplace {
 		if err := sess.softDeleteReplacedStores(); err != nil {
 			return err
 		}
 	}
 
-	// 登记入库意图：崩溃后据此收口（文件已落位而行未建时按声明退回/丢弃）
-	// 跨作品同路径占用识别（计划 §4.2）：替换场景受害者已软删、新建场景确认环保证同键
-	// 无活行——此刻目标路径上任何活行都不属于本操作（相同路径不同作品的真实占用），
-	// 按越权覆盖拒绝（持久层同路径活行复用会把他方行改写并越权挂载），保留现场交既有
-	// 冲突处理。文件互斥在持（窗内检查无 TOCTOU）
+	// 登记入库意图前的同路径占用核查（跨作品同路径越权拒绝）
 	for _, s := range sess.streams {
 		holder, herr := sess.deps.StoreIngestor.GetByFilePath(context.Background(), s.finalRel)
 		if herr != nil {
@@ -502,15 +603,38 @@ func (sess *execSession) commitStaged() error {
 		return fmt.Errorf("登记入库意图失败: %w", err)
 	}
 
+	// 新文件落位前关联全部入库意图（与提交记录同落库，崩溃后据此撤回）
+	if sess.commitRegistered {
+		if aerr := sess.deps.DownloadCommits.AttachIngestIntents(context.Background(), sess.taskId, execID, intentIds, sess.ingestProtectPaths(workDir)); aerr != nil {
+			return sess.abortIngested(intentIds, fmt.Errorf("关联入库意图失败: %w", aerr))
+		}
+	}
+
 	// 落位：暂存（staging/，白名单外零登记）→ 最终路径（store/ 白名单内）
 	if err := sess.deps.StoreIngestor.PlaceIngest(context.Background(), intentIds); err != nil {
 		return sess.abortIngested(intentIds, fmt.Errorf("暂存落位失败: %w", err))
 	}
 
-	// 业务事务：建行 + 删登记行 + 挂载 + Resource Save（事务内 repository 方法经 dbFromCtx
-	// 走事务连接，见 database 规则）
+	// 业务事务：作品信息（混合）+ 建行删登记 + 资源 + 挂载 + 条件提交标记同事务
 	var resourceId int64
-	txErr := sess.deps.Transactor.ExecInTransaction(context.Background(), func(txCtx context.Context) error {
+	var actualWorkID int64
+	var savedWorkID int64
+	txErr := sess.inTransaction(func(txCtx context.Context) error {
+		workIDForResource := sess.workId
+		if sess.mode.hasWorkInfo() {
+			id, werr := sess.saveWorkInfoInTx(txCtx)
+			if werr != nil {
+				return werr
+			}
+			if sess.isReplace && sess.workId > 0 && id != sess.workId {
+				return fmt.Errorf("作品身份变化：本次解析作品 %d 与保存结果 %d 不一致，拒绝覆盖", sess.workId, id)
+			}
+			savedWorkID = id
+			actualWorkID = id
+			workIDForResource = id
+		} else {
+			actualWorkID = sess.workId
+		}
 		mounts := make([]pendingMount, 0, len(sess.streams))
 		for i, s := range sess.streams {
 			expectedSha := sql.NullString{}
@@ -527,20 +651,42 @@ func (sess *execSession) commitStaged() error {
 			}
 			mounts = append(mounts, pendingMount{role: s.role, generation: s.generation, storeId: storeId})
 		}
-
-		// 保存 Resource(替换场景更新 / 新建场景创建) + 挂 resource_store
-		rid, resourceErr := sess.saveResource(txCtx, sess.workId, mounts)
+		rid, resourceErr := sess.saveResource(txCtx, workIDForResource, mounts)
 		if resourceErr != nil {
 			return resourceErr
 		}
 		resourceId = rid
+		if sess.commitRegistered {
+			if merr := sess.deps.DownloadCommits.MarkCommitted(txCtx, downloadCommit.CommitParams{
+				TaskID: sess.taskId, ExecutionID: execID, ActualWorkID: actualWorkID,
+				ResourceID: &resourceId, TargetStatus: int(taskManager.TaskStateFinished),
+			}); merr != nil {
+				return fmt.Errorf("写入提交标记失败: %w", merr)
+			}
+		}
 		return nil
 	})
+	if txErr != nil {
+		// 事务结果未知时先按编号复核持久状态：已提交则按记录继续成功收口，不得撤回文件。
+		if rec, committed := sess.recheckCommittedAfterTxError(execID); committed {
+			actualWorkID = rec.ActualWorkID
+			resourceId = rec.ResourceID.Int64
+			savedWorkID = actualWorkID
+			txErr = nil
+		}
+	}
 	if txErr != nil {
 		// 建行段由事务原子性兜底（行全回滚，登记行删除一并撤销）；文件段按声明撤回
 		return sess.abortIngested(intentIds, txErr)
 	}
+	if savedWorkID > 0 {
+		sess.workId = savedWorkID
+	}
 	sess.currentResourceId = resourceId
+	// 事务成功后才发入库事件/异步同步（提交后副作用）
+	if sess.mode.hasWorkInfo() && sess.deps.WorkInfoTx != nil && sess.workResp != nil {
+		sess.deps.WorkInfoTx.AfterWorkInfoCommit(sess.workTask, sess.workResp, actualWorkID)
+	}
 
 	// 暂存目录收尾：全部轨道已落位消费，目录（含未被认领的残留文件）一并回收
 	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
@@ -548,6 +694,172 @@ func (sess *execSession) commitStaged() error {
 		logger.Log.Warnf("[Download] 任务 %d 清理暂存目录失败: %v", sess.taskId, err)
 	}
 	return nil
+}
+
+// registerCommitRecord 登记本轮待提交记录（短事务）：执行编号来自任务控制面本轮编号，
+// 站点作品复合键缺失/解析失败时拒绝登记（不得绕过发布互斥）。保护范围含最终路径、
+// 暂存路径与预读的受害者路径。
+func (sess *execSession) registerCommitRecord(workDir string) error {
+	if sess.deps.DownloadCommits == nil {
+		return nil
+	}
+	siteKey, err := sess.resolveSiteKeyStrict()
+	if err != nil {
+		return fmt.Errorf("登记下载提交记录失败: %w", err)
+	}
+	if !sess.workTask.SiteWorkID.Valid || sess.workTask.SiteWorkID.String == "" {
+		return fmt.Errorf("登记下载提交记录失败: 站点侧作品身份缺失")
+	}
+	targetWorkID := int64(0)
+	if sess.isReplace && sess.workId > 0 {
+		targetWorkID = sess.workId
+	}
+	paths := make([]string, 0, len(sess.streams)*2+len(sess.commitVictimPaths))
+	paths = append(paths, sess.ingestProtectPaths(workDir)...)
+	paths = append(paths, sess.commitVictimPaths...)
+	if _, err := sess.deps.DownloadCommits.Register(sess.runCtx(), downloadCommit.RegisterParams{
+		ExecutionID:  sess.handle.ExecutionID(),
+		TaskID:       sess.taskId,
+		SiteKey:      siteKey,
+		SiteWorkID:   sess.workTask.SiteWorkID.String,
+		Mode:         sess.commitMode(),
+		TargetWorkID: targetWorkID,
+		ProtectPaths: paths,
+	}); err != nil {
+		return fmt.Errorf("登记下载提交记录失败: %w", err)
+	}
+	sess.commitRegistered = true
+	return nil
+}
+
+// commitMode 本轮提交模式
+func (sess *execSession) commitMode() entity.DownloadCommitMode {
+	switch {
+	case sess.mode.hasWorkInfo() && sess.mode.storeScope.coversStores():
+		return entity.DownloadCommitModeMixed
+	case sess.mode.hasWorkInfo():
+		return entity.DownloadCommitModeWorkInfoOnly
+	default:
+		return entity.DownloadCommitModeResourceOnly
+	}
+}
+
+// ingestProtectPaths 本轮文件保护范围（最终路径 + 暂存路径，relPath 域正斜杠）
+func (sess *execSession) ingestProtectPaths(workDir string) []string {
+	paths := make([]string, 0, len(sess.streams)*2)
+	for _, s := range sess.streams {
+		if s.finalRel != "" {
+			paths = append(paths, s.finalRel)
+		}
+		if rel, err := stagingRelPath(workDir, s.stagingAbs); err == nil {
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
+// saveWorkInfoInTx 保存本次解析得到的作品信息（调用方事务内）。生产经 WorkInfoTx 只做
+// 事务内写入（不发事件/异步同步）；测试桩退化到 WorkInfoSaver。
+func (sess *execSession) saveWorkInfoInTx(ctx context.Context) (int64, error) {
+	if sess.workResp == nil {
+		return 0, fmt.Errorf("缺少本次解析的作品信息")
+	}
+	if sess.deps.WorkInfoTx != nil {
+		id, err := sess.deps.WorkInfoTx.SaveWorkInfoTx(ctx, sess.task, sess.workTask, sess.workResp)
+		if err != nil {
+			return 0, fmt.Errorf("保存作品信息失败: %w", err)
+		}
+		return id, nil
+	}
+	if sess.deps.WorkInfoSaver == nil {
+		return 0, fmt.Errorf("作品信息保存能力未注入")
+	}
+	id, err := sess.deps.WorkInfoSaver.SaveWorkInfo(ctx, sess.task, sess.workTask, sess.workResp)
+	if err != nil {
+		return 0, fmt.Errorf("保存作品信息失败: %w", err)
+	}
+	return id, nil
+}
+
+// inTransaction 调用业务事务；测试桩未注入事务执行器时直接执行（无事务退化）。
+func (sess *execSession) inTransaction(fn func(ctx context.Context) error) error {
+	if sess.deps.Transactor == nil {
+		return fn(context.Background())
+	}
+	return sess.deps.Transactor.ExecInTransaction(context.Background(), fn)
+}
+
+// commitWorkInfoTxOnly 纯作品信息独立短事务：保存作品 + 条件提交标记（目标终态 0=沿用
+// Skip 收口不写任务行）同事务，成功后才发布提交后副作用。
+func (sess *execSession) commitWorkInfoTxOnly() error {
+	execID := sess.handle.ExecutionID()
+	var savedID int64
+	txErr := sess.inTransaction(func(txCtx context.Context) error {
+		id, err := sess.saveWorkInfoInTx(txCtx)
+		if err != nil {
+			return err
+		}
+		savedID = id
+		if sess.commitRegistered {
+			if merr := sess.deps.DownloadCommits.MarkCommitted(txCtx, downloadCommit.CommitParams{
+				TaskID: sess.taskId, ExecutionID: execID, ActualWorkID: savedID, TargetStatus: 0,
+			}); merr != nil {
+				return fmt.Errorf("写入提交标记失败: %w", merr)
+			}
+		}
+		return nil
+	})
+	if txErr != nil {
+		if rec, committed := sess.recheckCommittedAfterTxError(execID); committed {
+			savedID = rec.ActualWorkID
+			txErr = nil
+		}
+	}
+	if txErr != nil {
+		return txErr
+	}
+	sess.workId = savedID
+	if sess.deps.WorkInfoTx != nil && sess.workResp != nil {
+		sess.deps.WorkInfoTx.AfterWorkInfoCommit(sess.workTask, sess.workResp, savedID)
+	}
+	return nil
+}
+
+// recheckCommittedAfterTxError 事务返回错误后按 task + execution 复核持久状态（新查询）；
+// 确认已提交时返回记录。
+func (sess *execSession) recheckCommittedAfterTxError(execID string) (*entity.DownloadCommitJournal, bool) {
+	if !sess.commitRegistered || sess.deps.DownloadCommits == nil {
+		return nil, false
+	}
+	rec, err := sess.deps.DownloadCommits.Inspect(context.Background(), sess.taskId, execID)
+	if err != nil {
+		logger.Log.Warnf("[Download] 任务 %d 提交事务结果复核失败（保留记录待恢复）: %v", sess.taskId, err)
+		return nil, false
+	}
+	if entity.DownloadCommitState(rec.State) == entity.DownloadCommitCommitted {
+		return rec, true
+	}
+	return nil, false
+}
+
+// commitInfoOnly 纯作品信息提交：进入提交窗（作品锁/提交权判定）后走独立短事务，成功后
+// 沿用原 Skip 空说明收口并销记已提交记录（目标终态 0 不写任务行）。
+func (sess *execSession) commitInfoOnly() comboResult {
+	if !sess.enterCommitWindow() {
+		return sess.windowExit
+	}
+	defer sess.exitCommitWindow()
+	if err := sess.commitStaged(); err != nil {
+		logger.Log.Errorf("[Download] 任务 %d 提交作品信息失败: %v", sess.taskId, err)
+		return sess.failCommitAndDiscard(fmt.Sprintf("提交作品信息失败: %v", err))
+	}
+	sess.handle.Skip("")
+	if sess.commitRegistered && sess.deps.DownloadCommits != nil {
+		if cerr := sess.deps.DownloadCommits.CloseCommittedWithoutTerminal(context.Background(), sess.taskId, sess.handle.ExecutionID()); cerr != nil {
+			logger.Log.Warnf("[Download] 任务 %d 纯信息提交记录销记失败（保留待启动恢复）: %v", sess.taskId, cerr)
+		}
+	}
+	return comboFinished
 }
 
 // ingestAbortAction 撤回处置声明（唯一判据=该轨的可续传标记，插件声明、derived 恒不可续传）：

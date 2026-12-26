@@ -49,6 +49,7 @@ persistent_store 行的创建只走四调用序列（非事务写入 API 不存�
 
 设计全貌见 `../library-squirrel-docs/plan/persistent-store异常治理机制方案.md`。
 
+- **预分配备份操作标识（阶段3）**：`DeleteWithBackupSourceLockedPreallocated(ctx, id, lockedRelPath, opID)` 同 `DeleteWithBackupSourceLocked`，但复用调用方预分配的备份操作标识（下载提交记录在旧文件移动前 `AttachBackupOperations` 持久关联该标识）；空 opID 按原语义新生成。
 ## 依赖关系
 
 - 依赖：workDir 提供者（根目录）、`base/winfs`（落位/退回 rename 的瞬态重试与 errno 分类）、`resourceMutation`（同源互斥 `FileLockKey` 与业务操作恢复记录的阶段枚举——装配注入）

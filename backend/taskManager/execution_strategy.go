@@ -65,6 +65,25 @@ type TerminalRollback struct {
 // 交控制面接管（槽位保持释放、等待资格已撤销），不作为失败收口
 var ErrCommitWaitCanceled = errors.New("提交互斥等待被取消")
 
+// ErrStopInCommitPhase 停止请求到达时执行面已取得提交权：停止不生效，任务继续提交。
+// 经停止请求既有错误返回通道回报（单项停止/单父任务全部活动叶均如此时原文返回）
+var ErrStopInCommitPhase = errors.New("任务已进入提交阶段，停止未生效")
+
+// 提交权判定状态（ManagedTask.commitGate）：open 可由停止或提交权任一方取得；停止先取得
+// 则执行面不得再进入正式变更；执行面先取得则随后到达的停止请求不生效。
+const (
+	commitGateOpen int32 = iota
+	commitGateStopped
+	commitGateCommitted
+)
+
+// CommitGateHandle 可选句柄能力：执行面在提交窗内重验通过并取得所需锁后、首次正式变更前
+// 调用 TryAcquireCommitRight 与到达的停止请求原子竞争。返回 false 表示停止先取得执行权，
+// 执行面须撤销等待、清理本轮暂存，不写正式结果。未实现该能力的句柄（测试桩）视为允许提交。
+type CommitGateHandle interface {
+	TryAcquireCommitRight() bool
+}
+
 // ReplaceConfirmMemo 覆盖确认决策记忆（阶段4 §4.2 授权记忆）：用户对某冲突作品集作出的
 // 整体答复及其明确授权的作品身份+冲突板块集合（既有作品 ID 集合比较扩板块维度）。
 // 跨暂停/恢复保留（同一任务执行轮内不重复弹窗）；每轮替换答复对当轮集合取并集（只增不减
@@ -503,6 +522,14 @@ func (h *strategyHandle) ResumeRequested() bool { return h.resumeRequested }
 
 // ExecutionID 本轮执行编号（见 StrategyHandle.ExecutionID）
 func (h *strategyHandle) ExecutionID() string { return h.m.executionID }
+
+// TryAcquireCommitRight 执行面在提交窗内首次正式变更前取得提交权（与停止请求同一原子
+// 状态竞争）。false=停止已先行取得执行权，执行面不得继续提交。
+func (h *strategyHandle) TryAcquireCommitRight() bool {
+	return h.m.commitGate.CompareAndSwap(commitGateOpen, commitGateCommitted)
+}
+
+var _ CommitGateHandle = (*strategyHandle)(nil)
 
 // ==== 提交窗互斥协调（阶段4 决策6/计划 §3.3）====
 

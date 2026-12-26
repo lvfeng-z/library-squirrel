@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/library-squirrel/backend/base/logger"
@@ -102,7 +103,56 @@ func (s *PluginDownloadStrategy) Execute(handle taskManager.StrategyHandle) {
 		sess.resumeFromPersistedState()
 		return
 	}
+	if !sess.prepareFreshExecution() {
+		return
+	}
 	sess.runSectionCombo()
+}
+
+// removeStagingDir 暂存清理入口（测试替换注入清理失败；生产为 os.RemoveAll）
+var removeStagingDir = os.RemoveAll
+
+// prepareFreshExecution 全新执行（含失败重试与重启后重试）前核对：执行入口保护判定 →
+// 清空本任务上一轮暂存并复查（清理失败阻止写入）→ 再核保护。暂停恢复不走此处。
+func (sess *execSession) prepareFreshExecution() bool {
+	if sess.deps.DownloadCommits != nil {
+		if err := sess.deps.DownloadCommits.CheckExecutionAllowed(sess.runCtx(), sess.taskId); err != nil {
+			sess.freshExecutionFail(fmt.Sprintf("任务受下载提交保护或保护范围不确定，已阻止执行: %v", err))
+			return false
+		}
+	}
+	workDir := sess.deps.WorkDirProvider.GetWorkDir()
+	if workDir == "" {
+		return true // 工作目录未配置由板块组合入口按原语义收口
+	}
+	stagingDir := sess.deps.StagingPaths.StagingPath(workDir, sess.taskId)
+	if err := removeStagingDir(stagingDir); err != nil {
+		sess.freshExecutionFail(fmt.Sprintf("清理任务上一轮暂存失败，已阻止本轮写入: %v", err))
+		return false
+	}
+	if _, statErr := os.Stat(stagingDir); !os.IsNotExist(statErr) {
+		sess.freshExecutionFail("清理任务上一轮暂存失败（暂存目录仍存在），已阻止本轮写入")
+		return false
+	}
+	if sess.deps.DownloadCommits != nil {
+		if err := sess.deps.DownloadCommits.CheckExecutionAllowed(sess.runCtx(), sess.taskId); err != nil {
+			sess.freshExecutionFail(fmt.Sprintf("清理后复查下载提交保护失败，已阻止执行: %v", err))
+			return false
+		}
+		if rel, rerr := stagingRelPath(workDir, stagingDir); rerr == nil {
+			if perr := sess.deps.DownloadCommits.CheckPathsAllowed(sess.runCtx(), rel); perr != nil {
+				sess.freshExecutionFail(fmt.Sprintf("暂存路径受下载提交保护，已阻止写入: %v", perr))
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// freshExecutionFail 全新执行前核对失败收口（不写正式结果）。
+func (sess *execSession) freshExecutionFail(msg string) {
+	logger.Log.Errorf("[Download] 任务 %d %s", sess.taskId, msg)
+	sess.comboFail(msg)
 }
 
 // NotifyInterrupt 暂停/停止命令处理时的插件 RPC 转发：自查任务核心行与作品任务领域行组装

@@ -247,6 +247,10 @@ type ManagedTask struct {
 	// 执行轮在途标志：进入执行主体前置位、本轮收尾（槽位释放与清理完成）后复位——
 	// 优雅关闭的驻留态收敛判定据此等待真实执行退出（不靠固定 sleep 代替完成证明）
 	executing atomic.Bool
+	// commitGate 提交权判定状态（每条运行命令复位）：0=open 可停止；1=停止先取得执行权；
+	// 2=执行面在提交窗内首次正式变更前取得提交权。停止与提交权以同一个原子 CAS 竞争，
+	// 取得提交权后到达的停止请求不再中断提交（经停止应答通道回报）。
+	commitGate atomic.Int32
 
 	// 回调函数
 	onStateChange func(taskId int64, oldState, newState TaskState, errMsg string)
@@ -706,6 +710,7 @@ func (m *ManagedTask) handleRunCmd(cmd taskCmd) {
 // 通道会使执行面误判已暂停立即收尾）
 func (m *ManagedTask) resetRunSignals() {
 	m.drainPhase.Store(false)
+	m.commitGate.Store(commitGateOpen)
 	m.softPauseCh = make(chan struct{})
 	if m.drainTimer != nil {
 		m.drainTimer.Stop()
@@ -834,6 +839,18 @@ func (m *ManagedTask) cmdWatcher(stop <-chan struct{}) {
 				return
 			}
 			if c.kind == cmdStop {
+				// 提交权判定：停止与提交权以同一个原子 CAS 竞争。执行面已在提交窗内
+				// 取得提交权时停止不生效——经既有停止应答通道回报错误，任务继续提交。
+				if !m.commitGate.CompareAndSwap(commitGateOpen, commitGateStopped) {
+					logger.Log.Infof("[TaskManager] 任务 %d 停止未生效：已进入提交阶段", m.taskId)
+					if cmdAck := c.ack; cmdAck != nil {
+						select {
+						case cmdAck <- ErrStopInCommitPhase:
+						default:
+						}
+					}
+					continue
+				}
 				// 停止是放弃,立即取消(不走 drain)
 				logger.Log.Infof("[TaskManager] 任务 %d 停止:立即 runCancel", m.taskId)
 				// 测点：执行期停止命令的即时取消（watcher 暂存段）

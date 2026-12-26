@@ -722,9 +722,41 @@ func (s *Service) DeleteWithBackupSourceLocked(ctx context.Context, id int64, lo
 	return s.deleteWithBackupEstablished(ctx, id, s.getWorkDir(), record.FilePath.String, true)
 }
 
+// DeleteWithBackupSourceLockedPreallocated 同 DeleteWithBackupSourceLocked，但使用调用方
+// 预分配的备份操作标识（下载提交记录须在旧文件移动前持久关联该标识）。opID 为空时按原
+// 语义新生成。
+func (s *Service) DeleteWithBackupSourceLockedPreallocated(ctx context.Context, id int64, lockedRelPath string, opID string) (int64, error) {
+	if s.mutationLocker == nil {
+		return 0, fmt.Errorf("调用方声称已持有源文件互斥，但互斥能力未装配（装配缺陷）")
+	}
+	if err := settings.RefuseIfUnconfigured(s.getWorkDir(), "persistentStore"); err != nil {
+		return 0, err
+	}
+	record, err := s.repo.GetById(ctx, id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("查询 store 记录失败: %w", err)
+	}
+	if record == nil || !record.FilePath.Valid {
+		return 0, nil
+	}
+	if filepath.ToSlash(record.FilePath.String) != filepath.ToSlash(lockedRelPath) {
+		return 0, fmt.Errorf("源文件锁凭据与行路径漂移(锁定=%s 行=%s)，拒绝无保护软删", lockedRelPath, record.FilePath.String)
+	}
+	return s.deleteWithBackupEstablishedOp(ctx, id, s.getWorkDir(), record.FilePath.String, true, opID)
+}
+
 // deleteWithBackupEstablished 软删主体（源文件锁已由入口建立；holdsSourceLock 决定移动走
 // 持锁落位还是落位自取锁）。自取锁入口与持锁凭据入口共用
 func (s *Service) deleteWithBackupEstablished(ctx context.Context, id int64, workDir string, relPath string, holdsSourceLock bool) (int64, error) {
+	return s.deleteWithBackupEstablishedOp(ctx, id, workDir, relPath, holdsSourceLock, "")
+}
+
+// deleteWithBackupEstablishedOp 同 deleteWithBackupEstablished，opID 非空时用作操作记录
+// 与备份账本标识（调用方已持久关联，须与落盘标识一致）。
+func (s *Service) deleteWithBackupEstablishedOp(ctx context.Context, id int64, workDir string, relPath string, holdsSourceLock bool, opID string) (int64, error) {
 	// 文件操作前登记操作抑制：文件离开 store/ 会触发旧路径 Remove 事件（MoveBackup 汇点亦登记，此处同层加固）
 	storeRegistry.Suppress(relPath)
 	defer storeRegistry.Release(relPath)
@@ -761,7 +793,7 @@ func (s *Service) deleteWithBackupEstablished(ctx context.Context, id int64, wor
 	}
 
 	// 带所有权闭环的软删：登记 → 持锁落位 → CAS+提交标记同事务 → 按实况收口
-	return s.deleteWithBackupJournaled(ctx, id, workDir, absPath, relPath, holdsSourceLock)
+	return s.deleteWithBackupJournaled(ctx, id, workDir, absPath, relPath, holdsSourceLock, opID)
 }
 
 // softDeleteNoBackupChecked 无备份软删（文件留存原地/缺失分支）：CAS 行数核验，零行=行已被
@@ -794,8 +826,12 @@ func (s *Service) moveBackup(ctx context.Context, absPath string, opID string, h
 // deleteWithBackupJournaled 带所有权闭环的软删执行：登记操作记录（移动前持久化）→ 持锁
 // 落位（holdsSourceLock=true 时复用调用方持有的源文件锁凭据）→ 软删 CAS 与业务提交标记
 // 同事务 → CAS 零行/事务失败按操作所有权收口。返回备份清单行 ID（0=本次未执行）
-func (s *Service) deleteWithBackupJournaled(ctx context.Context, id int64, workDir string, absPath string, relPath string, holdsSourceLock bool) (int64, error) {
-	opID := resourceMutation.NewOperationID()
+func (s *Service) deleteWithBackupJournaled(ctx context.Context, id int64, workDir string, absPath string, relPath string, holdsSourceLock bool, opID string) (int64, error) {
+	if opID == "" {
+		opID = resourceMutation.NewOperationID()
+	} else if err := resourceMutation.ValidateOperationID(opID); err != nil {
+		return 0, fmt.Errorf("预分配备份操作标识非法: %w", err)
+	}
 	// 移动前持久化业务操作记录（先账本后动作）：登记或推进失败不移动
 	if err := s.mutationJournal.BeginStoreSoftDelete(ctx, opID, workDir, id, filepath.ToSlash(relPath)); err != nil {
 		return 0, fmt.Errorf("登记软删操作记录失败: %w", err)

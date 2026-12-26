@@ -1393,6 +1393,21 @@ func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask
 	if err != nil {
 		return workId, err
 	}
+	s.AfterSaveWorkInfoCommitted(workTask, workResp)
+	return workId, nil
+}
+
+// SaveWorkInfoInTx 只执行作品信息保存的事务内部分（调用方已在事务上下文中、并负责
+// 提交后才调用 AfterSaveWorkInfoCommitted）：不自行开事务、不发入库事件/异步同步。
+func (s *Service) SaveWorkInfoInTx(ctx context.Context, task *entity2.Task, workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) (int64, error) {
+	return s.saveWorkInfoInTx(ctx, task, workTask, workResp)
+}
+
+// AfterSaveWorkInfoCommitted 作品信息业务事务成功提交后的异步副作用（网络调用须事务外）。
+func (s *Service) AfterSaveWorkInfoCommitted(workTask *entity2.WorkTask, workResp *sdkdto.WorkResponse) {
+	if workResp == nil {
+		return
+	}
 	// 事务提交后异步拉取原站序写 site_sort_order：网络调用须事务外（MaxOpenConns=1 死锁），异步不阻塞入库流程。
 	// LIBSQ_SORT_AGG 门控（默认启用）：按 (站点, 作品集) 聚合同集多次导入为串行 diff 同步循环（减少重复
 	// 全序同步与全树 CASE 写回）；显式关闭（LIBSQ_SORT_AGG=0 等关值）时保持 5972d5cb 基线路径逐字节不变
@@ -1407,7 +1422,6 @@ func (s *Service) SaveWorkInfo(ctx context.Context, task *entity2.Task, workTask
 	if s.workSetRelationFetcher != nil && len(workResp.WorkSets) > 0 {
 		go s.syncWorkSetRelations(workTask, workResp)
 	}
-	return workId, nil
 }
 
 // syncSiteSortOrders 作品入库后异步拉取其所属各 workSet 的原站全序，映射并写 site_sort_order（事务外、带超时）

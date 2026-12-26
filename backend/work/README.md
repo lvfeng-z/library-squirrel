@@ -37,6 +37,7 @@
 - **复活集=同键最新死代**：`RestoreWorkStores`/`ListRevivableWorkStores`（内部 `deriveRevivableStores`）按挂载键 (resource_id, store_type, store_seq) 取最新死代（argmax deleted_at）——关联保留形态下同键多代（替换/merge 残留）无差别复活会令双活行同 file_path 撞部分唯一索引、备份文件还原互相覆盖；作品软删链最后处置的一代即删除时活代，更早代保持死态归回收站文件条目。`ListWorkStoresIncludeDeleted`（全量含删）保留给彻底删除链的备份收集。
 - **软删除资源互斥（联合治理方案阶段5）**：`SoftDeleteWork` 在受害者预读之后取得 作品复合键（`WorkLockKeyOf`，resourceMutation.WorkLockKey）+ 受害者文件键 的整体互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationLocks`/`SetWorkDirGetter` 装配），锁内重读派生后经持锁原语（`StoreLockedDeleter.DeleteWithBackupSourceLocked`，persistentStore 实现）软删并覆盖到 work 软删事务完成——与下载/导入提交窗、回收站、合并对同一作品/路径的变更依次执行。互斥未装配（nil）退化无互斥链（仅限测试）；回收站覆盖转移在外层锁内软删占位作品走 `SoftDeleteWorkSourceLocked` 凭据传递。
 
+- **两阶段入库的事务内保存/提交后副作用（阶段3）**：`SaveWorkInfoInTx` 仅执行事务内保存（调用方已在事务上下文、负责提交后调用 `AfterSaveWorkInfoCommitted`；不自行开事务、不发入库事件/异步同步）；`SaveWorkInfo` 仍自行开事务并在提交后触发同样的副作用。`journal.SaveWorkInfoTxCommitter` 适配下载提交期：事务内透传 `SaveWorkInfoInTx`，业务事务成功提交后先跑 `AfterSaveWorkInfoCommitted` 再按实际作品 ID 落入库事件。
 ## 依赖关系
 
 - 依赖：reWorkAuthor / reWorkTag / reWorkWorkSet（Writer / Reader 接口）、reWorkSetWorkSet（WorkSetRelationWriter：父子关系写入 + 环路检测）、tagNamespace / authorRole（维度清单写入：`TagNamespaceInventoryWriter` / `AuthorRoleInventoryWriter`，入库链关联写入同事务登记）、persistentStore（Store 删除/带归属备份删除）、resource（Resource 保存/删除/resource_store 级联删除）、localTagFindOrCreator、site（SiteReader：周边声明站点键解析——作品站点键判定 + 跨站键 `GetByKey`）、plugin（WorkSetOrderFetcher：原站序获取；WorkSetRelationFetcher：父集关系获取，均延迟注入）、authorInfo（SiteAuthorRefreshScheduler：入库后作者信息刷新调度，延迟注入）、shareLock（WorkLockChecker：软删除前置作品锁守卫）

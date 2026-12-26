@@ -185,6 +185,40 @@ func (r *TaskRepository) RefreshTaskStatus(ctx context.Context, taskId int64) (i
 	return result.RowsAffected, nil
 }
 
+// RecomputeParentStatusesFromLeaves 启动时从叶状态重算全部父任务状态（恢复链写完叶终态后的
+// 重聚合，单条集合 SQL，不依赖内存计数）。重算中断后再次启动全量重算即可补齐。
+func (r *TaskRepository) RecomputeParentStatusesFromLeaves(ctx context.Context) (int64, error) {
+	statement := `
+		UPDATE task SET status = (
+			CASE
+				WHEN (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status IN (?, ?)) > 0 THEN ?
+				WHEN (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status = ?) > 0 THEN ?
+				WHEN (SELECT COUNT(1) FROM task c WHERE c.pid = task.id) =
+				     (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status = ?) THEN ?
+				WHEN (SELECT COUNT(1) FROM task c WHERE c.pid = task.id) =
+				     (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status = ?) THEN ?
+				WHEN (SELECT COUNT(1) FROM task c WHERE c.pid = task.id) >
+				     (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status = ?)
+				     AND (SELECT COUNT(1) FROM task c WHERE c.pid = task.id AND c.status = ?) > 0 THEN ?
+				ELSE status
+			END
+		)
+		WHERE has_child = 1
+		  AND (SELECT COUNT(1) FROM task c WHERE c.pid = task.id) > 0`
+	args := []any{
+		TaskStatusProcessing, TaskStatusWaiting, TaskStatusProcessing,
+		TaskStatusPaused, TaskStatusPaused,
+		TaskStatusFinished, TaskStatusFinished,
+		TaskStatusFailed, TaskStatusFailed,
+		TaskStatusFinished, TaskStatusFinished, TaskStatusPartlyFinished,
+	}
+	result := r.dbFromCtx(ctx).Exec(statement, args...)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
+}
+
 // ListParentSummaries 按父任务及子任务状态计数，只返回指定 ID 中有子任务的父任务。
 func (r *TaskRepository) ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error) {
 	summaries := make([]ParentTaskSummary, 0, len(ids))

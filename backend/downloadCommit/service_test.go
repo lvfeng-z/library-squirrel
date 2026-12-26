@@ -320,3 +320,38 @@ func TestNewExecutionIDUniqueAndValid(t *testing.T) {
 		t.Fatal("含路径片段的执行编号应被拒绝")
 	}
 }
+
+// TestMarkCommittedConditionFailureRollsBackBusinessWrite 条件提交标记未命中（执行编号不符）：
+// 调用方业务事务整体回滚——同事务的业务更新不落库，提交记录保持 pending 且未写实际 ID。
+func TestMarkCommittedConditionFailureRollsBackBusinessWrite(t *testing.T) {
+	svc, db, _ := newCommitTestService(t)
+	ctx := context.Background()
+	seedTaskRow(t, db, 601, 0)
+	execID := NewExecutionID()
+	if _, err := svc.Register(ctx, RegisterParams{ExecutionID: execID, TaskID: 601,
+		SiteKey: "pixiv", SiteWorkID: "w1", Mode: entity.DownloadCommitModeWorkInfoOnly}); err != nil {
+		t.Fatalf("登记失败: %v", err)
+	}
+	err := database.WithTransaction(db, func(tx *gorm.DB) error {
+		tx = tx.WithContext(ctx)
+		if e := tx.Exec("UPDATE task SET status = ? WHERE id = ?", 6, 601).Error; e != nil {
+			return e
+		}
+		return svc.MarkCommitted(withTx(ctx, tx), CommitParams{TaskID: 601, ExecutionID: "stale-exec",
+			ActualWorkID: 44, TargetStatus: 6})
+	})
+	if err == nil {
+		t.Fatal("旧执行编号的条件提交标记必须失败")
+	}
+	if status, _ := taskStatusOf(t, db, 601); status != 0 {
+		t.Fatalf("条件失效应整体回滚同事务业务更新，任务状态应为 0，实际 %d", status)
+	}
+	rec, ierr := svc.Inspect(ctx, 601, execID)
+	if ierr != nil {
+		t.Fatalf("记录应保留: %v", ierr)
+	}
+	if rec.State != string(entity.DownloadCommitPending) || rec.ActualWorkID != 0 || rec.CommittedAt != 0 {
+		t.Fatalf("回滚后记录应保持 pending 且无实际 ID/提交标记: state=%s work=%d committedAt=%d",
+			rec.State, rec.ActualWorkID, rec.CommittedAt)
+	}
+}

@@ -846,10 +846,26 @@ func (taskStagingAdapter) EnsureStagingScope(ctx context.Context, workDir string
 // taskStagingCleaner task 模块暂存基建适配为 taskManager.StagingCleaner 窄接口（按任务 ID
 // 集合删下载暂存目录，work 删除链治理用）——缝合形态同 taskStagingAdapter
 type taskStagingCleaner struct {
-	workDirGetter func() string
+	workDirGetter    func() string
+	commitProtection *downloadCommit.Service
 }
 
 func (c taskStagingCleaner) CleanStagingByTaskIds(ctx context.Context, taskIds []int64) error {
+	if c.commitProtection != nil {
+		if c.commitProtection.GloballyBlocked() {
+			logger.Log.Warnf("[staging] 下载提交保护范围不确定，暂缓清理任务下载暂存（%d 个任务）", len(taskIds))
+			return nil
+		}
+		filtered := make([]int64, 0, len(taskIds))
+		for _, id := range taskIds {
+			if c.commitProtection.TaskProtected(id) {
+				logger.Log.Infof("[staging] 任务 %d 存在未收口下载提交记录，保留其暂存作用域", id)
+				continue
+			}
+			filtered = append(filtered, id)
+		}
+		taskIds = filtered
+	}
 	return task.CleanupStagingByTaskIds(c.workDirGetter(), taskIds)
 }
 
@@ -1326,6 +1342,13 @@ func (app *App) initAdvancedServices() error {
 		logger.Log.Infof("[downloadCommit] 下载提交记录启动恢复完成：扫描 %d 条，收口 %d 条，失败 %d 条",
 			report.Scanned, report.Closed, report.Failed)
 	}
+	// 恢复链写完叶终态后的父状态重聚合：从叶状态重算全部父任务（重算中断后下次启动再次
+	// 全量重算即可补齐；须早于任务派发与前端快照读取）
+	if n, err := app.TaskService.RecomputeParentStatusesFromLeaves(context.Background()); err != nil {
+		logger.Log.Warnf("[task] 启动父任务状态重算失败（下次启动重试）: %v", err)
+	} else if n > 0 {
+		logger.Log.Infof("[task] 启动父任务状态重算完成: %d 行", n)
+	}
 	// store 存储目录注册（须先于 fsmonitor 启动——对账扫描根与 USN 缓存种子在监控启动时取注册
 	// 快照）：各业务域的库内持久数据子树在此登记，persistentStore 据白名单代管（落盘校验、指纹、
 	// 记录行、抑制登记）。前缀冲突/路径非法属装配错误，fail-fast 阻断启动
@@ -1546,6 +1569,9 @@ func (app *App) initAdvancedServices() error {
 		app.SettingsService.GetWorkDir, // 删除链清理下载暂存目录取 workDir（空串容忍跳过）
 		stickyMemorySvc,                // 交互面消歧记忆（冲突免问直路由）
 	)
+	// 任务删除入口的下载提交保护：存在未收口提交记录（或保护范围不确定）时拒绝删除，
+	// 关联文件与暂存保留待恢复
+	app.TaskService.SetCommitDeleteProtection(app.DownloadCommitService)
 
 	// taskManager 服务
 	var taskManagerPusher taskManager.TaskEventPusher
@@ -1623,6 +1649,8 @@ func (app *App) initAdvancedServices() error {
 			app.WorkService, // 原保存器（实现 WorkInfoSaver 接口）
 			ingestRecorder,  // 外包入库记账装饰：保存成功后按返回作品 ID 落账（写账失败仅日志）
 		), // 结构化类型满足 download.WorkInfoSaver 注入面
+		// 提交期作品信息：事务内保存 + 业务事务提交后才发异步同步/入库事件
+		WorkInfoTx:          journal.NewSaveWorkInfoTxCommitter(app.WorkService, ingestRecorder),
 		WorkLocator:         app.WorkService, // 实现 WorkLocator 接口（续传会话按复合键定位作品）
 		ResourceSaver:       resourceSaverAdapter,
 		WorkDirProvider:     app.SettingsService,
@@ -1641,6 +1669,8 @@ func (app *App) initAdvancedServices() error {
 		// （提交窗重验「待恢复操作」项）
 		CommitLocks:           mutationCommitLocks{mu: app.MutationLocks},
 		PendingMutationReader: pendingMutationReaderAdapter{journal: app.mutationJournalRepo},
+		// 下载提交记录（真实下载提交点 Register/Attach/MarkCommitted 与保护判定）
+		DownloadCommits: app.DownloadCommitService,
 	})
 
 	// 提交窗互斥协调（阶段4 决策6）：等待互斥不占执行槽位、事件驱动唤醒、先到先得不旁路
@@ -1682,7 +1712,7 @@ func (app *App) initAdvancedServices() error {
 				app.DuplicateService, app.ReplaceService, app.MutationLocks, app.ResourceService),
 		},
 		app.workTaskRepo, // WorkTaskProjector（活跃插件计数窄投影）
-		taskStagingCleaner{workDirGetter: app.SettingsService.GetWorkDir}, // StagingCleaner（work 删除链清下载暂存）
+		taskStagingCleaner{workDirGetter: app.SettingsService.GetWorkDir, commitProtection: app.DownloadCommitService}, // StagingCleaner（work 删除链清下载暂存）
 	)
 
 	// 关窗等待插件生命周期操作完成：登记为退出阻断项，排在任务优雅关闭之后（任务模块在

@@ -126,29 +126,9 @@ func (sess *execSession) runSectionCombo() comboResult {
 		// 含 workInfo 且查重未命中：workInfo 板块的 SaveWorkInfo 会提供 workId(新作品,非替换)
 	}
 
-	// 板块 A：作品信息（CreateWorkInfo + SaveWorkInfo，作品元数据入库并提供 workId 供资源板块挂载）
-	var workResp *sdkdto.WorkResponse
-	if sess.mode.hasWorkInfo() {
-		var err error
-		workResp, err = sess.pluginExec.CreateWorkInfo(sess.runCtx(), sess.task, sess.workTask)
-		if err != nil {
-			logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 失败: %v", sess.taskId, err)
-			return sess.comboFail(fmt.Sprintf("创建作品信息失败: %v", err))
-		}
-		// 同代（26）应答违规按插件错误收口：不改用 Start/Resume 的附带应答，不保存残缺作品
-		if verr := ValidateWorkInfoResponse(sess.workTask, workResp); verr != nil {
-			logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 应答违规: %v", sess.taskId, verr)
-			return sess.comboFail(fmt.Sprintf("创建作品信息失败: %v", verr))
-		}
-		savedWorkId, err := sess.deps.WorkInfoSaver.SaveWorkInfo(sess.runCtx(), sess.task, sess.workTask, workResp)
-		if err != nil {
-			logger.Log.Errorf("[Download] 任务 %d 保存作品信息失败: %v", sess.taskId, err)
-			return sess.comboFail(fmt.Sprintf("保存作品信息失败: %v", err))
-		}
-		sess.workId = savedWorkId
-	}
-
-	// 资源板块:coversStores 时 Start 按 scope 携带角色选择性产出(All 空 universe=插件自决全量)
+	// 资源板块:coversStores 时 Start 按 scope 携带角色选择性产出(All 空 universe=插件自决全量)。
+	// 作品信息改在全部轨道写满并关流后经 CreateWorkInfo 取得，提交期与资源同事务保存，
+	// 下载窗口不落任何作品/入库事件/关联同步。
 	if sess.mode.storeScope.coversStores() {
 		specs, _, err := sess.pluginExec.Start(sess.runCtx(), sess.task, sess.workTask, sess.mode.storeScope.roles)
 		if err != nil {
@@ -166,9 +146,36 @@ func (sess *execSession) runSectionCombo() comboResult {
 		return sess.startDownload(selected)
 	}
 
-	// 无资源板块(纯 workInfo):非终态收口——回执行前状态、不产生终态
-	sess.handle.Skip("")
-	return comboFinished
+	// 无资源板块(纯 workInfo):取信息后经独立短事务提交，沿用原 Skip 收口
+	return sess.runWorkInfoOnly()
+}
+
+// fetchWorkInfo 取本次作品信息（元数据只留在会话内存）。新执行在取流写满关流后调用，
+// 恢复在同一提交前入口调用：插件任务上下文仍有效，不复用流上下文。应答违规按插件错误
+// 收口（不改用 Start/Resume 附带应答，不保存残缺作品）。
+func (sess *execSession) fetchWorkInfo() error {
+	workResp, err := sess.pluginExec.CreateWorkInfo(sess.runCtx(), sess.task, sess.workTask)
+	if err != nil {
+		logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 失败: %v", sess.taskId, err)
+		return fmt.Errorf("创建作品信息失败: %v", err)
+	}
+	if verr := ValidateWorkInfoResponse(sess.workTask, workResp); verr != nil {
+		logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 应答违规: %v", sess.taskId, verr)
+		return fmt.Errorf("创建作品信息失败: %v", verr)
+	}
+	sess.workResp = workResp
+	return nil
+}
+
+// runWorkInfoOnly 纯作品信息任务：直接取信息，再经提交窗（作品锁 + 提交权判定 + 独立短事务）。
+func (sess *execSession) runWorkInfoOnly() comboResult {
+	if err := sess.fetchWorkInfo(); err != nil {
+		if sess.runAborted() {
+			return comboInterrupted
+		}
+		return sess.comboFail(err.Error())
+	}
+	return sess.commitInfoOnly()
 }
 
 // checkDuplicate 查重编排：含资源板块且未跳过查重时判定重复。命中冲突先匹配确认决策记忆

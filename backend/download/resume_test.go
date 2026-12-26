@@ -777,9 +777,9 @@ func TestResumeFromStaging_NoClaimFailsKeepsStaging(t *testing.T) {
 	}
 }
 
-// TestResumeWorkMissingDegradesToFullRerun 作品定位失败（作品已删等）降级完整重新执行：
-// 走板块组合（Start 被调）
-func TestResumeWorkMissingDegradesToFullRerun(t *testing.T) {
+// TestResumeTargetMissingFailsInsteadOfRerun 原替换目标已删除（定位失败）不再降级完整
+// 重新执行，也不得自动改成新建：显式失败收口，不调用 Start/Resume。
+func TestResumeTargetMissingFailsInsteadOfRerun(t *testing.T) {
 	env := newStagingTestEnv(t)
 	seedStaging(t, env, entity.StoreTypeImage, 0, []byte("aaaa"))
 	env.locator.work = nil
@@ -792,11 +792,11 @@ func TestResumeWorkMissingDegradesToFullRerun(t *testing.T) {
 
 	strategy.Execute(h)
 
-	if exec.startCalls != 1 {
-		t.Fatalf("作品定位失败应降级完整重新执行(Start), 实际 %d 次", exec.startCalls)
+	if exec.startCalls != 0 || exec.resumeCalls != 0 {
+		t.Fatalf("目标已删除不得重新取流/降级新建(Start=%d Resume=%d)", exec.startCalls, exec.resumeCalls)
 	}
-	if exec.resumeCalls != 0 {
-		t.Fatalf("降级路径不应调用插件 Resume, 实际 %d 次", exec.resumeCalls)
+	if !h.failed || !strings.Contains(h.failMsg, "不能自动改为新建") {
+		t.Fatalf("目标已删除应显式失败并说明不能自动改为新建, failed=%v msg=%q", h.failed, h.failMsg)
 	}
 }
 

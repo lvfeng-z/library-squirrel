@@ -104,6 +104,8 @@ type Repository interface {
 	QueryParentPage(ctx context.Context, opt *database.PageOption) (*model.Page[entity.Task], error)
 	// RefreshTaskStatus 刷新父任务状态（按子任务状态聚合；叶子/独立任务无子行，无操作）
 	RefreshTaskStatus(ctx context.Context, taskId int64) (int64, error)
+	// RecomputeParentStatusesFromLeaves 启动时从叶状态重算全部父任务状态
+	RecomputeParentStatusesFromLeaves(ctx context.Context) (int64, error)
 	ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error)
 	// ListTaskTree 获取任务树列表（核心行圈定 + 领域行双查组装）
 	ListTaskTree(ctx context.Context, taskIds []int64, includeStatus ...TaskStatusEnum) (*TaskTreeRows, error)
@@ -254,6 +256,21 @@ type Service struct {
 	// 处理循环（进程生命周期常驻，队列排空后挂起等待下一次登记）
 	cleanupOnce   sync.Once
 	cleanupRunner *creationCleanupRunner
+	// commitProtection 下载提交保护（任务删除入口：存在未收口提交记录/保护范围不确定时
+	// 拒绝删除，关联文件与暂存保留待恢复）；由装配层延迟注入
+	commitProtection CommitDeleteProtection
+}
+
+// CommitDeleteProtection 删除入口的下载提交保护判定（downloadCommit.Service 实现）
+type CommitDeleteProtection interface {
+	CheckExecutionAllowed(ctx context.Context, taskID int64) error
+	TaskProtected(taskID int64) bool
+	GloballyBlocked() bool
+}
+
+// SetCommitDeleteProtection 注入删除入口的下载提交保护判定
+func (s *Service) SetCommitDeleteProtection(p CommitDeleteProtection) {
+	s.commitProtection = p
 }
 
 // NewService 创建任务服务。workDirGetter 供删除链清理下载暂存目录取 workDir
@@ -553,6 +570,12 @@ func (s *Service) RefreshTaskStatus(ctx context.Context, taskId int64) (int64, e
 	return s.repo.RefreshTaskStatus(ctx, taskId)
 }
 
+// RecomputeParentStatusesFromLeaves 启动时从叶状态重算全部父任务状态（恢复链写完叶终态后
+// 的父状态重聚合；重算中断后下次启动全量重算补齐）。
+func (s *Service) RecomputeParentStatusesFromLeaves(ctx context.Context) (int64, error) {
+	return s.repo.RecomputeParentStatusesFromLeaves(ctx)
+}
+
 // ListParentSummaries 按指定父任务 ID 从持久化子任务恢复显示状态。
 func (s *Service) ListParentSummaries(ctx context.Context, ids []int64) ([]ParentTaskSummary, error) {
 	return s.repo.ListParentSummaries(ctx, ids)
@@ -799,6 +822,9 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 	if err := s.refuseUnfinishedTrees(ctx, ids); err != nil {
 		return err
 	}
+	if err := s.checkCommitProtection(ctx, ids); err != nil {
+		return err
+	}
 	if s.runningStopper != nil {
 		if err := s.runningStopper.StopAndWaitTerminal(ctx, ids, deleteStopWaitTimeout); err != nil {
 			return err
@@ -846,6 +872,37 @@ func (s *Service) DeleteTask(ctx context.Context, ids []int64) error {
 			}
 		}
 		s.notifyPageMembershipChanged(affected...)
+	}
+	return nil
+}
+
+// checkCommitProtection 删除入口保护：待删任务及其直接子任务任一存在未收口下载提交记录
+// （或保护范围无法确定）即拒绝删除，关联文件/暂存保留待恢复。
+func (s *Service) checkCommitProtection(ctx context.Context, ids []int64) error {
+	if s.commitProtection == nil {
+		return nil
+	}
+	checked := make(map[int64]struct{}, len(ids))
+	check := func(id int64) error {
+		if _, ok := checked[id]; ok {
+			return nil
+		}
+		checked[id] = struct{}{}
+		return s.commitProtection.CheckExecutionAllowed(ctx, id)
+	}
+	for _, id := range ids {
+		if err := check(id); err != nil {
+			return fmt.Errorf("任务 %d 存在未收口的下载提交记录或保护范围不确定，暂不能删除: %w", id, err)
+		}
+		children, err := s.repo.ListChildrenTask(ctx, id)
+		if err != nil {
+			return fmt.Errorf("查询任务 %d 子任务以核对下载提交保护失败: %w", id, err)
+		}
+		for _, child := range children {
+			if err := check(child.GetID()); err != nil {
+				return fmt.Errorf("任务 %d 存在未收口的下载提交记录或保护范围不确定，暂不能删除: %w", child.GetID(), err)
+			}
+		}
 	}
 	return nil
 }

@@ -69,6 +69,13 @@ type ReplaceStoreLockedDeleter interface {
 	SoftDeleteAndDiscardFileSourceLocked(ctx context.Context, id int64, lockedRelPath string) error
 }
 
+// ReplaceStorePreallocatedOpDeleter 可选能力：使用调用方预分配的备份操作标识执行持锁
+// 软删（完成行把旧文件移入备份并登记业务操作记录时复用该标识）。调用方据此在旧文件移动前
+// 把操作标识持久关联到本轮提交记录。
+type ReplaceStorePreallocatedOpDeleter interface {
+	DeleteWithBackupSourceLockedPreallocated(ctx context.Context, id int64, lockedRelPath string, opID string) (int64, error)
+}
+
 // ReplaceMutationLocks 资源变更共享互斥（resourceMutation.Mutex 实现，SetMutationLocks 注入）：
 // SoftDeleteWorkStoreRoles 独立入口自取受害者文件互斥用。nil=未装配退化无保护链（仅限测试
 // 与独立使用，生产装配必须注入）
@@ -347,6 +354,70 @@ func (s *ReplacementService) SoftDeleteWorkStoreRolesLocked(ctx context.Context,
 		return nil, err
 	}
 	return s.softDeleteVictimRowsLocked(ctx, rows, pathSet(lockedRelPaths))
+}
+
+// SoftDeleteWorkStoreRolesLockedWithOps 与 SoftDeleteWorkStoreRolesLocked 相同的持锁软删，
+// 另在旧文件移动前为已完成受害者预分配备份操作标识并经 beforeMove 交给调用方持久关联
+// （下载提交记录据此在未提交时可撤回本轮替换）。未完成行的废弃无备份操作。锁定原语未
+// 实现预分配接口时退回原方法（不调用 beforeMove）。
+func (s *ReplacementService) SoftDeleteWorkStoreRolesLockedWithOps(ctx context.Context, workId int64, roles []string, lockedRelPaths []string, beforeMove func(opIDs []string, victimPaths []string) error) ([]StoreRef, error) {
+	pre, ok := s.lockedDeleter.(ReplaceStorePreallocatedOpDeleter)
+	if !ok {
+		return s.SoftDeleteWorkStoreRolesLocked(ctx, workId, roles, lockedRelPaths)
+	}
+	if s.lockedDeleter == nil {
+		return nil, fmt.Errorf("持锁软删原语未注入，无法在持有文件互斥的范围内执行替换软删（装配缺陷）")
+	}
+	if s.workLock.IsLocked(ctx, workId) {
+		logger.Log.Infof("[Resource] 替换前置软删被作品锁拒绝: workId=%d 正被分享拉取持有", workId)
+		return nil, shareLock.ErrWorkLocked
+	}
+	rows, err := s.planVictimRows(ctx, workId, roles)
+	if err != nil {
+		return nil, err
+	}
+	opByStore := make(map[int64]string, len(rows))
+	ops := make([]string, 0, len(rows))
+	victimPaths := make([]string, 0, len(rows))
+	for _, vr := range rows {
+		if vr.ref.FilePath != "" {
+			victimPaths = append(victimPaths, vr.ref.FilePath)
+		}
+		if vr.completed {
+			op := resourceMutation.NewOperationID()
+			opByStore[vr.ref.StoreID] = op
+			ops = append(ops, op)
+		}
+	}
+	if beforeMove != nil && len(ops) > 0 {
+		if err := beforeMove(ops, victimPaths); err != nil {
+			return nil, fmt.Errorf("持久关联本轮替换备份操作失败: %w", err)
+		}
+	}
+	lockedPaths := pathSet(lockedRelPaths)
+	victims := make([]StoreRef, 0, len(rows))
+	for _, vr := range rows {
+		ref := vr.ref
+		if ref.FilePath != "" {
+			if _, held := lockedPaths[filepath.ToSlash(ref.FilePath)]; !held {
+				return victims, fmt.Errorf("受害者路径 %s 不在调用方锁集内（锁范围漂移），拒绝无保护软删", ref.FilePath)
+			}
+		}
+		if vr.completed {
+			backupID, derr := pre.DeleteWithBackupSourceLockedPreallocated(ctx, ref.StoreID, ref.FilePath, opByStore[ref.StoreID])
+			if derr != nil {
+				return victims, fmt.Errorf("软删 store(id=%d) 失败: %w", ref.StoreID, derr)
+			}
+			ref.BackupID = backupID
+		} else {
+			if derr := s.lockedDeleter.SoftDeleteAndDiscardFileSourceLocked(ctx, ref.StoreID, ref.FilePath); derr != nil {
+				return victims, fmt.Errorf("废弃未完成 store(id=%d) 失败: %w", ref.StoreID, derr)
+			}
+		}
+		victims = append(victims, ref)
+	}
+	logger.Log.Infof("[Resource] 替换前置软删完成: 软删 %d 个 store 行", len(victims))
+	return victims, nil
 }
 
 // pathSet 相对路径集合规范化（relPath 域入口 ToSlash 一次；持锁凭据逐行判归属用）

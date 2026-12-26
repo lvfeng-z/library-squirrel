@@ -63,6 +63,9 @@
 | `AcquireExecutionScope` / `AcquireRecoveryScope` | 恢复与执行共用：按共享互斥顺序一次取得「作品复合键 + 全部文件键」，持锁后刷新快照并复查（恢复入口不把自身记录当阻断） |
 | `PreparePendingCompensation(ctx)` | 待提交轮次：备份账本收敛之后、`ResolvePendingOperations` 之前，把关联替换操作转 `compensating` |
 | `RecoverStartup(ctx)` | 启动恢复入口（既有操作记录收口之后）：逐记录独立收口，失败保留记录并继续保护；重复调用幂等 |
+| `Inspect(taskID, executionID)` | 事务结果未知时按编号复核持久状态（已 committed 则按实际 ID 继续成功收尾，不撤回文件） |
+| `DiscardPendingAfterCompensation(taskID, executionID)` | 本轮确认未提交且补偿完成后删除 pending 记录（不写任务终态；终态由控制面按实际错误写入） |
+| `CloseCommittedWithoutTerminal(taskID, executionID)` | 纯信息提交成功沿用跳过收口（目标终态 0、不写任务行）时按条件销记已 committed 记录 |
 
 `Protection` 快照在启动时、以及每次登记/关联/销记后刷新。读取失败、记录缺身份/状态非法/JSON
 损坏时 `Global=true`：任意任务执行与路径保护均拒绝、入库恢复整轮跳过、暂存清扫全部保留，
@@ -82,11 +85,22 @@
 5. `DownloadCommitService.PreparePendingCompensation`（关联替换操作转补偿）
 6. `MutationJournal.ResolvePendingOperations`（既有：复原旧文件等）
 7. `DownloadCommitService.RecoverStartup`（提交记录收口）
-8. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
+8. `TaskService.RecomputeParentStatusesFromLeaves`（从叶状态全量重算父任务状态，恢复链写完叶终态后的重聚合）
+9. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
 
-## 本阶段边界
+## 阶段 3 接线
 
-本模块已完整实现数据层、启动恢复与保护判定；尚未接入的是阶段 3 的下载执行面接线：下载提交点
-调用 `Register`/`AttachBackupOperations`/`AttachIngestIntents`/`MarkCommitted`（与业务事务同
-进退）、在线重试/删除/清空暂存/续传打开写入器前的保护核对，以及停止与提交权判定。当前记录只
-能由测试或后续阶段写入，启动恢复与保护逻辑已按上述契约可运行。
+- 下载执行面（`backend/download`）提交期在取得提交权后、首次正式变更前 `Register`；替换软删经
+  `resource.ReplacementService.SoftDeleteWorkStoreRolesLockedWithOps` 在旧文件移动前回调
+  `AttachBackupOperations`（`persistentStore.Service.DeleteWithBackupSourceLockedPreallocated`
+  复用预分配操作标识）；`PrepareIngest` 后、`PlaceIngest` 前 `AttachIngestIntents`；业务事务内
+  `MarkCommitted`；事务返回错误时先 `Inspect` 复核，确认 committed 则按记录实际 ID 继续成功
+  收口（不撤回文件），仍 pending 才按声明撤回并补偿；控制面按实际错误写终态后
+  `DiscardPendingAfterCompensation` 销记。纯信息成功后 `CloseCommittedWithoutTerminal`。
+- 在线保护：`download.prepareFreshExecution`（全新执行/重试清暂存前后）、`openStagingTracks`
+  （打开暂存写入器前）、`task.Service.DeleteTask`（待删任务及直接子任务经
+  `SetCommitDeleteProtection` 核对）与暂存清理适配（`taskStagingCleaner` 跳过受保护任务、
+  全局保护时暂缓）均先核保护。任务派发前守卫与终态写核对沿用阶段 2 接入（含终态写失败回灌
+  重试仍携带执行编号）。
+- 未在阶段 3 实现的部分：待发事件 outbox 的持久化登记/去重消费与暂存清理失败凭据的独立持久
+  重试（当前仍为提交后尽力事件与日志留痕）。

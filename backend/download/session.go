@@ -9,6 +9,8 @@ import (
 
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/taskManager"
+
+	sdkdto "github.com/lvfeng-z/library-squirrel-sdk/dto"
 )
 
 // execSession 插件下载任务的执行会话：任务核心行经 handle 获取，作品任务领域行为执行入口
@@ -54,6 +56,13 @@ type execSession struct {
 	commitVictimPaths []string
 	// windowExit 提交窗提前收口结果（enterCommitWindow 返回 false 时为本次执行的收口）
 	windowExit comboResult
+	// workResp 本次会话内存中的作品信息（取流写满并关流后经 CreateWorkInfo 取得，提交期
+	// 在业务事务内保存；不提前写入作品/入库事件/关联同步）
+	workResp *sdkdto.WorkResponse
+	// commitRightHeld 已取得提交权（此后到达的停止请求不生效）
+	commitRightHeld bool
+	// commitRegistered 本轮已登记下载提交记录（失败收口后需补偿并销记）
+	commitRegistered bool
 }
 
 // newExecSession 构建执行会话：workTask 为执行入口按 taskId 查得的领域行

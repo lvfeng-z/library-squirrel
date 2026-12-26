@@ -1923,6 +1923,9 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	// 应答等待按任务并行，失败集写入互斥（收口读取在 wg.Wait 之后串行）
 	rejectedStops := make(map[int64]struct{})
 	stopFailures := make(map[int64]error)
+	// activeTargets 本次请求解析出的可执行叶数（非终态、已派发）。终态叶幂等跳过不计入，
+	// 用于判定「所有可执行叶均已取得提交权且无一能停止」的单项失败应答。
+	activeTargets := 0
 	var stopFailuresMu sync.Mutex
 	for _, taskId := range taskIds {
 		targets, parent, ok := m.resolveTargets(taskId)
@@ -1951,6 +1954,7 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 			if state == TaskStateFinished || state == TaskStateFailed || state == TaskStatePartlyFinished {
 				continue
 			}
+			activeTargets++
 			// 已取得执行资格的目标（处理中/暂停中/停止中）：分类即内联投递，停止命令微秒级
 			// 到达、由 actor 正常中断在途执行
 			if state == TaskStateProcessing || state == TaskStatePausing || state == TaskStateStopping {
@@ -2038,13 +2042,29 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	}
 	wg.Wait()
 
+	// 提交窗内的停止拒绝（执行面已取得提交权）：经停止应答通道回报。若本次请求的全部
+	// 可执行叶都被拒且没有其他失败，按单项失败原文返回（前端沿用既有错误提示）；
+	// 部分停止时其余仍可停止的叶继续停止，提交中任务继续运行（不清理整树、不新增提示）。
+	commitRejected := make(map[int64]struct{})
+	otherFailures := make(map[int64]error, len(stopFailures))
+	stopFailuresMu.Lock()
+	for id, ferr := range stopFailures {
+		if errors.Is(ferr, ErrStopInCommitPhase) {
+			commitRejected[id] = struct{}{}
+		} else {
+			otherFailures[id] = ferr
+		}
+	}
+	stopFailuresMu.Unlock()
+	allCommitRejected := len(commitRejected) > 0 && len(otherFailures) == 0 && len(commitRejected) >= activeTargets
+
 	// 父任务树:主动清理 parentMap + 残留子任务。不依赖子任务 actor 退出时 cleanupFinishedTask 的
 	// 时序——已 Finished/Paused/Waiting 的子任务无运行 goroutine 不会触发 cleanupFinishedTask,
 	// 会导致 parentMap 残留、重启时误判"已在运行"。存在拒投目标时不收口：命令未接受的目标
 	// 仍存活（等待资格已恢复，随时可被唤醒继续执行），此时清理 parentMap/taskMap 会把在队
 	// 目标变成登记之外的幽灵任务（不在内存注册表、仍在队列，唤醒后照常抢槽执行）——整树
 	// 清理仅在全部停止命令被接受并应答（目标全部终态收口）时执行
-	if len(rejectedStops) == 0 {
+	if len(rejectedStops) == 0 && len(commitRejected) == 0 {
 		for _, parent := range seenParents {
 			m.cleanupStoppedTree(parent.taskId, parent)
 		}
@@ -2055,8 +2075,12 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	// 部分失败：可识别错误保留已成功结果（已收口目标保持终态），不报整批成功——已接受
 	// 并应答的停止属有效收口，未接受/未应答的目标按实际状态呈现，重新停止可继续推进
 	var stopRetErr error
-	if len(stopFailures) > 0 {
-		stopRetErr = &StopPartialError{Failed: stopFailures}
+	if allCommitRejected {
+		// 所有可执行叶均已进入提交阶段：沿用单项失败应答（停止未生效原文）
+		stopRetErr = ErrStopInCommitPhase
+	} else if len(otherFailures) > 0 {
+		// 部分停止：提交权已取得的叶不算失败（继续运行，无新增提示），其余失败照常聚合
+		stopRetErr = &StopPartialError{Failed: otherFailures}
 	}
 
 	// 测点：停止接口返回时点与聚合（拒投数>0 时整树不收口——拒投恢复的等待任务保持登记，
@@ -2067,6 +2091,10 @@ func (m *Manager) StopTaskTrees(ctx context.Context, taskIds []int64) error {
 	}
 	if len(rejectedStops) > 0 {
 		stopFields["rejected"] = len(rejectedStops)
+		stopFields["tree_cleanup"] = false
+	}
+	if len(commitRejected) > 0 {
+		stopFields["commit_rejected"] = len(commitRejected)
 		stopFields["tree_cleanup"] = false
 	}
 	if probe.On() {
@@ -3114,6 +3142,9 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 type pendingStatusEntry struct {
 	update task.StatusUpdate
 	gen    uint64
+	// executionID 终态行所属执行轮编号：终态写失败回灌重试时仍按编号核对提交记录，
+	// 不经普通批量写绕过（旧轮迟到写回与未确认提交被拒绝，记录保留禁止开新轮）
+	executionID string
 }
 
 // persistOutcome 单个持久化等待的发射结果：零值=目标版本已实际提交（成功块证明）；
@@ -3299,6 +3330,40 @@ func (m *Manager) doFlush() flushOutcome {
 		// 已落库行重写同值无害
 		var retryEntries map[int64]pendingStatusEntry
 		var missingSet map[int64]struct{}
+		// 带执行编号的终态行单独走 CommitTaskTerminal（核对编号 + 写终态 + 销记同事务）。
+		// 即时写失败回灌到批量通道的终态行也走这条路径，不因批量重试绕过提交记录。
+		terminalFailures := make(map[int64]pendingStatusEntry)
+		if m.deps != nil && m.deps.DownloadCommits != nil {
+			var terminalWrites map[int64]pendingStatusEntry
+			for id, entry := range pendingStatus {
+				if entry.executionID != "" && isImmediateTerminal(TaskState(entry.update.Status)) {
+					if terminalWrites == nil {
+						terminalWrites = make(map[int64]pendingStatusEntry)
+					}
+					terminalWrites[id] = entry
+				}
+			}
+			for id, entry := range terminalWrites {
+				delete(statusOnly, id)
+				err := m.deps.DownloadCommits.CommitTaskTerminal(context.Background(), downloadCommit.TerminalParams{
+					TaskID: id, ExecutionID: entry.executionID,
+					Status: int(entry.update.Status), ErrorMessage: entry.update.ErrorMessage.String,
+				})
+				switch {
+				case err == nil:
+					m.committedGen[id] = entry.gen
+					m.emitPersistWaitersLocked(id, persistOutcome{})
+				case errors.Is(err, downloadCommit.ErrTaskRowMissing):
+					if missingSet == nil {
+						missingSet = make(map[int64]struct{})
+					}
+					missingSet[id] = struct{}{}
+				default:
+					terminalFailures[id] = entry
+					logger.Log.Errorf("[TaskManager] 终态重试写入任务 %d 失败（提交记录保留，稍后按编号重试）: %v", id, err)
+				}
+			}
+		}
 		writeErr = m.repo.BatchSetStatus(context.Background(), statusOnly)
 		if writeErr != nil {
 			var partial *task.PartialStatusWriteError
@@ -3308,7 +3373,9 @@ func (m *Manager) doFlush() flushOutcome {
 				if len(partial.Failed) > 0 {
 					retryEntries = make(map[int64]pendingStatusEntry, len(partial.Failed))
 					for id, u := range partial.Failed {
-						retryEntries[id] = pendingStatusEntry{update: u, gen: pendingStatus[id].gen}
+						entry := pendingStatus[id]
+						entry.update = u
+						retryEntries[id] = entry
 					}
 				}
 				if len(partial.Missing) > 0 {
@@ -3319,6 +3386,17 @@ func (m *Manager) doFlush() flushOutcome {
 				}
 			} else {
 				retryEntries = pendingStatus
+			}
+		}
+		if len(terminalFailures) > 0 {
+			if retryEntries == nil {
+				retryEntries = make(map[int64]pendingStatusEntry, len(terminalFailures))
+			}
+			for id, entry := range terminalFailures {
+				retryEntries[id] = entry
+			}
+			if writeErr == nil {
+				writeErr = fmt.Errorf("终态写入失败待重试 %d 行", len(terminalFailures))
 			}
 		}
 		// 测点：暂停链三时点之三（状态落库）——本批写入的尺寸、写库占用与 Paused 行清单，
@@ -3432,8 +3510,9 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 			// 终态写失败不滞留状态写入锁：终态行携带新版本回灌批量通道，由后续 flush
 			// 重试直至落库（不静默丢行）；在途等待者随行保留等待提交
 			m.pendingStatusUpdates[taskId] = pendingStatusEntry{
-				update: task.StatusUpdate{Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
-				gen:    gen,
+				update:      task.StatusUpdate{Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
+				gen:         gen,
+				executionID: execID,
 			}
 			select {
 			case m.flushCh <- struct{}{}:
