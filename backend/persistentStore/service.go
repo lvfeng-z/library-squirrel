@@ -152,6 +152,13 @@ type MutationJournal interface {
 	ListPendingIngestIntentIds(ctx context.Context) ([]int64, error)
 }
 
+// CommitIngestProtection 下载提交记录对入库登记行的保护投影（downloadCommit.Service 实现）：
+// 通用 RecoverIngest 必须跳过被未收口提交记录关联的登记行（保全在途提交的文件），由其
+// 登记的提交记录在正确顺序下统一收口；保护范围无法确定时整轮跳过（宁留勿毁）。
+type CommitIngestProtection interface {
+	ProtectedIngestIntentIDs() (ids []int64, complete bool)
+}
+
 // Transactor 数据库事务执行器（app.go 以 dbTransactorAdapter 装配）：软删 CAS 更新与
 // 操作记录业务提交标记收进单事务。nil 仅限测试与独立使用（退化无同事务保证）
 type Transactor interface {
@@ -177,6 +184,9 @@ type Service struct {
 	// mutationJournal 软删业务操作恢复记录（app.go 装配 resourceMutation.JournalService）：
 	// 移动前登记稳定唯一操作标识、收口所有权与业务提交标记。nil 退化无记录闭环（仅限测试）
 	mutationJournal MutationJournal
+	// commitProtection 下载提交记录保护投影（app.go 装配 downloadCommit.Service）：通用
+	// 入库恢复跳过被未收口提交记录关联的登记行。nil=未装配（测试）按既有行为
+	commitProtection CommitIngestProtection
 }
 
 // NewService 创建文件存取服务
@@ -208,6 +218,11 @@ func (s *Service) SetTransactor(t Transactor) {
 // 仅限测试与独立使用
 func (s *Service) SetMutationJournal(j MutationJournal) {
 	s.mutationJournal = j
+}
+
+// SetCommitProtection 注入下载提交记录保护投影（app.go 装配调用）。nil=未装配按既有行为
+func (s *Service) SetCommitProtection(p CommitIngestProtection) {
+	s.commitProtection = p
 }
 
 // NormalizeFilePaths 将 file_path 反斜杠统一为正斜杠（数据规范化，启动时调用）

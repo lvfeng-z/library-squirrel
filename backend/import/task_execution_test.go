@@ -55,6 +55,7 @@ func (h *fakeExecHandle) RunCtx() context.Context          { return h.ctx }
 func (h *fakeExecHandle) MarkDrainPhase(in bool)           {}
 func (h *fakeExecHandle) SoftPauseSignal() <-chan struct{} { return nil }
 func (h *fakeExecHandle) ResumeRequested() bool            { return false }
+func (h *fakeExecHandle) ExecutionID() string              { return "test-execution" }
 
 func (h *fakeExecHandle) Finish() {
 	h.mu.Lock()

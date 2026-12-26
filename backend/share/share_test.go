@@ -949,6 +949,7 @@ func (h *fakeStrategyHandle) Skip(errMsg string) {}
 
 // ResumeRequested 恒 false（收件拉取的恢复语义无续传分叉——恢复=按暂存大小续传，物理事实承载）
 func (h *fakeStrategyHandle) ResumeRequested() bool { return false }
+func (h *fakeStrategyHandle) ExecutionID() string   { return "test-execution" }
 
 func (h *fakeStrategyHandle) isTerminal() bool {
 	h.mu.Lock()

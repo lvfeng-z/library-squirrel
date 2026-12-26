@@ -18,6 +18,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/database"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/migration"
 	"github.com/library-squirrel/backend/persistentStore"
 	"github.com/library-squirrel/backend/resourceMutation"
@@ -742,6 +743,130 @@ func TestJournalGovernanceProtection(t *testing.T) {
 	}
 	if f.manifestRow(t, manifestID) != nil {
 		t.Fatalf("清理后清单行应不存在")
+	}
+}
+
+// TestJournalPrepareCommitCompensation 下载提交记录关联的替换操作转入补偿：未终态记录
+// 转 compensating 后由既有复原协议收口；已 committed/done/缺失的记录拒绝（调用方保留保护）。
+func TestJournalPrepareCommitCompensation(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		opID  string
+		stage entity.ResourceMutationStage
+	}{
+		{"op-placed", entity.StageMutationPlaced},
+		{"op-verify", entity.StageMutationVerifyPending},
+		{"op-intent", entity.StageMutationIntent},
+		{"op-placing", entity.StageMutationPlacing},
+	} {
+		f.insertJournalRow(t, tc.opID, tc.stage, 1, "store/work/"+tc.opID+".png", f.workDir, nil, "", 0)
+	}
+	if err := f.journal.PrepareCommitCompensation(ctx, []string{"op-placed", "op-verify", "op-intent", "op-placing"}); err != nil {
+		t.Fatalf("未终态操作应可转入补偿: %v", err)
+	}
+	for _, opID := range []string{"op-placed", "op-verify", "op-intent", "op-placing"} {
+		if row := f.journalRow(t, opID); row.Stage != string(entity.StageMutationCompensating) {
+			t.Fatalf("操作 %s 应转 compensating，实际 %s", opID, row.Stage)
+		}
+		stage, found, err := f.journal.OperationStage(ctx, opID)
+		if err != nil || !found || stage != string(entity.StageMutationCompensating) {
+			t.Fatalf("OperationStage 应返回 compensating，实际 stage=%s found=%v err=%v", stage, found, err)
+		}
+	}
+	// 已转入补偿的重复调用幂等
+	if err := f.journal.PrepareCommitCompensation(ctx, []string{"op-placed"}); err != nil {
+		t.Fatalf("重复转入补偿应幂等: %v", err)
+	}
+
+	f.insertJournalRow(t, "op-committed", entity.StageMutationCommitted, 1, "store/work/op-committed.png", f.workDir, nil, "", 1)
+	f.insertJournalRow(t, "op-done", entity.StageMutationDone, 1, "store/work/op-done.png", f.workDir, nil, "", 1)
+	for _, opID := range []string{"op-committed", "op-done", "op-missing"} {
+		if err := f.journal.PrepareCommitCompensation(ctx, []string{opID}); err == nil {
+			t.Fatalf("操作 %s 不应可转入补偿（已终态/缺失须报错保留保护）", opID)
+		}
+	}
+	stage, found, err := f.journal.OperationStage(ctx, "op-missing")
+	if err != nil || found || stage != "" {
+		t.Fatalf("缺失操作应 found=false，实际 stage=%q found=%v err=%v", stage, found, err)
+	}
+}
+
+// TestDownloadCommitPendingRollsBackPlacedReplacementInOrder 启动顺序联调：待提交下载记录
+// 关联的已落位替换操作（旧文件已入备份、行仍活）经 PrepareCommitCompensation 转补偿后由
+// 既有复原协议恢复旧文件（不把未提交的软删前向收口），再收口提交记录写中断失败终态销记。
+func TestDownloadCommitPendingRollsBackPlacedReplacementInOrder(t *testing.T) {
+	f := newJournalFixture(t)
+	ctx := context.Background()
+	storeID, absPath := f.seedStoreRow(t, []byte("old-generation"), "store/work/v.mp4")
+	manifestID := f.realMoveWithOperation(t, "op-dc-order", absPath)
+	f.insertJournalRow(t, "op-dc-order", entity.StageMutationPlaced, storeID, "store/work/v.mp4", f.workDir, []int64{manifestID}, "", 0)
+	f.assertFileGone(t, "store/work/v.mp4")
+
+	taskRow := entity.NewTask()
+	taskRow.SetID(777)
+	taskRow.TaskName = sqlNullString("待提交下载任务")
+	taskRow.Status = 0
+	if err := f.db.Create(taskRow).Error; err != nil {
+		t.Fatalf("播种任务行失败: %v", err)
+	}
+	dc := downloadCommit.NewService(downloadCommit.NewRepository(f.db), func() string { return f.workDir })
+	dc.SetMutationRecovery(f.journal)
+	const execID = "exec-dc-order"
+	if _, err := dc.Register(ctx, downloadCommit.RegisterParams{
+		ExecutionID: execID, TaskID: 777, SiteKey: "pixiv", SiteWorkID: "7007",
+		Mode: entity.DownloadCommitModeMixed, ProtectPaths: []string{"store/work/v.mp4"},
+	}); err != nil {
+		t.Fatalf("登记下载提交记录失败: %v", err)
+	}
+	if err := dc.AttachBackupOperations(ctx, 777, execID, []string{"op-dc-order"}, []string{"store/work/v.mp4"}); err != nil {
+		t.Fatalf("关联替换操作失败: %v", err)
+	}
+
+	// 启动顺序：先加载保护、再认领备份、备份账本收敛（本用例无未决账本）、转补偿、操作记录收口
+	if _, err := dc.LoadProtection(ctx); err != nil {
+		t.Fatalf("加载保护范围失败: %v", err)
+	}
+	if _, err := f.journal.ClaimPendingOperationBackups(ctx); err != nil {
+		t.Fatalf("认领备份失败: %v", err)
+	}
+	if prepared, err := dc.PreparePendingCompensation(ctx); err != nil || prepared != 1 {
+		t.Fatalf("关联操作转补偿失败: prepared=%d err=%v", prepared, err)
+	}
+	if row := f.journalRow(t, "op-dc-order"); row.Stage != string(entity.StageMutationCompensating) {
+		t.Fatalf("通用收口前关联操作应已转 compensating，实际 %s", row.Stage)
+	}
+	closed, err := f.journal.ResolvePendingOperations(ctx)
+	if err != nil || closed != 1 {
+		t.Fatalf("既有复原协议应收口 1 条: closed=%d err=%v", closed, err)
+	}
+	f.assertFileAt(t, "store/work/v.mp4", "old-generation")
+	if f.manifestRow(t, manifestID) != nil {
+		t.Fatalf("复原后备份清单行应被消费删除")
+	}
+	if row := f.journalRow(t, "op-dc-order"); row.Stage != string(entity.StageMutationDone) {
+		t.Fatalf("复原后操作记录应为 done，实际 %s", row.Stage)
+	}
+	if _, deleted, _, _, err := f.psSvc.DeletedStoreRowState(ctx, storeID); err != nil || deleted {
+		t.Fatalf("未提交轮次不得完成软删：行应保持活行 err=%v", err)
+	}
+
+	report, err := dc.RecoverStartup(ctx)
+	if err != nil || report.Scanned != 1 || report.Closed != 1 || report.Failed != 0 {
+		t.Fatalf("提交记录应收口 1 条: %+v err=%v", report, err)
+	}
+	var got struct {
+		Status       int
+		ErrorMessage sql.NullString
+	}
+	if err := f.db.Raw("SELECT status, error_message FROM task WHERE id = ?", 777).Scan(&got).Error; err != nil {
+		t.Fatalf("查询任务行失败: %v", err)
+	}
+	if got.Status != 7 || !got.ErrorMessage.Valid || got.ErrorMessage.String != downloadCommit.InterruptedBeforeCommitMessage {
+		t.Fatalf("待提交轮次应写中断失败终态，实际 %+v", got)
+	}
+	if _, err := downloadCommit.NewRepository(f.db).GetByTaskID(ctx, 777); !errors.Is(err, downloadCommit.ErrRecordNotFound) {
+		t.Fatalf("收口后提交记录应删除: %v", err)
 	}
 }
 

@@ -148,6 +148,9 @@ func AutoMigrate(db *gorm.DB) error {
 		// 资源变更业务操作恢复记录（联合治理方案 §6.1：软删/入库等业务操作的所有权账本，
 		// 无外键、无软删列，纯 AutoMigrate 建表即可——op_id 唯一索引随实体标签声明）
 		entity2.NewResourceMutationJournal(),
+		// 下载提交记录（叶任务一轮正式执行的提交账本：执行编号唯一、任务唯一，无外键/
+		// 无软删列；任务行删除后记录仍须保留以识别保护范围，纯 AutoMigrate 建表）
+		entity2.NewDownloadCommitJournal(),
 		entity2.NewFsmonitorCursor(),
 		// 粘性记忆（交互冲突面的显选记录；独立 KV 表，无外键依赖）
 		entity2.NewStickyMemory(),

@@ -1,0 +1,92 @@
+# downloadCommit 模块说明
+
+## 一句话职责
+
+下载提交记录的数据层：以叶任务为单位，为每轮正式执行登记一个全局唯一的执行编号，持久记录
+待提交/已提交/恢复状态、实际作品与资源、目标叶终态，以及关联的替换备份操作、入库登记行与
+文件保护范围；提供启动保护快照、启动恢复与恢复/执行共用的互斥保护判定。**记录存在即保护**：
+未收口记录关联的叶任务不得重写或删除，关联文件不得被清扫或覆盖。
+
+## 边界
+
+- 与 **taskManager**：任务控制面每个任务对象生成一个执行编号（`StrategyHandle.ExecutionID()`，
+  暂停恢复沿用同一对象同一编号，新对象/新执行轮为新编号）。叶终态落库经本模块
+  `CommitTaskTerminal` 在单事务内核对执行编号、写叶终态并删除已提交记录；任务派发前经
+  `CheckExecutionAllowed` 拒绝有关联未收口记录的叶任务。
+- 与 **resourceMutation**：替换备份操作以 `resource_mutation_journal.op_id` 关联。待提交轮次在
+  通用操作记录收口之前经 `PrepareCommitCompensation` 把关联操作转入 `compensating`（由既有
+  「目标位空闲才复原」协议恢复旧文件）；恢复核验关联操作是否已达 `done`。备份引用保护沿用
+  操作记录确认集（backupGovernance 已登记该引用方），本模块不新增备份引用方。
+- 与 **persistentStore**：入库登记行 ID 关联入库意图；`RecoverIngest` 经 `CommitIngestProtection`
+  投影跳过被未收口提交记录关联的登记行（待提交由本模块在补偿顺序下撤回；已提交只保护文件、
+  永不撤回）。保护范围无法确定（快照 Global）时整轮入库恢复跳过。
+- 与 **backup**：不直接调用备份原语；复原、认领、消费全部沿用 `resourceMutation` 的既有恢复
+  协议与顺序（认领 → 入库登记 → 备份账本收敛 → 转入补偿 → 操作记录收口 → 提交记录收口）。
+- 与 **staging**：`app.go` 暂存启动清扫的归属判活谓词先查保护快照——被保护任务（含任务行已
+  删除）的作用域强制保留，快照全局保护时全部保留。
+- 与 **migration**：新增 `download_commit_journal` 表（无外键、无软删列），随启动
+  `AutoMigrate` 建表；升级时表为空。无外键使任务行删除后记录仍能识别保护范围。
+
+## 表与状态机（`download_commit_journal`）
+
+关键列：`execution_id`（全局唯一）、`task_id`（叶任务唯一：至多一条未处理记录，禁止覆盖）、
+`workdir`、`site_key`/`site_work_id`、`mode`（`work_info_only`/`resource_only`/`mixed`）、
+`phase`、`state`、`target_work_id`、`backup_operation_ids`（JSON）、`ingest_intent_ids`（JSON）、
+`protect_paths`（JSON，相对库根正斜杠）、`actual_work_id`、`resource_id`（可空）、
+`target_status`/`target_error`（`0`=沿用原有跳过收口不写任务行；`6`/`7`/`8`=叶终态数值）、
+`fail_reason`、`recovery_attempts`、`committed_at`。
+
+| 状态 | 含义 | 恢复处置 |
+| --- | --- | --- |
+| `pending` | 已登记，业务事务未提交（`committed_at=0`） | 确认关联替换操作 `done`、撤回全部入库意图后，写本轮中断失败终态并同事务销记；登记后尚无正式改动直接走同路径销记 |
+| `committed` | 业务事务已提交（`committed_at>0`，条件更新命中一行才可提交业务事务） | 保护新文件，按 `target_status` 补写叶终态并同事务销记；`target_status=0` 只销记不改任务行；不得回滚、不得撤回、不得重新下载 |
+| `recovering` | 启动恢复正在处置（尝试次数已递增） | 重复启动按 `committed_at` 分流重试 |
+| `failed` | 最近一次恢复失败（`fail_reason` 留痕） | 记录、备份与文件继续受保护，阻止关联任务重写/删除，下次启动重试 |
+
+状态写全部以 `task_id + execution_id + 状态集` 条件更新并核对命中行数；旧执行编号的关联写、
+提交标记、叶终态写一律零行拒绝。唯一索引另保证执行编号全局唯一、叶任务唯一。
+
+## 对外能力（Service）
+
+| 方法 | 作用 |
+| --- | --- |
+| `NewExecutionID` / `ValidateExecutionID` | 生成/校验执行编号（随机 UUID v4） |
+| `Register(RegisterParams)` | 登记 pending（执行编号、叶任务、站点作品复合键、模式、原目标作品 ID、初始保护路径）；同任务已有记录返回 `ErrRecordExists` |
+| `AttachBackupOperations(taskID, executionID, opIDs, paths)` | 旧文件移动前关联替换备份操作与路径（仅 pending，并集幂等） |
+| `AttachIngestIntents(taskID, executionID, intentIDs, paths)` | 新文件落位前关联全部入库登记行与路径（仅 pending，并集幂等） |
+| `AddProtectPaths(taskID, executionID, paths)` | 追加文件保护范围 |
+| `MarkCommitted(CommitParams)` | **须在调用方业务事务内**：条件更新为 committed 并写实际作品/资源与目标终态；未命中返回错误令调用方整体回滚 |
+| `CommitTaskTerminal(TerminalParams)` | 单事务：核对执行编号与 committed 状态 → 写叶终态 → 删除记录（任务行缺失回滚，返回 `ErrTaskRowMissing`）；无记录时仅做普通终态写库 |
+| `LoadProtection(ctx)` / `Protection()` | 启动加载/读取保护快照（任务、路径、操作标识、入库登记行）+ Global 标志 |
+| `CheckExecutionAllowed` / `CheckPathsAllowed` | 同一套保护判定（`ErrTaskProtected` / `ErrPathProtected` / `ErrProtectionUncertain`） |
+| `ProtectedIngestIntentIDs()` | 入库恢复保护投影（ids + complete；Global 时 complete=false） |
+| `AcquireExecutionScope` / `AcquireRecoveryScope` | 恢复与执行共用：按共享互斥顺序一次取得「作品复合键 + 全部文件键」，持锁后刷新快照并复查（恢复入口不把自身记录当阻断） |
+| `PreparePendingCompensation(ctx)` | 待提交轮次：备份账本收敛之后、`ResolvePendingOperations` 之前，把关联替换操作转 `compensating` |
+| `RecoverStartup(ctx)` | 启动恢复入口（既有操作记录收口之后）：逐记录独立收口，失败保留记录并继续保护；重复调用幂等 |
+
+`Protection` 快照在启动时、以及每次登记/关联/销记后刷新。读取失败、记录缺身份/状态非法/JSON
+损坏时 `Global=true`：任意任务执行与路径保护均拒绝、入库恢复整轮跳过、暂存清扫全部保留，
+直到记录被修复；逐记录恢复仍会处置范围明确的其他记录。
+
+## 装配与启动顺序（app.go）
+
+`DownloadCommitService` 在 `initBaseServices` 创建并注入共享互斥 `MutationLocks`、入库撤回
+（persistentStore）、替换补偿（resourceMutation）；`PersistentStoreService.SetCommitProtection`
+得到保护投影；`TaskDeps.DownloadCommits` 得到保护判定与终态写入。`initAdvancedServices`
+启动序列（fsmonitor 与暂存清扫/任务派发之前）：
+
+1. `DownloadCommitService.LoadProtection`（保护范围先装载）
+2. `MutationJournal.ClaimPendingOperationBackups`（既有：先认领在途备份引用）
+3. `PersistentStoreService.RecoverIngest`（既有；跳过提交记录关联的登记行）
+4. `BackupService.NormalizeFilePaths` + `RecoverPendingOperations`（既有备份账本收敛）
+5. `DownloadCommitService.PreparePendingCompensation`（关联替换操作转补偿）
+6. `MutationJournal.ResolvePendingOperations`（既有：复原旧文件等）
+7. `DownloadCommitService.RecoverStartup`（提交记录收口）
+8. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
+
+## 本阶段边界
+
+本模块已完整实现数据层、启动恢复与保护判定；尚未接入的是阶段 3 的下载执行面接线：下载提交点
+调用 `Register`/`AttachBackupOperations`/`AttachIngestIntents`/`MarkCommitted`（与业务事务同
+进退）、在线重试/删除/清空暂存/续传打开写入器前的保护核对，以及停止与提交权判定。当前记录只
+能由测试或后续阶段写入，启动恢复与保护逻辑已按上述契约可运行。

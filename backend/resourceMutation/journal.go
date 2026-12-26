@@ -445,6 +445,52 @@ func (s *JournalService) ResolvePendingOperations(ctx context.Context) (int, err
 	return closed, nil
 }
 
+// PrepareCommitCompensation 把下载提交记录关联的替换备份操作转入补偿（阶段
+// compensating），随后由 ResolvePendingOperations 按既有「目标位空闲才复原」协议恢复
+// 旧文件。调用时机：启动序列的备份账本收敛之后、ResolvePendingOperations 之前——
+// 未提交轮次的记录必须先转入补偿，否则通用恢复会把尚未提交的软删前向收口为成功。
+// 逐操作校验：缺失、已 committed（不可再撤回）或记录损坏均返回错误，由调用方保留提交
+// 记录与文件继续受保护；已处 compensating 为幂等无操作。
+func (s *JournalService) PrepareCommitCompensation(ctx context.Context, opIDs []string) error {
+	for _, opID := range opIDs {
+		row, err := s.repo.GetByOperationID(ctx, opID)
+		if err != nil {
+			return fmt.Errorf("查询替换操作记录 %s 失败: %w", opID, err)
+		}
+		if row == nil {
+			return fmt.Errorf("%w: %s", ErrMutationJournalNotFound, opID)
+		}
+		stage := entity.ResourceMutationStage(row.Stage)
+		switch stage {
+		case entity.StageMutationCompensating:
+			continue
+		case entity.StageMutationCommitted, entity.StageMutationDone:
+			return fmt.Errorf("替换操作记录 %s 已是终态 %s，无法按未提交轮次撤回", opID, stage)
+		case entity.StageMutationIntent, entity.StageMutationPlacing,
+			entity.StageMutationPlaced, entity.StageMutationVerifyPending:
+			if err := s.repo.UpdateProgress(ctx, opID, entity.StageMutationCompensating, "", 0, nil); err != nil {
+				return fmt.Errorf("替换操作记录 %s 转入补偿失败: %w", opID, err)
+			}
+		default:
+			return fmt.Errorf("替换操作记录 %s 阶段非法: %s", opID, stage)
+		}
+	}
+	return nil
+}
+
+// OperationStage 查询操作记录当前阶段（found=false 表示记录不存在），供下载提交记录恢复
+// 核验关联操作是否已由既有复原协议收口。
+func (s *JournalService) OperationStage(ctx context.Context, opID string) (stage string, found bool, err error) {
+	row, err := s.repo.GetByOperationID(ctx, opID)
+	if err != nil {
+		return "", false, err
+	}
+	if row == nil {
+		return "", false, nil
+	}
+	return row.Stage, true, nil
+}
+
 // resolveRecord 单记录收口：返回是否已收口（记录转入终态或确认无需恢复）。错误=本次无法
 // 判定，记录与引用保持原状待下次启动
 func (s *JournalService) resolveRecord(ctx context.Context, row *entity.ResourceMutationJournal, workDir string) (bool, error) {

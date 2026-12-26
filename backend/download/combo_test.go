@@ -171,6 +171,7 @@ var _ taskManager.StrategyHandle = (*confirmHandle)(nil)
 func (h *confirmHandle) ConfirmMemo() *taskManager.ReplaceConfirmMemo { return h.memo }
 
 func (h *confirmHandle) ResumeRequested() bool { return h.resumeFlag }
+func (h *confirmHandle) ExecutionID() string   { return "test-execution" }
 
 func (h *confirmHandle) SetTerminalRollback(rollback taskManager.TerminalRollback) {
 	h.mu.Lock()

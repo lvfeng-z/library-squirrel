@@ -172,6 +172,7 @@ func (h *fakeHandle) WaitReplaceConfirm(conflicts []taskManager.ConflictInfo) (t
 }
 func (h *fakeHandle) Skip(errMsg string)    {}
 func (h *fakeHandle) ResumeRequested() bool { return false }
+func (h *fakeHandle) ExecutionID() string   { return "test-execution" }
 
 func (h *fakeHandle) Finish() {
 	h.mu.Lock()

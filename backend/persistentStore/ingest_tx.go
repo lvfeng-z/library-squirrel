@@ -243,6 +243,18 @@ func (s *Service) RecoverIngest(ctx context.Context) (int, error) {
 			claimed[id] = struct{}{}
 		}
 	}
+	// 下载提交记录关联的登记行由该记录的启动恢复统一处置（未提交撤回、已提交保护）：
+	// 通用入库恢复必须先跳过保全，不能先行撤回正在提交的文件；保护范围无法确定时整轮跳过
+	if s.commitProtection != nil {
+		intentIDs, complete := s.commitProtection.ProtectedIngestIntentIDs()
+		if !complete {
+			logger.Log.Warnw("入库恢复：下载提交保护范围无法确定，本轮跳过收口保全全部登记行")
+			return 0, nil
+		}
+		for _, id := range intentIDs {
+			claimed[id] = struct{}{}
+		}
+	}
 	rows, err := s.repo.ListIngestJournals(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("查询入库登记行失败: %w", err)

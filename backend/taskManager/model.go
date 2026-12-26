@@ -17,6 +17,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	"github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/base/probe"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/resource"
 	"github.com/library-squirrel/backend/task"
 )
@@ -108,6 +109,9 @@ type TaskDeps struct {
 	// PluginIdentity 插件任务身份窄投影（work_task 领域行仓储实现，装配注入）：树装载时
 	// 一次分块批量读插件身份供通知跳过判定按条目寻址；nil=身份源未装配，一律保守照发通知
 	PluginIdentity PluginIdentitySource
+	// DownloadCommits 下载提交记录的保护判定与叶终态同事务销记（downloadCommit.Service
+	// 实现，app.go 装配）：nil=未装配按既有行为（测试/独立使用）
+	DownloadCommits DownloadCommitCommits
 }
 
 // execHistory 本次执行经历三态（通知跳过判定依据，语义见 ManagedTask.execHistory）
@@ -228,6 +232,9 @@ type ManagedTask struct {
 	stateVersion atomic.Uint64
 	// runRound 本次执行轮次标识（新任务对象/重新执行分配新值），暂停恢复不改变
 	runRound uint64
+	// executionID 本轮执行编号（下载提交记录按它隔离旧轮迟到写回）：每个任务对象生成一次，
+	// 暂停恢复沿用；新对象/重试为新编号。未登记下载提交记录的任务终态写入不依赖它
+	executionID string
 	// parentRef 所属父任务（AddChild 建立），used by setState 增量维护父任务状态计数
 	parentRef atomic.Pointer[ParentTask]
 
@@ -273,6 +280,7 @@ func NewManagedTask(taskId, parentId int64, task *entity.Task, deps *TaskDeps, m
 		semaphore:      semaphore,
 		deps:           deps,
 		task:           task,
+		executionID:    downloadCommit.NewExecutionID(),
 	}
 	// 运行态自任务行 status 起步（语义见构造注释）；actorStarted 保持零值 false:它是 dispatch 的
 	// CAS(false→true) 首派守卫,首次 dispatch 据此投 cmdStart。

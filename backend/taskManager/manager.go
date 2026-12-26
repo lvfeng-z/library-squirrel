@@ -14,6 +14,7 @@ import (
 	"github.com/library-squirrel/backend/base/logger"
 	domain "github.com/library-squirrel/backend/base/model/entity"
 	"github.com/library-squirrel/backend/base/probe"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/shareLock"
 	"github.com/library-squirrel/backend/task"
 )
@@ -283,6 +284,11 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 	if err := ensureTreesCreationFinished(taskById, taskIds); err != nil {
 		return err
 	}
+	// 下载提交记录保护守卫：存在未收口提交记录的叶任务（或保护范围无法确定）整批拒绝派发，
+	// 不创建任务对象、不消费槽位；其余无关任务的请求照常执行（各自装载面独立判定）
+	if err := m.checkDownloadCommitProtection(ctx, tasks); err != nil {
+		return err
+	}
 
 	// 插件身份投影（仅开始/重试装载，一次分块窄投影）：显式开始按当前执行轮次初始化执行
 	// 经历，其中从未实际执行的任务在中断通知跳过判定时按（插件, 条目）寻址契约声明——
@@ -354,7 +360,7 @@ func (m *Manager) loadAndStartTaskTrees(ctx context.Context, taskIds []int64, sk
 				// 已终态，直接持久化当前状态
 				finalState := TaskState(rootTask.Status)
 				if isStableState(finalState) {
-					m.addToPending(unitId, task.TaskStatusEnum(finalState), "")
+					m.addToPending(unitId, task.TaskStatusEnum(finalState), "", "")
 				}
 				continue
 			}
@@ -433,7 +439,35 @@ func (m *Manager) guardTreesForDispatch(ctx context.Context, taskIds []int64) er
 	for _, t := range tasks {
 		taskById[t.ID] = t
 	}
-	return ensureTreesCreationFinished(taskById, taskIds)
+	if err := ensureTreesCreationFinished(taskById, taskIds); err != nil {
+		return err
+	}
+	return m.checkDownloadCommitProtection(ctx, tasks)
+}
+
+// checkDownloadCommitProtection 下载提交记录保护守卫（读库形态，派发/写执行设置前调用）：
+// 装载行内的叶任务（非父任务）任一有未收口提交记录即拒绝整批，错误经 errors.Is 可判定。
+func (m *Manager) checkDownloadCommitProtection(ctx context.Context, tasks []*domain.Task) error {
+	if m.deps == nil || m.deps.DownloadCommits == nil {
+		return nil
+	}
+	blocked := make([]int64, 0)
+	var firstErr error
+	for _, t := range tasks {
+		if classifyTaskUnit(t) == unitParent {
+			continue
+		}
+		if err := m.deps.DownloadCommits.CheckExecutionAllowed(ctx, t.ID); err != nil {
+			blocked = append(blocked, t.ID)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	return fmt.Errorf("任务 %v 暂不可执行: %w", blocked, firstErr)
 }
 
 // processParentUnit 处理一个父任务单元:创建层 claim 父任务后构建其直接子任务（整树加载到 children 供聚合）。
@@ -471,7 +505,7 @@ func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*do
 	if len(parentTask.GetChildren()) == 0 {
 		finalState := m.computeParentFinalState(tasks, actualParentId)
 		if isStableState(finalState) {
-			m.addToPending(actualParentId, task.TaskStatusEnum(finalState), "")
+			m.addToPending(actualParentId, task.TaskStatusEnum(finalState), "", "")
 		}
 		// claim 了但立即终态:回退 claim,避免 parentMap 残留导致重启误判"已在运行"
 		m.mu.Lock()
@@ -2747,7 +2781,7 @@ func (m *Manager) cleanupFinishedTask(mt *ManagedTask) {
 			parentUnlock := parentLockAcquire(parent, "cleanup_finished")
 			_, newParentState, _, _ := parent.RefreshState()
 			if isStableState(newParentState) {
-				m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
+				m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "", "")
 			}
 			parentUnlock()
 
@@ -2796,7 +2830,7 @@ func (m *Manager) cleanupStoppedTree(parentId int64, parent *ParentTask) {
 	parentUnlock := parentLockAcquire(parent, "cleanup_stopped")
 	_, newParentState, _, _ := parent.RefreshState()
 	if isStableState(newParentState) {
-		m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
+		m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "", "")
 	}
 	parentUnlock()
 
@@ -3020,7 +3054,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 	mt.SetOnStateChange(func(taskId int64, oldState, newState TaskState, errMsg string) {
 		// 仅稳定状态写入数据库，瞬态只更新内存和前端（跳过收口回执行前状态，非稳定态天然不落盘）
 		if isStableState(newState) {
-			m.addToPending(taskId, task.TaskStatusEnum(newState), errMsg)
+			m.addToPending(taskId, task.TaskStatusEnum(newState), errMsg, mt.executionID)
 		}
 
 		// 推送状态到前端
@@ -3040,7 +3074,7 @@ func (m *Manager) newManagedTask(t *domain.Task) *ManagedTask {
 				logger.Log.Infof("[TaskManager] 父任务状态刷新: parentId=%d, old=%s, new=%s, finished=%d/%d", parent.taskId, taskStateName(oldParentState), taskStateName(newParentState), finishedCount, total)
 				if oldParentState != newParentState && isStableState(newParentState) {
 					// 父任务无错误信息，传空字符串（清除 error_message）
-					m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "")
+					m.addToPending(parent.taskId, task.TaskStatusEnum(newParentState), "", "")
 				}
 				parentUnlock()
 				// 前端推送在聚合锁外执行：锁内只聚合状态与持久化登记——21k 子任务并发迁移时
@@ -3361,8 +3395,14 @@ func (m *Manager) doFlush() flushOutcome {
 }
 
 // addToPending 添加状态变更:终态即时落盘,非终态进批量通道由 flushLoop 合并刷库。
-// 每次状态写入分配单调持久化版本，通道覆盖与提交发射按版本证明
-func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg string) {
+// 每次状态写入分配单调持久化版本，通道覆盖与提交发射按版本证明。
+// executionID 可传（叶任务的执行编号）：终态写入走下载提交记录的编号核对与同事务销记；
+// 不传（父任务聚合/测试直写）按既有批量状态写入。
+func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg string, executionID ...string) {
+	execID := ""
+	if len(executionID) > 0 {
+		execID = executionID[0]
+	}
 	if isImmediateTerminal(TaskState(status)) {
 		// 终态即时落盘:同步写库,不进批量通道,进程崩溃也不丢失终态
 		unlock := m.pendingLockAcquire("add_terminal")
@@ -3376,11 +3416,19 @@ func (m *Manager) addToPending(taskId int64, status task.TaskStatusEnum, errMsg 
 		// 测点：终态即时写的落库时点与写占用（排序收尾与整轮墙钟对齐的终态锚）
 		terminalSpan := probe.Start("task_terminal", map[string]any{"task_id": taskId, "status": int(status)})
 		gen := m.persistGenSeq.Add(1)
-		if err := m.repo.BatchSetStatus(context.Background(), map[int64]task.StatusUpdate{
-			taskId: {Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
-		}); err != nil {
-			terminalSpan.End(map[string]any{"err": true, "err_msg": err.Error()})
-			logger.Log.Errorf("[TaskManager] 即时写入任务 %d 终态 %d 失败: %v", taskId, status, err)
+		var writeErr error
+		if m.deps != nil && m.deps.DownloadCommits != nil && execID != "" {
+			// 叶终态与提交记录同事务：核对执行编号（旧轮迟到写回被拒绝）、写终态并删除已提交记录
+			writeErr = m.deps.DownloadCommits.CommitTaskTerminal(context.Background(),
+				downloadCommit.TerminalParams{TaskID: taskId, ExecutionID: execID, Status: int(status), ErrorMessage: errMsg})
+		} else {
+			writeErr = m.repo.BatchSetStatus(context.Background(), map[int64]task.StatusUpdate{
+				taskId: {Status: status, ErrorMessage: sql.NullString{String: errMsg, Valid: errMsg != ""}},
+			})
+		}
+		if writeErr != nil {
+			terminalSpan.End(map[string]any{"err": true, "err_msg": writeErr.Error()})
+			logger.Log.Errorf("[TaskManager] 即时写入任务 %d 终态 %d 失败: %v", taskId, status, writeErr)
 			// 终态写失败不滞留状态写入锁：终态行携带新版本回灌批量通道，由后续 flush
 			// 重试直至落库（不静默丢行）；在途等待者随行保留等待提交
 			m.pendingStatusUpdates[taskId] = pendingStatusEntry{

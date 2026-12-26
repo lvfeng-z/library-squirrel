@@ -258,6 +258,9 @@ type StrategyHandle interface {
 	// 队列保留的明确恢复信号在位（恢复经等待队列重新排队后中转不丢失）。执行面据此分叉
 	// 续传（按已落盘偏移续传）与全新执行（重走查重/板块选择/替换链）
 	ResumeRequested() bool
+	// ExecutionID 本轮执行编号（随机 UUID，每个任务对象生成一次；暂停恢复沿用同一编号，
+	// 新执行轮为新编号）。下载提交记录按它登记并与叶终态持久化核对，隔离旧轮迟到写回
+	ExecutionID() string
 }
 
 // InterruptNotifier 暂停/停止命令处理时的执行面通知（可选能力，控制面对策略按类型断言调用）。
@@ -497,6 +500,9 @@ func (h *strategyHandle) Skip(errMsg string) {
 
 // ResumeRequested 本次执行是否为暂停恢复（构造时按进入执行前的实时内存状态置位，见 newStrategyHandle）
 func (h *strategyHandle) ResumeRequested() bool { return h.resumeRequested }
+
+// ExecutionID 本轮执行编号（见 StrategyHandle.ExecutionID）
+func (h *strategyHandle) ExecutionID() string { return h.m.executionID }
 
 // ==== 提交窗互斥协调（阶段4 决策6/计划 §3.3）====
 

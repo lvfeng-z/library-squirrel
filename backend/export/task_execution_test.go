@@ -76,6 +76,7 @@ func (h *fakeStrategyHandle) MarkDrainPhase(in bool)                            
 func (h *fakeStrategyHandle) SoftPauseSignal() <-chan struct{}                          { return nil }
 func (h *fakeStrategyHandle) Skip(errMsg string)                                        {}
 func (h *fakeStrategyHandle) ResumeRequested() bool                                     { return false }
+func (h *fakeStrategyHandle) ExecutionID() string                                       { return "test-execution" }
 
 // blockingExporter 测试桩：Plan 返回基于模型文件的统计，Pack 创建临时文件后阻塞至 ctx 取消。
 type blockingExporter struct {

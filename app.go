@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ import (
 	"github.com/library-squirrel/backend/config"
 	"github.com/library-squirrel/backend/database"
 	"github.com/library-squirrel/backend/download"
+	"github.com/library-squirrel/backend/downloadCommit"
 	"github.com/library-squirrel/backend/duplicate"
 	"github.com/library-squirrel/backend/export"
 	"github.com/library-squirrel/backend/externalapi"
@@ -171,6 +173,9 @@ type App struct {
 	MutationJournal *resourceMutation.JournalService
 	// 操作记录仓储（阶段4 提交窗重验的待恢复查询适配与 MutationJournal 共用同一仓储实例）
 	mutationJournalRepo *resourceMutation.JournalRepository
+	// 下载提交记录（叶任务执行编号隔离、待提交/已提交/恢复状态与文件保护范围）：
+	// 启动保护范围加载、恢复数据层与任务派发/叶终态核对共用本实例
+	DownloadCommitService *downloadCommit.Service
 
 	// 导出产物回灌导入能力（import handler 与 share-receive 任务执行器共用同一实例）
 	manifestIngestor importer.ManifestIngestor
@@ -984,6 +989,14 @@ func (app *App) initBaseServices(dataDir string) {
 	app.PersistentStoreService.SetMutationJournal(app.MutationJournal)
 	app.MutationJournal.SetBackupClaims(app.BackupService)
 	app.MutationJournal.SetStoreRows(app.PersistentStoreService)
+	// 下载提交记录数据层（阶段2）：与软删链/备份共用同一互斥单例；保护投影注入入库恢复面
+	app.DownloadCommitService = downloadCommit.NewService(downloadCommit.NewRepository(app.db), func() string {
+		return app.SettingsService.GetWorkDir()
+	})
+	app.DownloadCommitService.SetMutex(app.MutationLocks)
+	app.DownloadCommitService.SetIngestAborter(app.PersistentStoreService)
+	app.DownloadCommitService.SetMutationRecovery(app.MutationJournal)
+	app.PersistentStoreService.SetCommitProtection(app.DownloadCommitService)
 	app.StoreFileHandler.SetStateResolver(app.PersistentStoreService)
 	// /store/ 状态路由：软删记录的文件在 backup/，按 original_file_path 反查服务
 	app.StoreFileHandler.SetBackupResolver(app.BackupService)
@@ -1254,6 +1267,12 @@ func (app *App) initAdvancedServices() error {
 	} else if n > 0 {
 		logger.Log.Infof("[persistentStore] file_path 分隔符规范化完成，共 %d 条", n)
 	}
+	// 下载提交记录保护范围加载（须先于入库恢复与暂存清扫/任务派发）：未收口提交记录关联的
+	// 叶任务、替换备份操作、入库登记行与文件路径进入保护快照；加载失败时快照转全局保护
+	// （宁停勿写），后续 RecoverIngest 据该投影跳过关联登记行
+	if _, err := app.DownloadCommitService.LoadProtection(context.Background()); err != nil {
+		logger.Log.Warnf("[downloadCommit] 下载提交保护范围加载失败（按全局保护暂停写入与清扫）: %v", err)
+	}
 	// 业务操作记录恢复第一步（须早于入库/备份通用恢复与 fsmonitor/治理启动——计划 §6.3
 	// 「读取未完成业务操作并保护相关引用和路径」）：凡备份账本已提交清单行的未收口记录，
 	// 先认领并把清单行 ID 落入确认集，引用保护随记录持久化先生效
@@ -1282,6 +1301,14 @@ func (app *App) initAdvancedServices() error {
 	if err := app.BackupService.RecoverPendingOperations(context.Background()); err != nil {
 		logger.Log.Warnf("[backup] 落位中断恢复失败（待决现场保留，下次启动重试）: %v", err)
 	}
+	// 下载提交记录的待提交轮次：在操作记录通用收口之前把关联的替换备份操作转入补偿，
+	// 避免通用恢复把尚未提交的软删前向收口为成功；随后由既有的「目标位空闲才复原」协议
+	// 恢复旧文件（与普通软删补偿同一互斥顺序与同一协议）
+	if prepared, err := app.DownloadCommitService.PreparePendingCompensation(context.Background()); err != nil {
+		logger.Log.Warnf("[downloadCommit] 关联替换备份操作转入补偿失败（记录保留，下次启动重试）: %v", err)
+	} else if prepared > 0 {
+		logger.Log.Infof("[downloadCommit] 关联替换备份操作转入补偿 %d 条", prepared)
+	}
 	// 业务操作记录恢复第二步（计划 §6.3「依业务提交标记执行撤回、复原或成功收尾」，在备份
 	// 账本收敛之后执行——先认领备份再依业务标记收口）：placed/verify_pending 记录按行实况
 	// 完成已能确认的软删或保全待决；compensating 记录复原源文件后消费备份；单记录失败不阻断
@@ -1289,6 +1316,15 @@ func (app *App) initAdvancedServices() error {
 		logger.Log.Warnf("[resourceMutation] 操作记录收口失败（待决记录保留，下次启动重试）: %v", err)
 	} else if closed > 0 {
 		logger.Log.Infof("[resourceMutation] 操作记录恢复收口完成，收口 %d 条", closed)
+	}
+	// 下载提交记录启动恢复（既有备份认领/入库恢复/备份账本收敛/操作记录收口之后）：待提交
+	// 记录确认补偿完成后写中断失败终态并同事务销记；已提交记录按目标终态补写并同事务销记；
+	// 失败记录保留并继续保护。须早于 fsmonitor 与暂存清扫/任务派发
+	if report, err := app.DownloadCommitService.RecoverStartup(context.Background()); err != nil {
+		logger.Log.Warnf("[downloadCommit] 下载提交记录启动恢复失败（记录保留待下次启动重试）: %v", err)
+	} else if report.Scanned > 0 {
+		logger.Log.Infof("[downloadCommit] 下载提交记录启动恢复完成：扫描 %d 条，收口 %d 条，失败 %d 条",
+			report.Scanned, report.Closed, report.Failed)
 	}
 	// store 存储目录注册（须先于 fsmonitor 启动——对账扫描根与 USN 缓存种子在监控启动时取注册
 	// 快照）：各业务域的库内持久数据子树在此登记，persistentStore 据白名单代管（落盘校验、指纹、
@@ -1628,6 +1664,8 @@ func (app *App) initAdvancedServices() error {
 			// PluginIdentity 实现 PluginIdentitySource(树装载一次分块窄投影插件任务身份，
 			// 供通知跳过判定寻址；暂停路径不逐任务查库)
 			PluginIdentity: app.workTaskRepo,
+			// DownloadCommits 下载提交记录保护判定与叶终态同事务销记（阶段2 数据层）
+			DownloadCommits: app.DownloadCommitService,
 		},
 		// 任务类型执行面策略表：plugin-download=插件下载（download 模块）、share-receive=分享
 		// 收件拉取（回灌导入，ManifestIngestor 与 import handler 共用同一实例）、export=导出
@@ -1734,7 +1772,22 @@ func (app *App) initAdvancedServices() error {
 			// 谓词装载失败不阻断清扫：任务属主根下作用域宁留勿毁（staging 包内置语义），下次启动重试
 			logger.Log.Warnf("[staging] 装载任务归属判活集合失败: %v", aliveErr)
 		}
-		if err := staging.SweepAtStartup(sweepCtx, workDir, ownerAlive); err != nil {
+		// 保护优先：未收口下载提交记录关联的叶任务（含任务行已删除者）暂存作用域必须保留；
+		// 保护范围无法确定时整轮按全部存活处理（暂停清扫）。谓词装载失败时保持 nil=全保留
+		effectiveAlive := ownerAlive
+		if aliveErr == nil {
+			baseAlive := ownerAlive
+			effectiveAlive = func(scopeKey string) bool {
+				if app.DownloadCommitService.GloballyBlocked() {
+					return true
+				}
+				if id, perr := strconv.ParseInt(scopeKey, 10, 64); perr == nil && app.DownloadCommitService.TaskProtected(id) {
+					return true
+				}
+				return baseAlive(scopeKey)
+			}
+		}
+		if err := staging.SweepAtStartup(sweepCtx, workDir, effectiveAlive); err != nil {
 			logger.Log.Warnf("[staging] 暂存启动清扫失败: %v", err)
 		}
 	}
