@@ -88,6 +88,10 @@ func (s *Service) PublishOutbox(ctx context.Context) OutboxReport {
 			}).Error
 			continue
 		}
+		// 阶段4 验收 A11 强杀点（仅 LIBSQ_TEST_FAULT=outbox_crash_after_deliver 生效，
+		// 未设置环境变量零行为差异）：接收端已消费（唯一键去重落账）、发送方尚未确认
+		// （待发行未删除）——强杀后重启重放由接收端去重，验证只一次业务效果。
+		crashPointAfterOutboxDeliver(row.EventKey)
 		if err := db.Where("id = ?", row.ID).Delete(&entity.DownloadCommitOutbox{}).Error; err != nil {
 			report.Failed++
 			logger.Log.Warnw("下载提交待发事件投递成功但删除待发行失败（下次重放由接收端去重）",

@@ -50,3 +50,40 @@ func TestCrashPointAfterCommitFaultInjection(t *testing.T) {
 		t.Fatalf("子进程退出码应为 %d，实际 %d（output=%s）", faultExitCode, code, out)
 	}
 }
+
+// TestCrashPointNamedPointsFaultInjection A9 补齐强杀点（crash_after_old_moved /
+// crash_after_placed）注入生效子进程自测与未设置零差异父进程断言。
+func TestCrashPointNamedPointsFaultInjection(t *testing.T) {
+	points := []string{faultCrashAfterCommit, faultCrashAfterOldMoved, faultCrashAfterPlaced}
+	for _, point := range points {
+		t.Run(point, func(t *testing.T) {
+			// 父进程：未设置环境变量时调用必须无副作用返回（零行为差异）
+			if err := os.Unsetenv(faultInjectEnvVar); err != nil {
+				t.Fatalf("清理注入开关失败: %v", err)
+			}
+			crashPoint(point)
+
+			// 子进程自测：注入生效时以约定退出码真实终止
+			cmd := exec.Command(os.Args[0], "-test.run=TestCrashPointNamedPointsFaultInjectionChild/"+point, "-test.count=1")
+			cmd.Env = append(os.Environ(), faultTestChildEnv+"=1", faultInjectEnvVar+"="+point)
+			out, err := cmd.CombinedOutput()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("子进程应以注入退出码终止，实际 err=%v output=%s", err, out)
+			}
+			if code := exitErr.ExitCode(); code != faultExitCode {
+				t.Fatalf("子进程退出码应为 %d，实际 %d（output=%s）", faultExitCode, code, out)
+			}
+		})
+	}
+}
+
+// TestCrashPointNamedPointsFaultInjectionChild 子进程入口（真实 os.Exit，不返回）
+func TestCrashPointNamedPointsFaultInjectionChild(t *testing.T) {
+	if os.Getenv(faultTestChildEnv) != "1" {
+		t.Skip("仅子进程模式执行")
+	}
+	logger.Log = zap.NewNop().Sugar()
+	crashPoint(os.Getenv(faultInjectEnvVar))
+	t.Fatalf("注入点应已终止进程，不应执行到此处")
+}

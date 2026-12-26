@@ -643,6 +643,9 @@ func (sess *execSession) commitStaged() error {
 		if err := sess.softDeleteReplacedStores(); err != nil {
 			return err
 		}
+		// 阶段4 验收 A9 强杀点（仅 LIBSQ_TEST_FAULT=crash_after_old_moved 生效，未设置
+		// 环境变量零行为差异）：旧文件已移走（软删+备份移动完成）、入库意图尚未登记。
+		crashPoint(faultCrashAfterOldMoved)
 	}
 
 	// 登记入库意图前的同路径占用核查（跨作品同路径越权拒绝）
@@ -684,6 +687,9 @@ func (sess *execSession) commitStaged() error {
 	if err := sess.deps.StoreIngestor.PlaceIngest(context.Background(), intentIds); err != nil {
 		return sess.abortIngested(intentIds, fmt.Errorf("暂存落位失败: %w", err))
 	}
+	// 阶段4 验收 A9 强杀点（仅 LIBSQ_TEST_FAULT=crash_after_placed 生效，未设置环境变量
+	// 零行为差异）：新文件已落位、业务事务尚未开启（入库意图行仍在，崩溃后可按声明撤回）。
+	crashPoint(faultCrashAfterPlaced)
 
 	// 业务事务：作品信息（混合）+ 建行删登记 + 资源 + 挂载 + 条件提交标记同事务
 	var resourceId int64
