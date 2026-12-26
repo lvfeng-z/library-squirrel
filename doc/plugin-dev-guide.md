@@ -83,7 +83,7 @@ type MyWorkFetcher struct{}
   "version": "1.0.0",
   "author": "author",
   "entryFile": "my_plugin.exe",
-  "contractVersion": 25,
+  "contractVersion": 26,
   "activation": {"type": 1},
   "extensions": {
     "workFetch": [
@@ -109,7 +109,7 @@ type MyWorkFetcher struct{}
 | `description` | string | 否 | 描述 |
 | `entryFile` | string | 条件必填 | 可执行文件名（运行时插件必填，纯 UI 插件不需要） |
 | `activation.type` | number | 是 | `0`=手动激活，`1`=启动时自动激活 |
-| `contractVersion` | number | 是 | 编译期契约版本（主程序据此协商加载，见「契约版本协商」）。**显式手填、不随 SDK 自动跟随**——SDK 升版后须自行改本字段；当前 = 16 |
+| `contractVersion` | number | 是 | 编译期契约版本（主程序据此协商加载，见「契约版本协商」）。**显式手填、不随 SDK 自动跟随**——SDK 升版后须自行改本字段；当前 = 26 |
 | `configSchemaVersion` | number | 否 | 配置 schema 版本（0/缺省=legacy 不管理；启用配置迁移时从 1 起递增，见 8.3）。与 contractVersion 正交：前者管插件配置结构，后者管 host↔plugin 协议 |
 | `settings` | `[SettingDeclaration]` | 否 | 用户可配置项声明，住清单根级（见「settings 用户设置声明」与 8.2）；`extensions` 子对象内出现 `settings` 键（值 `null` 亦然）即判不合格 |
 | `settingsResolver` | `{script, contractVersion}` | 否 | 设置驱动参与度 resolver 声明：`script` 为住插件包根目录的脚本文件名、`contractVersion` 当前唯一受支持值 1；安装时对脚本做在场/体积/语法/默认值 dry-run 校验，见 8.4 |
@@ -210,7 +210,7 @@ type MyWorkFetcher struct{}
 
 ### 契约版本协商
 
-`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 25，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:45`）与 `minSupportedContractVersion`（当前 25，`backend/plugin/extension/loader.go:53`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
+`contractVersion` 是插件与主程序之间的**业务契约版本**（整数），与 go-plugin 的传输层 `ProtocolVersion` 分工（传输握手 / 业务契约）。主程序持有 `currentContractVersion`（当前 26，直接引用 SDK `transport.ContractVersion` 常量，`backend/plugin/extension/loader.go:45`）与 `minSupportedContractVersion`（当前 26，`backend/plugin/extension/loader.go:51`），插件 manifest 声明自己编译时锁定的 `contractVersion`。**该字段是 plugin.json 的显式手填字段，不随 SDK 自动跟随**——SDK 提升 `ContractVersion` 常量后，你必须自行把它改到 plugin.json 里；漏改即被主程序按「过旧」拒载。
 
 **校验**（安装期预检 + 加载期终检，硬拒绝 + 清晰提示）：
 - 插件 `contractVersion` > 主程序 `current` → 插件太新，拒（提示升级主程序）。
@@ -245,6 +245,7 @@ type MyWorkFetcher struct{}
 - 23 — 作品集声明面开放站点侧元数据：`TaskWorkSetDTO` 加五个可选字段——`siteAuthorId`(4)/`siteWorkSetDescription`(5)/`siteUploadTime`(6)/`siteUpdateTime`(7)/`coverSiteWorkId`(8)，语义=站点作者标识/站点简介/站点侧上传时间/站点侧更新时间（毫秒时间戳）/封面作品（集内某件成员的站点作品标识）；全部 optional：不填=不写该列、填空串=清空（时间填 0=清空），作为「作品集站点侧元数据声明面已开放」的能力标识。加字段向前兼容（旧插件不填、线形态零变化），作为该能力标识升版——主程序 `minSupportedContractVersion` 维持 20（既有插件混装载不受影响）；声明契约 23 的插件包对 current<23 的旧宿主仍在加载期被拒。
 - 24 — 取消信号送进插件处理器：SDK `dto.WorkFetcher` 五方法（`Create`/`CreateWorkInfo`/`Retry`/`Pause`/`Stop`）与 Create 可选心跳接口 `HeartbeatCreateFetcher.CreateWithHeartbeat` 各加 `context.Context` 首参，SDK 服务端将调用上下文透传给插件处理器——宿主放弃等待（超时或主动取消）时取消信号随本次调用到达插件，插件据此中断手头的活（此前五个处理器拿不到调用上下文，主程序超时放弃后插件照旧跑完；`Start`/`Resume` 原本即带 ctx，行为不变）。线上协议不变（proto 消息与流形态零改动）。SDK 接口签名更换属源码级破坏（旧编译插件不复用、须随新签名重编）——与第 9、10、12 代同派（源码级破坏即升版并同步上移最低支持），并承第 19、20 代先例立硬边界、不留 20-23 混装载状态：主程序 `minSupportedContractVersion` 同步升 24（声明 23 及以下的插件包在新主程序加载期被拒载并提示升级，捆绑包随之重建）。
 - 25 — 新增 HostService.SubmitTasks 客户端流与可选提交接口，所有流式父任务必须提供 PluginTaskId。线级新增，行为不兼容，最低契约升至 25。旧插件须升级，新插件在旧宿主拒载。
+- 26 — 作品取流与作品信息的调用顺序（契约 26）：宿主先调 Start 或 Resume 取资源流，全部流写满并关闭后，再以本次 RPC 自己的有效调用上下文调 CreateWorkInfo 获取完整作品元数据——插件不得依赖已结束的取流上下文，须能在取流完成后仅凭任务载荷返回非空 Work、与任务一致的站点侧作品身份与非空作品名。CreateWorkInfo 的应答是作品元数据入库的唯一来源，Start/Resume 的 WorkResponse 仅为附带应答，不替代完整元数据；声明 ≤25 的插件不支持该顺序，主程序 minSupportedContractVersion 同步升 26（硬边界，不留 25-26 混装载，旧代拒载并提示升级，捆绑包随之重建）；同代（26）违规应答（空作品、身份不符、必填字段缺失）按插件错误终止任务，不改用取流应答、不在取流前提前保存作品信息。线上协议与 DTO 线形态不变，属调用顺序与应答语义的行为契约。
 <!-- contract-history:end -->
 
 **填法（注意：手填，不自动跟随）**：插件作者须把 SDK 的 `ContractVersion` 常量（`github.com/lvfeng-z/library-squirrel-sdk/transport.ContractVersion`）**显式写进 plugin.json 的 `contractVersion` 字段**——该字段不会随 SDK 升版自动变化，SDK bump 后漏改即被主程序按「过旧」拒载。bump（提升契约版本）只在破坏性变更或新能力族标识时由 SDK 侧发起（删/改字段、删 RPC、改 DTO 结构/RPC 签名/前端 props 契约必 bump；proto 加字段、加 RPC 通常不 bump，但当其**开启一族新能力**（宿主/插件按契约版本识别该能力是否可用，如 v7 周边写面、v13 偏好域）时作为能力标识 bump）。加 RPC 不必然 bump 意味着版本门可能拦不住「同代宿主缺某端点」的组合——运行期探测约定见 5.1「Unimplemented 降级」。
@@ -661,6 +662,15 @@ type StoreSpec struct {
 #### 缩略图
 
 缩略图作为 `Generation=derived` 的 StoreSpec 在 Start 里产出,而非单独接口。从作品元数据/URL 取缩略图字节包装返回;无则不产出该轨(非致命)。**`Format` 不带前导点**(如 `jpg`),主程序构建缩略图路径时自加 dot(见上 StoreSpec 的 Format 前导点约定)。
+
+#### 取流与作品信息的调用顺序（契约 26）
+
+宿主按 **Start（首次）/ Resume（续传）→ 写满并关闭全部流 → CreateWorkInfo** 的顺序调用：`CreateWorkInfo` 在取流结束、流上下文取消之后才发起，由这一次 RPC 自己的调用上下文携带；插件必须能仅凭任务载荷返回完整作品信息，不得依赖取流阶段的 ctx、reader 或临时内存。
+
+- `CreateWorkInfo` 的应答是作品元数据入库的唯一来源：必须含非空 `Work`、与本任务一致的站点侧作品身份（`Work.SiteWorkId`）、非空作品名（`Work.SiteWorkName`）。周边 DTO 同样来自该应答。
+- `Start`/`Resume` 的 `WorkResponse` 只是附带应答，宿主不作为入库数据源；返回空对象或简略名称均可，不得要求宿主用它提前保存作品。
+- 同代（声明 `contractVersion` 26）插件返回空作品、身份不符或缺必填字段的应答，宿主按插件错误终止该任务：不改用取流应答，不在取流前提前保存作品信息。
+- 声明 ≤25 的插件不支持该顺序，主程序加载期拒载（`minSupportedContractVersion = 26`）。
 
 #### CreateWorkInfo 与作品元数据落库
 

@@ -135,6 +135,11 @@ func (sess *execSession) runSectionCombo() comboResult {
 			logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 失败: %v", sess.taskId, err)
 			return sess.comboFail(fmt.Sprintf("创建作品信息失败: %v", err))
 		}
+		// 同代（26）应答违规按插件错误收口：不改用 Start/Resume 的附带应答，不保存残缺作品
+		if verr := ValidateWorkInfoResponse(sess.workTask, workResp); verr != nil {
+			logger.Log.Errorf("[Download] 任务 %d CreateWorkInfo 应答违规: %v", sess.taskId, verr)
+			return sess.comboFail(fmt.Sprintf("创建作品信息失败: %v", verr))
+		}
 		savedWorkId, err := sess.deps.WorkInfoSaver.SaveWorkInfo(sess.runCtx(), sess.task, sess.workTask, workResp)
 		if err != nil {
 			logger.Log.Errorf("[Download] 任务 %d 保存作品信息失败: %v", sess.taskId, err)

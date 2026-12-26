@@ -45,8 +45,10 @@ var (
 const currentContractVersion = pluginsdktransport.ContractVersion
 
 // minSupportedContractVersion 主程序仍兼容的最低插件契约版本；低于此版本的插件拒绝加载。
-// 版本 25 要求流式父任务带标识。
-const minSupportedContractVersion = 25
+// 版本 26 要求作品拉取按「先 Start/Resume 取流并关闭全部流，再调 CreateWorkInfo」的顺序
+// 提供完整作品信息（变更叙述见 SDK 契约版本史 transport.ContractHistory 第 26 条）；
+// v25 及以下不支持该顺序，拒载并提示升级。
+const minSupportedContractVersion = 26
 
 // ValidateContractVersion 校验插件契约版本是否与主程序兼容。
 // pluginContract 为插件声明的契约版本；未声明（=0）视作低于 minSupported，拒绝加载并

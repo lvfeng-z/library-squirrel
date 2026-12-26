@@ -27,6 +27,7 @@
 
 ## 核心概念
 
+- **作品信息应答契约（契约 26）**：`CreateWorkInfo` 应答是作品元数据入库的唯一来源，须含非空 `Work`、与任务一致的站点侧作品身份与非空作品名；同代插件返回违规应答时 `ValidateWorkInfoResponse`（`work_info_contract.go`）按插件错误失败收口，不改用 `Start`/`Resume` 的附带 `WorkResponse`，不保存残缺作品。
 - **执行入口分叉**：按 taskId 查 work_task 行（缺失即失败收口）→ 恢复信号（`handle.ResumeRequested()`，控制面按执行前实时状态==Paused 置位）且暂存目录有轨道文件时走跨重启续传（暂存枚举推导偏移），其余走板块组合（重走查重/板块选择/替换链）。旧模式暂停任务（有未完成行无暂存锚）自动降级全新重下。
 - **暂存模式**：执行前为全部 specs 解析最终路径（最终名前置解析，暂存文件名按 role_seq 三位零填充键——续传定位与清扫不依赖元数据重解析，与最终名解耦）。下载循环写暂存（流写入器带全量 sha256 边写边算），失败轨暂存保留（诊断可见、重试重下覆盖）。
 - **板块模式三态**（runMode）：`None`=仅作品信息（不拉资源、经 Skip 收口不产生终态）/`All`=全量（roles 取插件 universe，空=插件自决）/`Selected`=用户子集；从领域行 `StoreRoles`（NULL→All、空串→None、非空→Selected）+ `IncludeWorkInfo` 派生，每执行查行（板块模式唯一源）。

@@ -13,9 +13,9 @@ import (
 )
 
 // TestValidateContractVersion 契约版本协商矩阵：currentContractVersion 跟随 SDK
-// transport.ContractVersion，minSupportedContractVersion=25（流式父任务必须提供标识，
-// 变更叙述见 SDK 契约版本史 transport.ContractHistory 第 25 条），未声明（=0）视作低于
-// minSupported 拒载。
+// transport.ContractVersion，minSupportedContractVersion=26（作品拉取须先 Start/Resume 取流并
+// 关闭，再调 CreateWorkInfo 取完整作品信息；变更叙述见 SDK 契约版本史 transport.ContractHistory
+// 第 26 条），未声明（=0）视作低于 minSupported 拒载。
 func TestValidateContractVersion(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -24,6 +24,7 @@ func TestValidateContractVersion(t *testing.T) {
 	}{
 		{name: "等于当前版本放行", pluginVersion: pluginsdktransport.ContractVersion, wantErr: nil},
 		{name: "低于最低支持版本拒绝", pluginVersion: minSupportedContractVersion - 1, wantErr: ErrPluginContractTooOld},
+		{name: "旧代 25 拒载", pluginVersion: 25, wantErr: ErrPluginContractTooOld},
 		{name: "等于最低支持版本放行", pluginVersion: minSupportedContractVersion, wantErr: nil},
 		{name: "高于当前版本拒绝", pluginVersion: pluginsdktransport.ContractVersion + 1, wantErr: ErrPluginContractTooNew},
 		{name: "未声明等于零拒载", pluginVersion: 0, wantErr: ErrPluginContractTooOld},
@@ -44,14 +45,14 @@ func TestValidateContractVersion(t *testing.T) {
 	}
 }
 
-// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 25（主动创建与流式父任务标识），
-// 主程序最低支持版本 25（硬边界保持：v24 及以下插件包拒载），任一侧升版须同步更新本基线
+// TestContractVersionBaseline 契约版本双点基线锚定：SDK 当前版本 26（先取流并关闭、再取作品信息），
+// 主程序最低支持版本 26（硬边界保持：v25 及以下插件包拒载），任一侧升版须同步更新本基线
 func TestContractVersionBaseline(t *testing.T) {
-	if pluginsdktransport.ContractVersion != 25 {
-		t.Errorf("SDK 当前契约版本 = %d, 期望 25", pluginsdktransport.ContractVersion)
+	if pluginsdktransport.ContractVersion != 26 {
+		t.Errorf("SDK 当前契约版本 = %d, 期望 26", pluginsdktransport.ContractVersion)
 	}
-	if minSupportedContractVersion != 25 {
-		t.Errorf("最低支持契约版本 = %d, 期望 25", minSupportedContractVersion)
+	if minSupportedContractVersion != 26 {
+		t.Errorf("最低支持契约版本 = %d, 期望 26", minSupportedContractVersion)
 	}
 }
 

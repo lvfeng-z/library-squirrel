@@ -60,12 +60,15 @@ func (f *fakeSiteKeyResolver) ListByIds(ctx context.Context, ids []int64) ([]*en
 }
 
 // fakePluginExec 插件执行器桩:Start 固定返回错误,使查重门槛通过(不弹窗/答复替换)的用例
-// 在下载前失败终止,无需真实的流/存储依赖;CreateWorkInfo 正常返回空响应(仅作品信息用例);
-// startSpecs 非空时 Start 返回预置流集合(derived 重产登记用例)。captureOffsets/captureStartRoles
+// 在下载前失败终止,无需真实的流/存储依赖;CreateWorkInfo 默认返回合规最小作品信息（契约 26），
+// workResp 可覆盖为违规应答做负向断言; startSpecs 非空时 Start 返回预置流集合(derived 重产
+// 登记用例)。calls 记录被调用的方法名（调用顺序断言）；captureOffsets/captureStartRoles
 // 供续传用例捕获下发的偏移/重产角色
 type fakePluginExec struct {
 	createErr   error
 	createdWork bool // CreateWorkInfo 是否被调用(作品信息板块)
+	workResp    *sdkdto.WorkResponse
+	workRespSet bool // workResp 已显式指定（含指定为 nil，做违规应答负向断言）
 	startCalls  int
 	startErr    error
 	startSpecs  []*sdkdto.StoreSpec
@@ -74,18 +77,37 @@ type fakePluginExec struct {
 	resumeSpecs []*sdkdto.StoreSpec
 	resumeResp  *sdkdto.WorkResponse
 	resumeErr   error
+	calls       []string
 
 	captureOffsets    func(offsets []*sdkdto.StoreResumeOffset)
 	captureStartRoles func(roles []string)
 }
 
+// fakeWorkResponseFor 与任务身份一致的合规最小作品信息（非空 Work、同身份、非空作品名）。
+func fakeWorkResponseFor(workTask *entity.WorkTask) *sdkdto.WorkResponse {
+	siteWorkId := "sw1"
+	if workTask != nil && workTask.SiteWorkID.Valid && workTask.SiteWorkID.String != "" {
+		siteWorkId = workTask.SiteWorkID.String
+	}
+	name := "测试作品"
+	return &sdkdto.WorkResponse{Work: &sdkdto.WorkDTO{SiteWorkId: new(siteWorkId), SiteWorkName: new(name)}}
+}
+
 func (e *fakePluginExec) CreateWorkInfo(ctx context.Context, task *entity.Task, workTask *entity.WorkTask) (*sdkdto.WorkResponse, error) {
 	e.createdWork = true
-	return nil, e.createErr
+	e.calls = append(e.calls, "CreateWorkInfo")
+	if e.createErr != nil {
+		return nil, e.createErr
+	}
+	if e.workRespSet {
+		return e.workResp, nil
+	}
+	return fakeWorkResponseFor(workTask), nil
 }
 
 func (e *fakePluginExec) Start(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, storeRoles []string) ([]*sdkdto.StoreSpec, *sdkdto.WorkResponse, error) {
 	e.startCalls++
+	e.calls = append(e.calls, "Start")
 	if e.captureStartRoles != nil {
 		e.captureStartRoles(storeRoles)
 	}
@@ -104,19 +126,22 @@ func (e *fakePluginExec) Stop(ctx context.Context, param *sdkdto.TaskResParam) e
 
 func (e *fakePluginExec) Resume(ctx context.Context, param *sdkdto.TaskResumeParam) ([]*sdkdto.StoreSpec, *sdkdto.WorkResponse, error) {
 	e.resumeCalls++
+	e.calls = append(e.calls, "Resume")
 	if e.captureOffsets != nil {
 		e.captureOffsets(param.StreamOffsets)
 	}
 	return e.resumeSpecs, e.resumeResp, e.resumeErr
 }
 
-// stubWorkInfoSaver 作品信息保存桩
+// stubWorkInfoSaver 作品信息保存桩：calls 记录已保存次数（停止窗口基线里保存不可撤销的凭据）
 type stubWorkInfoSaver struct {
 	savedWorkId int64
 	err         error
+	calls       int
 }
 
 func (s *stubWorkInfoSaver) SaveWorkInfo(ctx context.Context, task *entity.Task, workTask *entity.WorkTask, workResp *sdkdto.WorkResponse) (int64, error) {
+	s.calls++
 	return s.savedWorkId, s.err
 }
 
