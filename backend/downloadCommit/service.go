@@ -96,6 +96,8 @@ type Service struct {
 	mutationRecovery MutationRecovery
 	// outboxPublisher 提交后待发事件的接收端（journal.Service 去重追加适配器）
 	outboxPublisher OutboxPublisher
+	// resourceCompleter 已提交记录恢复后的资源完整度重算（resource.Service）
+	resourceCompleter ResourceCompleter
 }
 
 // NewService 创建下载提交记录服务
@@ -113,6 +115,14 @@ func (s *Service) SetIngestAborter(a IngestAborter) { s.ingestAborter = a }
 
 // SetMutationRecovery 注入替换备份操作记录补偿协作（app.go 装配 resourceMutation.JournalService）
 func (s *Service) SetMutationRecovery(m MutationRecovery) { s.mutationRecovery = m }
+
+// ResourceCompleter 资源完整度重算能力：已提交记录在恢复补写终态后补做提交后的完整度重算。
+type ResourceCompleter interface {
+	RecomputeResourceComplete(ctx context.Context, resourceID int64)
+}
+
+// SetResourceCompleter 注入资源完整度重算能力（app.go 装配 resource.Service）
+func (s *Service) SetResourceCompleter(c ResourceCompleter) { s.resourceCompleter = c }
 
 // RegisterParams 登记一轮正式执行的参数
 type RegisterParams struct {

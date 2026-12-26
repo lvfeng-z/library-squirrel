@@ -283,7 +283,7 @@ func (s *Service) finalizeCommitted(ctx context.Context, rec *entity.DownloadCom
 	if err := validateTargetStatus(rec.TargetStatus); err != nil {
 		return err
 	}
-	return database.WithTransactionContext(ctx, s.repo.DB(), func(tx *gorm.DB) error {
+	if err := database.WithTransactionContext(ctx, s.repo.DB(), func(tx *gorm.DB) error {
 		tx = tx.WithContext(ctx)
 		if rec.TargetStatus != 0 {
 			if _, err := updateTaskTerminal(tx, rec.TaskID, rec.TargetStatus, rec.TargetError); err != nil {
@@ -291,7 +291,15 @@ func (s *Service) finalizeCommitted(ctx context.Context, rec *entity.DownloadCom
 			}
 		}
 		return deleteCommitRecordTx(tx, rec)
-	})
+	}); err != nil {
+		return err
+	}
+	// 提交后、叶终态落库前崩溃会跳过下载执行面的完整度重算；恢复补写终态后补做该遗漏收尾
+	// （幂等重算只按活 store 行计数，不触文件/挂载）。纯信息记录没有资源 ID，直接跳过。
+	if rec.ResourceID.Valid && rec.ResourceID.Int64 > 0 && s.resourceCompleter != nil {
+		s.resourceCompleter.RecomputeResourceComplete(ctx, rec.ResourceID.Int64)
+	}
+	return nil
 }
 
 // deleteCommitRecordTx 按 ID + 执行编号条件销记一行，未命中即失败（由事务整体回滚）

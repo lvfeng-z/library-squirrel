@@ -315,3 +315,52 @@ func TestPendingRecoveryWaitsForBackupOperationCompensation(t *testing.T) {
 		t.Fatal("收口后保护应释放")
 	}
 }
+
+// fakeResourceCompleter 记录恢复后补做的资源完整度重算调用
+type fakeResourceCompleter struct{ calls []int64 }
+
+func (f *fakeResourceCompleter) RecomputeResourceComplete(_ context.Context, resourceID int64) {
+	f.calls = append(f.calls, resourceID)
+}
+
+// TestCommittedRecoveryRecomputesResourceCompleteness 已提交记录在终态落库前崩溃时，恢复除
+// 补写叶终态与销记外还须补做提交后的资源完整度重算（实机 crash_after_commit 复现：缺失时
+// resource_complete 停留 0）。重复恢复幂等不再触发重算。
+func TestCommittedRecoveryRecomputesResourceCompleteness(t *testing.T) {
+	svc, db, _ := newCommitTestService(t)
+	ctx := context.Background()
+	seedTaskRow(t, db, 610, 0)
+	completer := &fakeResourceCompleter{}
+	svc.SetResourceCompleter(completer)
+
+	const execID = "exec-committed-completeness-1"
+	if _, err := svc.Register(ctx, RegisterParams{
+		ExecutionID: execID, TaskID: 610, SiteKey: "pixiv", SiteWorkID: "6010",
+		Mode: entity.DownloadCommitModeMixed, ProtectPaths: []string{"store/work/c/new.jpg"},
+	}); err != nil {
+		t.Fatalf("登记失败: %v", err)
+	}
+	resourceID := int64(9901)
+	commit := CommitParams{TaskID: 610, ExecutionID: execID, ActualWorkID: 88, ResourceID: &resourceID, TargetStatus: 6}
+	if err := database.WithTransaction(db, func(tx *gorm.DB) error { return svc.MarkCommitted(withTx(ctx, tx), commit) }); err != nil {
+		t.Fatalf("提交标记失败: %v", err)
+	}
+	report, err := svc.RecoverStartup(ctx)
+	if err != nil || report.Closed != 1 || report.Failed != 0 {
+		t.Fatalf("已提交记录应恢复收口，实际 %+v err=%v", report, err)
+	}
+	if len(completer.calls) != 1 || completer.calls[0] != resourceID {
+		t.Fatalf("恢复后应补做一次资源完整度重算 resource=%d，实际 %v", resourceID, completer.calls)
+	}
+	if st, _ := taskStatusOf(t, db, 610); st != 6 {
+		t.Fatalf("应按本轮目标写 Finished(6)，实际状态 %d", st)
+	}
+	// 再次恢复幂等：记录已销记，不再触发重算
+	report, err = svc.RecoverStartup(ctx)
+	if err != nil || report.Scanned != 0 {
+		t.Fatalf("重复恢复应幂等无操作，实际 %+v err=%v", report, err)
+	}
+	if len(completer.calls) != 1 {
+		t.Fatalf("重复恢复不应再次重算，实际 %v", completer.calls)
+	}
+}

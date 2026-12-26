@@ -863,8 +863,19 @@ func TestSQLClassifierMetricsSnapshot(t *testing.T) {
 			t.Fatalf("批量分类 %d 失败: %v", i, err)
 		}
 	}
+	// Windows 单调钟粒度下，固定 40 次批量仍可能全部落在同一个时钟跳变内（实测累计为 0）。
+	// 继续追加互异模板直到读数跨过跳变（上限 3 秒），保持"可计量"的原断言语义而不是放宽为
+	// 恒真；正常情况下通常只需追几次。
 	batch := f.classifier.Stats()
+	deadline := time.Now().Add(3 * time.Second)
+	for i := 40; batch.ClassifyMs <= 0 && time.Now().Before(deadline); i++ {
+		q := fmt.Sprintf("SELECT id FROM class_items WHERE tag = 'metrics-batch-%d'", i)
+		if _, err := f.classifier.Classify(ctx, q); err != nil {
+			t.Fatalf("批量分类 %d 失败: %v", i, err)
+		}
+		batch = f.classifier.Stats()
+	}
 	if batch.ClassifyMs <= 0 {
-		t.Fatalf("批量编译后累计端到端耗时应为正，实际 %v", batch.ClassifyMs)
+		t.Fatalf("批量编译后累计端到端耗时应为正，实际 %v（已追加至 %v）", batch.ClassifyMs, time.Now())
 	}
 }

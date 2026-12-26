@@ -39,7 +39,7 @@
 | 状态 | 含义 | 恢复处置 |
 | --- | --- | --- |
 | `pending` | 已登记，业务事务未提交（`committed_at=0`） | 确认关联替换操作 `done`、撤回全部入库意图后，写本轮中断失败终态并同事务销记；登记后尚无正式改动直接走同路径销记 |
-| `committed` | 业务事务已提交（`committed_at>0`，条件更新命中一行才可提交业务事务） | 保护新文件，按 `target_status` 补写叶终态并同事务销记；`target_status=0` 只销记不改任务行；不得回滚、不得撤回、不得重新下载 |
+| `committed` | 业务事务已提交（`committed_at>0`，条件更新命中一行才可提交业务事务） | 保护新文件，按 `target_status` 补写叶终态并同事务销记；有资源 ID 时再补做资源完整度重算（提交后、终态前崩溃会跳过执行面的重算）；`target_status=0` 只销记不改任务行；不得回滚、不得撤回、不得重新下载 |
 | `recovering` | 启动恢复正在处置（尝试次数已递增） | 重复启动按 `committed_at` 分流重试 |
 | `failed` | 最近一次恢复失败（`fail_reason` 留痕） | 记录、备份与文件继续受保护，阻止关联任务重写/删除，下次启动重试 |
 
@@ -62,7 +62,7 @@
 | `ProtectedIngestIntentIDs()` | 入库恢复保护投影（ids + complete；Global 时 complete=false） |
 | `AcquireExecutionScope` / `AcquireRecoveryScope` | 恢复与执行共用：按共享互斥顺序一次取得「作品复合键 + 全部文件键」，持锁后刷新快照并复查（恢复入口不把自身记录当阻断） |
 | `PreparePendingCompensation(ctx)` | 待提交轮次：备份账本收敛之后、`ResolvePendingOperations` 之前，把关联替换操作转 `compensating` |
-| `RecoverStartup(ctx)` | 启动恢复入口（既有操作记录收口之后）：逐记录独立收口，失败保留记录并继续保护；重复调用幂等 |
+| `RecoverStartup(ctx)` | 启动恢复入口（既有操作记录收口之后）：逐记录独立收口，失败保留记录并继续保护；重复调用幂等。已提交记录补写终态后经注入的 `ResourceCompleter`（`resource.Service`）补做 `RecomputeResourceComplete` |
 | `Inspect(taskID, executionID)` | 事务结果未知时按编号复核持久状态（已 committed 则按实际 ID 继续成功收尾，不撤回文件） |
 | `DiscardPendingAfterCompensation(taskID, executionID)` | 本轮确认未提交且补偿完成后删除 pending 记录（不写任务终态；终态由控制面按实际错误写入） |
 | `CloseCommittedWithoutTerminal(taskID, executionID)` | 纯信息提交成功沿用跳过收口（目标终态 0、不写任务行）时按条件销记已 committed 记录 |
@@ -85,7 +85,7 @@
 5. `DownloadCommitService.PreparePendingCompensation`（关联替换操作转补偿）
 6. `MutationJournal.ResolvePendingOperations`（既有：复原旧文件等）
 7. `DownloadCommitService.RecoverStartup`（提交记录收口）
-8. `TaskService.RecomputeParentStatusesFromLeaves`（从叶状态全量重算父任务状态，恢复链写完叶终态后的重聚合）
+8. `app.taskRepo.RecomputeParentStatusesFromLeaves`（从叶状态全量重算父任务状态，恢复链写完叶终态后的重聚合；TaskService 在后续装配阶段才构造，启动早期直接经先行构造的 task 仓储执行）
 9. `DownloadCommitService.PublishOutbox`（待发事件重放：接收端 `journal.AppendOnce` 同事务唯一键去重）
 10. `DownloadCommitService.RetryStagingCleanups`（暂存清理凭据幂等重试；受保护路径暂缓）
 11. 既有 fsmonitor 启动 … 暂存清扫（归属判活谓词叠加保护快照）… 任务派发（入口保护守卫）
@@ -109,7 +109,13 @@
   登记幂等）；事务提交后 `PublishOutbox` 投递，失败保留待发行（attempts/last_error）；启动重放。
   接收端 `journal.Service.AppendOnce` 以 `journal_event_dedupe(event_key 唯一)` 与账行同事务
   去重——投递成功后删除待发行前崩溃导致重复投递只产生一条账行（一次业务效果）。outbox 行独立
-  于提交记录与叶终态销记保留。
+  于提交记录与叶终态销记保留。下载提交的 `work_ingested` 只经此 outbox 落账；提交后的
+  `AfterWorkInfoCommit` 只触发异步同步（作品集序等），不再自行写入库事件，否则一次提交会留下
+  两条账行（实机 smoke2 复现，smoke3 复核为一条）。
+- **已提交记录恢复的完整度补做**：`finalizeCommitted` 在终态与销记事务成功后，若记录带资源 ID，
+  经 `SetResourceCompleter` 注入的 `resource.Service.RecomputeResourceComplete` 幂等重算资源
+  完整度——业务事务成功到终态发布之间崩溃会跳过执行面的 `markResourceComplete`（实机
+  crash_after_commit：修复前 `resource_complete=0`，修复后为按本资源实际缺角色算出的 2）。
 - **暂存清理凭据**（`download_commit_cleanup`，任务唯一）：提交/停止等待/跳过路径的暂存清理
   失败经 `cleanupStagingDir` → `EnqueueStagingCleanup(taskID, stagingRel, cause)` 持久留据；
   启动 `RetryStagingCleanups` 幂等重试（成功后删除凭据，失败累计 attempts/last_error；任务或

@@ -382,6 +382,9 @@ func (sess *execSession) enterCommitWindow() bool {
 				sess.windowExit = comboInterrupted
 				return false
 			}
+			// 提交权已取得：此时停止请求不再生效（由控制面回拒绝原文）；仅供实机测试以屏障
+			// 文件暂停于首次正式变更之前观察该边界，未设置环境变量时零行为差异。
+			waitCommitRightTestBarrier(sess.taskId)
 			return true
 		}
 		// 新增未授权冲突：释放锁（图点 ✚2 前置）并经既有确认机制展示当前新增冲突——

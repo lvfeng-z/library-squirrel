@@ -87,7 +87,7 @@
 - **并发**：多任务终态、多作品入库并发写账，行级 append 由自增 id 保序、无重复（`-race` 并发测试覆盖）。
 
 - **接收端去重追加（阶段3补全）**：`Service.AppendOnce(ctx, eventKey, domain, eventType, subjectID, payload)` 经 `JournalRepository.AppendDeduped` 在同一事务内先插入 `journal_event_dedupe(event_key 唯一)`（冲突即重复投递、不再写账行，返回 false），成功占用后写 `journal_entry` 并回填 `journal_id`。下载 `download_commit_outbox` 的投递端即调用本入口，允许重复投递只产生一次业务效果。
-- **提交期作品信息装饰器（阶段3）**：`SaveWorkInfoTxCommitter`（`ingest_adapter.go`）实现下载提交期的作品信息事务面：`SaveWorkInfoTx` 事务内透传 work.Service 的 `SaveWorkInfoInTx`（不发事件/异步同步）；`AfterWorkInfoCommit(workTask, workResp, workID)` 仅在业务事务提交成功后调用 `AfterSaveWorkInfoCommitted` 并落入库事件（实际作品 ID）。
+- **提交期作品信息装饰器（阶段3）**：`SaveWorkInfoTxCommitter`（`ingest_adapter.go`）实现下载提交期的作品信息事务面：`SaveWorkInfoTx` 事务内透传 work.Service 的 `SaveWorkInfoInTx`（不发事件/异步同步）；`AfterWorkInfoCommit(workTask, workResp, workID)` 仅在业务事务提交成功后调用 `AfterSaveWorkInfoCommitted` 触发异步同步，**不再**自行落库事件——下载提交的 `work_ingested` 由同一业务事务登记的 `download_commit_outbox` 投递并经 `AppendOnce` 去重，避免一次提交留下两条账行（阶段4 实机 smoke2 复现，smoke3 验证仅一条）。
 ## 验证
 
 - 单测：`go test -race -count=1 ./backend/journal/...`（内存 SQLite 依赖 CGO；无 CGO 环境自动 Skip，`journal_test.go:25-36`）。

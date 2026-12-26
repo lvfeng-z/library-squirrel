@@ -1033,6 +1033,8 @@ func (app *App) initBaseServices(dataDir string) {
 	resourceRepo := resource.NewRepository(app.db)
 	resourceStoreRepo := resource.NewResourceStoreRepository(app.db)
 	app.ResourceService = resource.NewService(resourceRepo, resourceStoreRepo, app.PersistentStoreService)
+	// 已提交记录恢复后补做提交后被崩溃跳过的资源完整度重算
+	app.DownloadCommitService.SetResourceCompleter(app.ResourceService)
 
 	// reWorkTag 服务（手动挂联链注入事务执行器与 ns 清单登记——关联写入与清单登记同事务）
 	app.ReWorkTagService = reWorkTag.NewService(reWorkTagRepo, &dbTransactorAdapter{db: app.db}, app.TagNamespaceService)
@@ -1354,9 +1356,14 @@ func (app *App) initAdvancedServices() error {
 		logger.Log.Infof("[downloadCommit] 下载提交记录启动恢复完成：扫描 %d 条，收口 %d 条，失败 %d 条",
 			report.Scanned, report.Closed, report.Failed)
 	}
+	// task 仓储在本处先行构造，供启动父状态重聚合使用；TaskService 在后续装配阶段复用同一实例
+	// （作品任务领域行仓储在 download 模块，taskRepo 建树写/双查读经其注入）。
+	app.workTaskRepo = download.NewWorkTaskRepository(app.db)
+	app.taskRepo = task.NewRepository(app.db, app.workTaskRepo, app.workTaskRepo)
 	// 恢复链写完叶终态后的父状态重聚合：从叶状态重算全部父任务（重算中断后下次启动再次
-	// 全量重算即可补齐；须早于任务派发与前端快照读取）
-	if n, err := app.TaskService.RecomputeParentStatusesFromLeaves(context.Background()); err != nil {
+	// 全量重算即可补齐；须早于 fsmonitor 启动、任务派发与前端快照读取）。此处 TaskService
+	// 尚未装配，直接经仓储执行，不经由为空的 app.TaskService。
+	if n, err := app.taskRepo.RecomputeParentStatusesFromLeaves(context.Background()); err != nil {
 		logger.Log.Warnf("[task] 启动父任务状态重算失败（下次启动重试）: %v", err)
 	} else if n > 0 {
 		logger.Log.Infof("[task] 启动父任务状态重算完成: %d 行", n)
@@ -1571,9 +1578,7 @@ func (app *App) initAdvancedServices() error {
 	// 启动治理巡检后台 goroutine（启动即巡检一次 + 每 24h）
 	app.BackupGovernanceService.Start()
 
-	// task 仓储和服务（作品任务领域行仓储在 download 模块先行构造，taskRepo 建树写/双查读经其注入）
-	app.workTaskRepo = download.NewWorkTaskRepository(app.db)
-	app.taskRepo = task.NewRepository(app.db, app.workTaskRepo, app.workTaskRepo)
+	// task 仓储已在启动恢复链前构造完成，此处不再重建；taskManager 等后续消费者复用同一实例。
 	app.shareTaskRepo = task.NewShareTaskRepository(app.db)
 	// share 收件任务领域行存取（ShareService 创建早于 task 仓储，此处回填）
 	app.ShareService.SetShareTaskStore(app.shareTaskRepo)
@@ -1672,7 +1677,7 @@ func (app *App) initAdvancedServices() error {
 			ingestRecorder,  // 外包入库记账装饰：保存成功后按返回作品 ID 落账（写账失败仅日志）
 		), // 结构化类型满足 download.WorkInfoSaver 注入面
 		// 提交期作品信息：事务内保存 + 业务事务提交后才发异步同步/入库事件
-		WorkInfoTx:          journal.NewSaveWorkInfoTxCommitter(app.WorkService, ingestRecorder),
+		WorkInfoTx:          journal.NewSaveWorkInfoTxCommitter(app.WorkService),
 		WorkLocator:         app.WorkService, // 实现 WorkLocator 接口（续传会话按复合键定位作品）
 		ResourceSaver:       resourceSaverAdapter,
 		WorkDirProvider:     app.SettingsService,
