@@ -734,6 +734,15 @@ func (sess *execSession) commitStaged() error {
 		} else {
 			actualWorkID = sess.workId
 		}
+		// 阶段4 验收 A2 注入（仅 LIBSQ_TEST_FAULT=tx_fail_after_placed_once 生效，一次性）：
+		// 新文件已落位（PlaceIngest 成功）、混合模式作品信息行已在事务内写入后业务事务真实
+		// 失败——行全回滚（原子性，含已写作品信息行），随后按声明撤回落位文件并经失败收口
+		// 销记本轮提交记录（替换链软删受害者由控制面 setFailed 同步复活）。已知失败分支：
+		// 复核查询照常执行，记录仍 pending → 未提交 → 撤回 + 失败收口，不进结果未知分支。
+		if txFailAfterPlacedGate.take() {
+			logger.Log.Warnf("[Download] 任务 %d 注入命中：文件已落位后业务事务失败（已知失败分支）", sess.taskId)
+			return fmt.Errorf("注入：业务事务失败（文件已落位）")
+		}
 		mounts := make([]pendingMount, 0, len(sess.streams))
 		for i, s := range sess.streams {
 			expectedSha := sql.NullString{}

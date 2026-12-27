@@ -91,6 +91,36 @@ func TestFaultGateOnceConsumeSemantics(t *testing.T) {
 	}
 }
 
+// TestTxFailAfterPlacedGateWiring 阶段4 验收 A2「文件落位后事务失败」注入门定向测试：
+// 包级门实例须绑定 tx_fail_after_placed_once 点名（接线防呆），与其余注入点名互不串扰；
+// 未设置环境变量时零行为差异（恒 false）。消费语义（一次性）由 TestFaultGateOnceConsumeSemantics
+// 以同构门覆盖，此处不动包级门状态（包级门在实机进程内消费）。
+func TestTxFailAfterPlacedGateWiring(t *testing.T) {
+	if txFailAfterPlacedGate.name != faultTxFailAfterPlacedOnce {
+		t.Fatalf("包级注入门应绑定点名 %q，实际 %q", faultTxFailAfterPlacedOnce, txFailAfterPlacedGate.name)
+	}
+	if faultTxFailAfterPlacedOnce == faultTxUnknownCommittedOnce || faultTxFailAfterPlacedOnce == faultTxUnknownSkipOnce {
+		t.Fatalf("tx_fail_after_placed_once 点名不得与其余注入点名重合")
+	}
+	if err := os.Unsetenv(faultInjectEnvVar); err != nil {
+		t.Fatalf("清理注入开关失败: %v", err)
+	}
+	local := faultGateOnce{name: faultTxFailAfterPlacedOnce}
+	if local.take() {
+		t.Fatalf("未设置注入开关应恒 false（零行为差异）")
+	}
+	if err := os.Setenv(faultInjectEnvVar, faultTxFailAfterPlacedOnce); err != nil {
+		t.Fatalf("设置注入开关失败: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Unsetenv(faultInjectEnvVar) })
+	if !local.take() {
+		t.Fatalf("点名匹配首次取用应为 true")
+	}
+	if local.take() {
+		t.Fatalf("一次性门消费后应恒 false")
+	}
+}
+
 func TestCrashAfterRecomputeFaultInjection(t *testing.T) {
 	switch os.Getenv(faultTestChildEnv) {
 	case "1":

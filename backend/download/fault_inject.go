@@ -40,6 +40,12 @@ const (
 	//     结果未知 → Skip 收口保留记录交启动恢复核实（不重复提交、不误撤回）。
 	faultTxUnknownCommittedOnce = "tx_unknown_committed_once"
 	faultTxUnknownSkipOnce      = "tx_unknown_skip_once"
+	// tx_fail_after_placed_once：A2「文件落位后事务失败」一次性注入（已知失败分支）——
+	// 新文件已落位（PlaceIngest 成功）后业务事务真实失败（混合模式时作品信息行已在事务内
+	// 写入，失败整体回滚；替换链软删受害者随失败收口由控制面 setFailed 同步复活），随后
+	// 按登记声明撤回落位文件并销记本轮提交记录。与 tx_unknown_* 的差别：不伪造返回边界、
+	// 复核查询照常执行（记录仍 pending → 已知未提交 → 走既有撤回+失败收口路径）。
+	faultTxFailAfterPlacedOnce = "tx_fail_after_placed_once"
 )
 
 // faultExitCode 注入崩溃的进程退出码（非 0/1 约定值，便于与常规失败区分；单测按此断言）
@@ -82,4 +88,5 @@ var (
 	txUnknownCommittedGate = faultGateOnce{name: faultTxUnknownCommittedOnce}
 	txUnknownSkipTxGate    = faultGateOnce{name: faultTxUnknownSkipOnce}
 	txUnknownSkipRecheck   = faultGateOnce{name: faultTxUnknownSkipOnce}
+	txFailAfterPlacedGate  = faultGateOnce{name: faultTxFailAfterPlacedOnce}
 )
