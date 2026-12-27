@@ -770,15 +770,15 @@ func (sess *execSession) commitStaged() error {
 		}
 		return nil
 	})
+	// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=tx_unknown_committed_once 生效，一次性）：
+	// 业务事务已实际提交成功（无真实错误），此处把返回值伪造成错误——驱动「事务返回不明→
+	// 按执行编号复核→已提交→继续成功收口」分支（同进程不撤回文件、不重复入库、记录正常销记）。
+	if txUnknownCommittedGate.take() {
+		logger.Log.Warnf("[Download] 任务 %d 注入命中：事务已提交、返回值伪造成错误（复核分支）", sess.taskId)
+		txErr = fmt.Errorf("注入：提交事务返回错误（实际已提交）")
+	}
 	if txErr != nil {
 		// 事务结果未知时先按编号复核持久状态：已提交则按记录继续成功收口，不得撤回文件。
-		// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=tx_unknown_committed_once 生效，一次性）：
-		// 业务事务已实际提交成功，此处把返回值伪造成错误——驱动「复核已提交→继续成功收口」
-		// 分支（同进程不撤回文件、不重复入库、记录正常销记）。
-		if txUnknownCommittedGate.take() {
-			logger.Log.Warnf("[Download] 任务 %d 注入命中：事务已提交、返回值伪造成错误（复核分支）", sess.taskId)
-			txErr = fmt.Errorf("注入：提交事务返回错误（实际已提交）")
-		}
 		rec, committed, verifyErr := sess.recheckCommittedAfterTxError(execID)
 		if committed {
 			actualWorkID = rec.ActualWorkID
