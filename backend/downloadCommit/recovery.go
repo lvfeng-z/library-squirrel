@@ -51,7 +51,12 @@ type RecoveryReport struct {
 }
 
 // PreparePendingCompensation 在既有备份账本收敛之后、ResolvePendingOperations 之前调用：
-// 把未提交记录关联的替换备份操作转入补偿，防止通用恢复把尚未提交的软删前向收口。
+//   - 把未提交记录关联的替换备份操作转入补偿，防止通用恢复把尚未提交的软删前向收口；
+//   - 随后按登记声明撤回本记录关联的入库意图（cp-replprot1/cp-res1 缺口修复）：placed 点
+//     强杀后新落位文件仍占用受害者目标路径，「目标位空闲才复原」协议会因目标被占用转
+//     verify_pending 且跨重启不收敛——必须先撤回新文件（可续传轨退回暂存）再由复原协议
+//     恢复旧文件（计划 §5「待提交：按原登记撤回新文件、恢复旧文件及挂载」）。
+//
 // 单条记录失败不影响其余记录（记录保留，下次启动重试）；返回已准备好的记录数与首个错误。
 func (s *Service) PreparePendingCompensation(ctx context.Context) (int, error) {
 	workDir := s.getWorkDir()
@@ -68,28 +73,41 @@ func (s *Service) PreparePendingCompensation(ctx context.Context) (int, error) {
 		if rec.Workdir != workDir || rec.CommittedAt > 0 {
 			continue
 		}
-		ops, perr := parseStringListStrict(rec.BackupOperationIDs)
-		if perr != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("任务 %d 备份操作标识不可读: %w", rec.TaskID, perr)
-			}
-			continue
-		}
-		if len(ops) == 0 {
-			continue
-		}
-		if s.mutationRecovery == nil {
-			err = fmt.Errorf("任务 %d 关联了替换备份操作但补偿协作能力未装配", rec.TaskID)
-			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+		act, err := s.prepareOnePendingRecord(ctx, rec)
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		if act {
+			prepared++
+		}
+	}
+	return prepared, firstErr
+}
+
+// prepareOnePendingRecord 单条待提交记录的补偿准备：关联替换备份操作转入 compensating +
+// 按登记声明撤回关联入库意图（新落位文件退回暂存/丢弃，为「目标位空闲才复原」腾出目标位）。
+// 返回是否执行了准备动作（转补偿或撤回意图）；错误=本条无法准备（记录保留继续保护）
+func (s *Service) prepareOnePendingRecord(ctx context.Context, rec *entity.DownloadCommitJournal) (bool, error) {
+	act := false
+	ops, perr := parseStringListStrict(rec.BackupOperationIDs)
+	if perr != nil {
+		err := fmt.Errorf("任务 %d 备份操作标识不可读: %w", rec.TaskID, perr)
+		s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+		return false, err
+	}
+	if len(ops) > 0 {
+		if s.mutationRecovery == nil {
+			err := fmt.Errorf("任务 %d 关联了替换备份操作但补偿协作能力未装配", rec.TaskID)
+			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+			return false, err
+		}
 		// 尚未创建操作记录的标识视为文件移动从未开始（操作记录在移动前持久化）：无需补偿，
 		// 不阻断本轮收口（Attach 后、persistentStore 建记录前崩溃的自动恢复）。
 		kept := make([]string, 0, len(ops))
-		lookupErr := error(nil)
+		var lookupErr error
 		for _, op := range ops {
 			_, found, stageErr := s.mutationRecovery.OperationStage(ctx, op)
 			if stageErr != nil {
@@ -105,26 +123,43 @@ func (s *Service) PreparePendingCompensation(ctx context.Context) (int, error) {
 		}
 		if lookupErr != nil {
 			s.markRecoveryFailed(ctx, rec, lookupErr, rec.RecoveryAttempts)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("任务 %d: %w", rec.TaskID, lookupErr)
+			return false, fmt.Errorf("任务 %d: %w", rec.TaskID, lookupErr)
+		}
+		if len(kept) > 0 {
+			if err := s.mutationRecovery.PrepareCommitCompensationForPendingRecord(ctx, kept); err != nil {
+				s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+				logger.Log.Warnw("下载提交记录关联的替换备份操作转入补偿失败（保留待下次启动重试）",
+					"taskId", rec.TaskID, "executionId", rec.ExecutionID, "error", err)
+				return false, fmt.Errorf("任务 %d: %w", rec.TaskID, err)
 			}
-			continue
+			act = true
 		}
-		if len(kept) == 0 {
-			continue
-		}
-		if err := s.mutationRecovery.PrepareCommitCompensationForPendingRecord(ctx, kept); err != nil {
-			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
-			logger.Log.Warnw("下载提交记录关联的替换备份操作转入补偿失败（保留待下次启动重试）",
-				"taskId", rec.TaskID, "executionId", rec.ExecutionID, "error", err)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("任务 %d: %w", rec.TaskID, err)
-			}
-			continue
-		}
-		prepared++
 	}
-	return prepared, firstErr
+	// 撤回本记录关联的入库意图（新落位文件按登记声明退回暂存/丢弃）：placed 点强杀后新文件
+	// 仍占用受害者目标路径，不先撤回则复原协议「目标位空闲才复原」转 verify_pending 跨重启
+	// 不收敛（计划 §5「待提交：按原登记撤回新文件、恢复旧文件及挂载」）。意图不存在（未登记/
+	// 已撤回/已消费）时幂等无操作
+	intents, ierr := parseIntentIDs(rec.IngestIntentIDs)
+	if ierr != nil {
+		err := fmt.Errorf("任务 %d: %w", rec.TaskID, ierr)
+		s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+		return false, err
+	}
+	if len(intents) > 0 {
+		if s.ingestAborter == nil {
+			err := fmt.Errorf("任务 %d 关联入库意图但撤回能力未装配", rec.TaskID)
+			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+			return false, err
+		}
+		if err := s.ingestAborter.AbortIngest(ctx, intents); err != nil {
+			s.markRecoveryFailed(ctx, rec, err, rec.RecoveryAttempts)
+			logger.Log.Warnw("下载提交待提交记录关联的入库意图撤回失败（保留待下次启动重试）",
+				"taskId", rec.TaskID, "executionId", rec.ExecutionID, "error", err)
+			return false, fmt.Errorf("任务 %d 撤回关联入库意图失败: %w", rec.TaskID, err)
+		}
+		act = true
+	}
+	return act, nil
 }
 
 // RecoverStartup 启动恢复入口（在既有备份认领、入库恢复、备份账本收敛与业务操作记录

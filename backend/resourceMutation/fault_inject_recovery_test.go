@@ -191,6 +191,10 @@ func (s *recoveryStoreRowsStub) CompleteSoftDeleteForRecovery(ctx context.Contex
 	return false, nil
 }
 
+func (s *recoveryStoreRowsStub) ReviveCompensatedRow(ctx context.Context, storeID int64, filePath string, backupID int64) (bool, error) {
+	return false, nil
+}
+
 func (s *recoveryStoreRowsStub) mark() {
 	if s.markerPath == "" {
 		return

@@ -61,7 +61,7 @@
 | `CheckExecutionAllowed` / `CheckPathsAllowed` | 同一套保护判定（`ErrTaskProtected` / `ErrPathProtected` / `ErrProtectionUncertain`） |
 | `ProtectedIngestIntentIDs()` | 入库恢复保护投影（ids + complete；Global 时 complete=false） |
 | `AcquireExecutionScope` / `AcquireRecoveryScope` | 恢复与执行共用：按共享互斥顺序一次取得「作品复合键 + 全部文件键」，持锁后刷新快照并复查（恢复入口不把自身记录当阻断） |
-| `PreparePendingCompensation(ctx)` | 待提交轮次：备份账本收敛之后、`ResolvePendingOperations` 之前，把关联替换操作转 `compensating` |
+| `PreparePendingCompensation(ctx)` | 待提交轮次：备份账本收敛之后、`ResolvePendingOperations` 之前，把关联替换操作转 `compensating`，并按登记声明撤回关联入库意图（新落位文件退回暂存/丢弃——placed 点强杀后新文件占用受害者目标路径，不先撤回则复原协议转 verify_pending 跨重启不收敛；计划 §5「待提交：按原登记撤回新文件、恢复旧文件及挂载」） |
 | `RecoverStartup(ctx)` | 启动恢复入口（既有操作记录收口之后）：逐记录独立收口，失败保留记录并继续保护；重复调用幂等。已提交记录补写终态后经注入的 `ResourceCompleter`（`resource.Service`）补做 `RecomputeResourceComplete` |
 | `Inspect(taskID, executionID)` | 事务结果未知时按编号复核持久状态（已 committed 则按实际 ID 继续成功收尾，不撤回文件） |
 | `DiscardPendingAfterCompensation(taskID, executionID)` | 本轮确认未提交且补偿完成后删除 pending 记录（不写任务终态；终态由控制面按实际错误写入） |
@@ -82,7 +82,7 @@
 2. `MutationJournal.ClaimPendingOperationBackups`（既有：先认领在途备份引用）
 3. `PersistentStoreService.RecoverIngest`（既有；跳过提交记录关联的登记行）
 4. `BackupService.NormalizeFilePaths` + `RecoverPendingOperations`（既有备份账本收敛）
-5. `DownloadCommitService.PreparePendingCompensation`（关联替换操作转补偿）
+5. `DownloadCommitService.PreparePendingCompensation`（关联替换操作转补偿 + 撤回关联入库意图）
 6. `MutationJournal.ResolvePendingOperations`（既有：复原旧文件等）
 7. `DownloadCommitService.RecoverStartup`（提交记录收口）
 8. `app.taskRepo.RecomputeParentStatusesFromLeaves`（从叶状态全量重算父任务状态，恢复链写完叶终态后的重聚合；TaskService 在后续装配阶段才构造，启动早期直接经先行构造的 task 仓储执行）
@@ -124,7 +124,9 @@
   （同步替换复原），再读 `TerminalRollbackReporter.TerminalRollbackError` 与会话
   `ingestAbortErr`；任一失败（撤回入库失败/替换复原失败）即**保留 pending 记录**与保护范围，
   下次启动 `PreparePendingCompensation` 用 `PrepareCommitCompensationForPendingRecord` 把
-  committed 的替换操作也转为补偿后由既有复原协议重试，`RecoverStartup` 再次撤回意图并写终态。
+  committed 的替换操作也转为补偿、并先按登记声明撤回关联入库意图（新落位文件退回暂存，
+  腾出受害者目标位），由既有复原协议重试复原旧文件并复活受害行，`RecoverStartup` 再次
+  撤回意图（幂等）并写终态。
   操作记录尚不存在（Attach 之后、persistentStore 建账之前崩溃）视为旧文件移动未开始，自动
   恢复收口（不因缺失操作永久滞留）。
 - **事务结果未知**：事务报错后 `recheckCommittedAfterTxError` 用不带事务的默认连接池上下文

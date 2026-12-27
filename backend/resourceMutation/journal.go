@@ -101,6 +101,11 @@ type MutationStoreRows interface {
 	// 操作记录业务提交标记（stage=committed、committed_at）同事务。返回是否写入（CAS 零行=
 	// 行已被其他操作完成/路径漂移，调用方保全待决）
 	CompleteSoftDeleteForRecovery(ctx context.Context, opID string, storeID int64, filePath string, backupID int64) (bool, error)
+	// ReviveCompensatedRow 补偿复原后复活软删受害行（「行+账+文件」同生共死）：守卫式复活
+	// （行已删+行内引用指向本操作备份+路径一致才写——deleted_at=0、backup_id 置空），解除
+	// 对备份清单行的外键引用使备份可消费。返回是否写入（0 行=行已被他方处理/已复活，调用方
+	// 按实况收口，不阻断复原后的备份消费）
+	ReviveCompensatedRow(ctx context.Context, storeID int64, filePath string, backupID int64) (bool, error)
 }
 
 // JournalRepository 操作恢复记录仓储（resource_mutation_journal 自有账本）
@@ -675,8 +680,10 @@ func (s *JournalService) catchUpCommittedMarker(ctx context.Context, row *entity
 }
 
 // resolveCompensating compensating 记录收口（明确失败的补偿续行）：认领备份后按「目标位
-// 空闲才复原」复原源文件，复原成功即消费备份收口（失败终态保留 fail_reason）；目标位被
-// 占用（禁止覆盖纪律）或备份不可认领时保全待决
+// 空闲才复原」复原源文件；复原成功即把仍按本操作备份保持软删的受害行一并复活（整笔业务
+// 事务未提交的局部软删不构成最终状态——「行+账+文件」同生共死，cp-oldmoved1 缺口修复：
+// 行内 backup_id 置空同时解除备份清单行的外键引用，使备份可被消费删除），随后消费备份
+// 收口（失败终态保留 fail_reason）；目标位被占用（禁止覆盖纪律）或备份不可认领时保全待决
 func (s *JournalService) resolveCompensating(ctx context.Context, row *entity.ResourceMutationJournal, storeID int64,
 	victimPath string, workDir string, backupID int64, claimable bool) (bool, error) {
 	if !claimable {
@@ -705,15 +712,34 @@ func (s *JournalService) resolveCompensating(ctx context.Context, row *entity.Re
 		s.markVerifyPending(ctx, row, "补偿复原目标位被占用（两边文件保留），保全待决")
 		return false, nil
 	}
-	// 复原成功：消费式删除备份清单行（本操作行内引用从未写入，无外键牵连）；删除失败交
-	// 治理保留期清理（文件已移走，清单行为缺失行），记录按失败收口不再阻塞
+	// 复原成功：仍按本操作备份保持软删的受害行随文件一并复活（守卫式 CAS：行已删+引用指向
+	// 本操作备份+路径一致才写）。零行=行已活或已被他方处理——文件已在源位，按实况收口不阻断
+	revived, rerr := s.storeRows.ReviveCompensatedRow(ctx, storeID, victimPath, backupID)
+	if rerr != nil {
+		return false, fmt.Errorf("补偿后受害行复活失败: %w", rerr)
+	}
+	if !revived {
+		if found, deleted, rowBackupID, rowPath, serr := s.storeRows.DeletedStoreRowState(ctx, storeID); serr != nil {
+			logger.Log.Warnw("补偿后受害行状态复核失败（继续按复原实况收口）", "opId", row.OpID, "storeId", storeID, "error", serr)
+		} else if found && deleted && rowBackupID != backupID {
+			// 行已删但引用指向他方备份：本操作不得替他方处置该行，保全待决（文件已在源位，
+			// 备份清单行保留引用保护，下次启动重判）
+			s.markVerifyPending(ctx, row, fmt.Sprintf("受害行引用指向他方备份（rowBackup=%d）无法证明归属，保全待决", rowBackupID))
+			return false, nil
+		} else {
+			logger.Log.Infow("操作记录恢复：受害行复活守卫未命中（行已活或已被他方处理），按文件实况继续收口",
+				"opId", row.OpID, "storeId", storeID, "rowFound", found, "rowDeleted", deleted, "rowPath", rowPath)
+		}
+	}
+	// 复原成功：消费式删除备份清单行（复活已解除行内引用，无外键牵连）；删除失败交治理
+	// 保留期清理（文件已移走，清单行为缺失行），记录按失败收口不再阻塞
 	if err := s.backupClaims.DeleteBackup(ctx, backupID); err != nil {
 		logger.Log.Warnw("补偿复原成功但备份清单行删除失败（交治理保留期清理）", "opId", row.OpID, "backupId", backupID, "error", err)
 	}
 	if err := s.repo.UpdateProgress(ctx, row.OpID, entity.StageMutationDone, "", 0, nil); err != nil {
 		return false, err
 	}
-	logger.Log.Infow("操作记录恢复：补偿复原完成（文件已回源位、备份已消费），按失败收口", "opId", row.OpID, "storeId", storeID, "backupId", backupID)
+	logger.Log.Infow("操作记录恢复：补偿复原完成（文件已回源位、受害行复活、备份已消费），按失败收口", "opId", row.OpID, "storeId", storeID, "backupId", backupID, "victimRevived", revived)
 	return true, nil
 }
 

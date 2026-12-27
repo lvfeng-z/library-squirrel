@@ -592,10 +592,28 @@ func (s *Service) Save(ctx context.Context, work *entity2.Work) error {
 	return s.repo.Create(ctx, work)
 }
 
-// UpdateById 更新作品
+// UpdateById 更新作品（阶段4 写面治理：手动编辑与提交窗互斥——replace-reverify4 缺口修复，
+// 「提交窗内 Work.Update 独立编辑被本轮响应覆盖」）。资源变更共享互斥在位时，编辑按作品
+// 复合键取得互斥（与下载提交窗/软删链/回收站同一单例，同一作品的变更依次执行）：提交窗
+// 持有该键期间编辑等待，窗口结束后编辑生效（用户编辑后到，不被本轮提交响应覆盖）；窗口
+// 内到达的编辑也不落进提交事务中间态。无稳定复合键身份（历史行/站点行缺失）无互斥面，
+// 按原链路直接更新。锁等待期间不持数据库连接（database.md 纪律）
 func (s *Service) UpdateById(ctx context.Context, work *entity2.Work) error {
 	if work.ID == 0 {
 		return ErrWorkIdRequired
+	}
+	if s.mutationLocks != nil {
+		workKey, kerr := s.WorkLockKeyOf(ctx, work.ID)
+		if kerr != nil {
+			return kerr
+		}
+		if workKey != "" {
+			guard, aerr := s.mutationLocks.Acquire(ctx, workKey)
+			if aerr != nil {
+				return fmt.Errorf("作品编辑等待资源互斥失败: %w", aerr)
+			}
+			defer guard.Release()
+		}
 	}
 	return s.repo.Updates(ctx, work)
 }

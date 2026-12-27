@@ -56,6 +56,9 @@ type Repository interface {
 	SoftDeleteAliveRowWithBackup(ctx context.Context, id int64, filePath string, backupId int64) (int64, error)
 	// LinkBackupToDeletedRow 已删行补写备份引用（守卫式：已删+引用空+路径一致才写），返回是否写入
 	LinkBackupToDeletedRow(ctx context.Context, id int64, filePath string, backupId int64) (bool, error)
+	// ReviveCompensatedRow 补偿复原后复活软删受害行（守卫式：已删+引用指向本操作备份+路径一致
+	// 才复活），返回是否写入（0 行=守卫未命中，调用方按实况收口）
+	ReviveCompensatedRow(ctx context.Context, id int64, filePath string, backupId int64) (bool, error)
 	// ExistsByFilePath 检查文件路径是否已存在记录
 	ExistsByFilePath(ctx context.Context, filePath string) bool
 	// NormalizeFilePaths 将 file_path 反斜杠统一为正斜杠（数据规范化迁移，幂等）
@@ -989,6 +992,14 @@ func (s *Service) DeletedStoreRowState(ctx context.Context, storeID int64) (rowF
 // LinkBackupToDeletedRow 已删行补写备份引用（守卫式）——实现 resourceMutation.MutationStoreRows
 func (s *Service) LinkBackupToDeletedRow(ctx context.Context, storeID int64, filePath string, backupID int64) (bool, error) {
 	return s.repo.LinkBackupToDeletedRow(ctx, storeID, filePath, backupID)
+}
+
+// ReviveCompensatedRow 补偿复原后复活软删受害行（「行+账+文件」同生共死）——实现
+// resourceMutation.MutationStoreRows：compensating 记录的旧文件已复原回源位后，仍按本操作
+// 备份保持软删的受害行随文件一并复活（整笔业务事务未提交的局部软删不构成最终状态）；
+// 行内 backup_id 置空同时解除对备份清单行的外键引用，使备份可被消费删除
+func (s *Service) ReviveCompensatedRow(ctx context.Context, storeID int64, filePath string, backupID int64) (bool, error) {
+	return s.repo.ReviveCompensatedRow(ctx, storeID, filePath, backupID)
 }
 
 // CompleteSoftDeleteForRecovery 完成已确认归属的未竟软删（启动恢复自动收口，修订 R1）——

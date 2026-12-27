@@ -195,6 +195,23 @@ func (r *PersistentStoreRepository) LinkBackupToDeletedRow(ctx context.Context, 
 	return result.RowsAffected > 0, result.Error
 }
 
+// ReviveCompensatedRow 补偿复原后复活软删受害行（启动恢复 compensating 收口，
+// 「行+账+文件」同生共死——cp-oldmoved1 缺口修复）：守卫式单条 UPDATE——行已删、行内
+// 备份引用指向本操作备份、行内路径与操作记录受害路径一致才复活（deleted_at=0、backup_id
+// 置空，解除对备份清单行的外键引用使备份可消费）。返回是否写入（0 行=行已被他方处理或
+// 已复活，调用方按实况收口，不阻断复原后的备份消费）。dbFromCtx 模式可入事务
+func (r *PersistentStoreRepository) ReviveCompensatedRow(ctx context.Context, id int64, filePath string, backupId int64) (bool, error) {
+	result := r.dbFromCtx(ctx).WithContext(ctx).
+		Unscoped().
+		Model(new(domain.PersistentStore)).
+		Where("id = ? AND deleted_at > 0 AND backup_id = ? AND file_path = ?", id, backupId, filePath).
+		Updates(map[string]any{
+			"deleted_at": 0,
+			"backup_id":  nil,
+		})
+	return result.RowsAffected > 0, result.Error
+}
+
 // NormalizeFilePaths 将 file_path 中的反斜杠统一为正斜杠（符合存储规范）
 // 幂等：无反斜杠时无操作。返回受影响行数
 func (r *PersistentStoreRepository) NormalizeFilePaths(ctx context.Context) (int64, error) {

@@ -484,13 +484,25 @@ func (m *Manager) processParentUnit(tasks []*domain.Task, taskById map[int64]*do
 	}
 
 	// 创建层 claim:赢家构建子任务;输者(父单元已在运行)复用 parentTask,按请求范围补派——
-	// 整树 Start(leafSet 空)补派从未派发的滞留兄弟,单独请求叶子(leafSet 非空)重纳请求叶子
+	// 整树 Start/Resume(leafSet 空,skipTerminal=true)补派从未派发的滞留兄弟;单独请求叶子
+	// (leafSet 非空)重纳请求叶子;整树重试(leafSet 空,skipTerminal=false)按重试语义逐叶重派
+	// (终态重建重跑、暂停恢复、驻留未派发补投)——与冷载重试同语义,不得静默零派发
+	// (tree-mixed2 缺口修复:父/叶仍驻留内存 Paused 时整树重试零派发)
 	parentTask, created := m.claimParent(actualParentId, parentTaskName)
 	if !created {
-		// 父单元已在运行:整树 Start(leafSet 空)不重复加载、不重跑终态子任务(重试语义),
-		// 仅补派整树加载驻留但从未派发的兄弟;单独请求叶子(leafSet 非空)重纳请求叶子
+		// 父单元已在运行:整树 Start/Resume(leafSet 空)不重复加载;重试语义(skipTerminal=false)
+		// 整树重派;单独请求叶子(leafSet 非空)重纳请求叶子
 		if len(leafSet) == 0 {
-			return m.collectUndispatchedChildren(parentTask)
+			if skipTerminal {
+				return m.collectUndispatchedChildren(parentTask)
+			}
+			treeLeaves := make(map[int64]struct{}, len(parentTask.GetChildren())+4)
+			for _, t := range tasks {
+				if t.Pid.Valid && t.Pid.Int64 == actualParentId {
+					treeLeaves[t.GetID()] = struct{}{}
+				}
+			}
+			return m.reinjectLeaves(parentTask, taskById, treeLeaves, identities)
 		}
 		return m.reinjectLeaves(parentTask, taskById, leafSet, identities)
 	}
@@ -552,10 +564,12 @@ func (m *Manager) collectUndispatchedChildren(parent *ParentTask) []*ManagedTask
 // 终态子任务(Finished/Failed,已从 taskMap 清理、actor 已退出):buildOrReuseChild 重建新对象,
 // AddChild 覆盖 children 中的旧终态对象,返回者统一交 dispatch 重跑。
 // 从未派发的子任务(Created 且 actor 未启动,叶子单启路径驻留):直接返回交 dispatch 补投 cmdStart。
-// 其余非终态子任务(Paused/Processing/Waiting 等,仍在 taskMap 且已派发)一律跳过:
-//  1. Paused 的恢复由 ResumeTaskTrees 经 resolveTargets 内存路径直接投 cmdResume,不经本路径;
-//  2. 对运行中任务重投开始会重入其查重/板块组合执行,破坏运行中任务;
-//  3. 对 Processing/Waiting "开始"属幂等/语义模糊,跳过最安全。
+// 已派发且暂停的子任务(Paused/Pausing,仍在 taskMap 等待恢复):纳入派发——dispatch 对暂停者
+// 投 cmdResume(与赢家路径复用内存对象后 dispatch 的行为、与冷载 Paused 行经恢复信号的续传
+// 语义一致;tree-mixed2 缺口修复:整树重试遇内存 Paused 成员零派发)。
+// 其余非终态子任务(Processing/Waiting 等)一律跳过:
+//  1. 对运行中任务重投开始会重入其查重/板块组合执行,破坏运行中任务;
+//  2. 对 Processing/Waiting "开始"属幂等/语义模糊,跳过最安全。
 func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.Task, leafSet map[int64]struct{}, identities map[int64]PluginTaskIdentity) []*ManagedTask {
 	out := make([]*ManagedTask, 0, len(leafSet))
 	for leafId := range leafSet {
@@ -573,8 +587,17 @@ func (m *Manager) reinjectLeaves(parent *ParentTask, taskById map[int64]*domain.
 			out = append(out, child)
 			continue
 		}
+		child, ok := parent.GetChild(leafId)
+		if !ok {
+			continue
+		}
 		// 从未派发(整树加载驻留):交 dispatch 补投 cmdStart
-		if child, ok := parent.GetChild(leafId); ok && !child.actorStarted.Load() && child.GetState() == TaskStateCreated {
+		if !child.actorStarted.Load() && child.GetState() == TaskStateCreated {
+			out = append(out, child)
+			continue
+		}
+		// 已派发且暂停:交 dispatch 投 cmdResume(恢复语义,重试与恢复对暂停成员同一收口)
+		if s := child.GetState(); s == TaskStatePaused || s == TaskStatePausing {
 			out = append(out, child)
 		}
 	}

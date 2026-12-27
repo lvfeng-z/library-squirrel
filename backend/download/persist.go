@@ -408,7 +408,16 @@ func (sess *execSession) enterCommitWindow() bool {
 			sess.windowExit = comboFinished
 			return false
 		}
-		// 替换答复：授权已并入记忆（WaitReplaceConfirm 并集只增不减），重新取锁再次重验
+		// 替换答复：授权已并入记忆（WaitReplaceConfirm 并集只增不减），重新取锁再次重验。
+		// 窗口重验的替换授权与下载前查重路径同权（replace-reverify4 缺口修复）：回填会话
+		// 替换位（目标=冲突作品 ID），使提交走替换链（先软删目标旧 store 并备份）——不回填
+		// 时提交按新建链路落位，被同路径占用核查以「跨作品同路径越权」拒绝，该侧「替换」
+		// 操作不可达
+		if len(conflicts) > 0 && conflicts[0].WorkID > 0 {
+			sess.workId = conflicts[0].WorkID
+			sess.isReplace = true
+			sess.existingWorkId = 0
+		}
 	}
 }
 

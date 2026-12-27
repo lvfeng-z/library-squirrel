@@ -36,6 +36,7 @@
 - **WorkRestorer**：work 实现 recycleBin 的 WorkRestorer 接口（`SoftDeleteWork` / `GetDeletedWork` / `RestoreDeletedWork` / `ListRevivableWorkStores` / `ListDeletedBefore` / `DeleteWorkAndSurroundingData` / `GetBySiteAndSiteWorkID`），回收站复原/彻底删除/TTL 的原子能力提供方。
 - **复活集=同键最新死代**：`RestoreWorkStores`/`ListRevivableWorkStores`（内部 `deriveRevivableStores`）按挂载键 (resource_id, store_type, store_seq) 取最新死代（argmax deleted_at）——关联保留形态下同键多代（替换/merge 残留）无差别复活会令双活行同 file_path 撞部分唯一索引、备份文件还原互相覆盖；作品软删链最后处置的一代即删除时活代，更早代保持死态归回收站文件条目。`ListWorkStoresIncludeDeleted`（全量含删）保留给彻底删除链的备份收集。
 - **软删除资源互斥（联合治理方案阶段5）**：`SoftDeleteWork` 在受害者预读之后取得 作品复合键（`WorkLockKeyOf`，resourceMutation.WorkLockKey）+ 受害者文件键 的整体互斥（共享 `resourceMutation.Mutex` 单例，`SetMutationLocks`/`SetWorkDirGetter` 装配），锁内重读派生后经持锁原语（`StoreLockedDeleter.DeleteWithBackupSourceLocked`，persistentStore 实现）软删并覆盖到 work 软删事务完成——与下载/导入提交窗、回收站、合并对同一作品/路径的变更依次执行。互斥未装配（nil）退化无互斥链（仅限测试）；回收站覆盖转移在外层锁内软删占位作品走 `SoftDeleteWorkSourceLocked` 凭据传递。
+- **手动编辑与提交窗互斥（停止窗口孤儿作品行治理阶段4）**：`UpdateById`（Work.Update IPC）在互斥装配时按作品复合键（`WorkLockKeyOf`）取得同一共享互斥再更新——提交窗持有该键期间编辑等待、窗口结束后编辑生效，提交窗内到达的独立编辑不被本轮插件响应覆盖（replace-reverify4 缺口修复）；无稳定复合键身份的历史行按原链路直接更新。
 
 - **两阶段入库的事务内保存/提交后副作用（阶段3）**：`SaveWorkInfoInTx` 仅执行事务内保存（调用方已在事务上下文、负责提交后调用 `AfterSaveWorkInfoCommitted`；不自行开事务、不发入库事件/异步同步）；`SaveWorkInfo` 仍自行开事务并在提交后触发同样的副作用。`journal.SaveWorkInfoTxCommitter` 适配下载提交期：事务内透传 `SaveWorkInfoInTx`，业务事务成功提交后先跑 `AfterSaveWorkInfoCommitted` 再按实际作品 ID 落入库事件。
 ## 依赖关系
