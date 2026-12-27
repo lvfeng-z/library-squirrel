@@ -933,6 +933,9 @@ func (sess *execSession) commitWorkInfoTxOnly() error {
 	if txErr != nil {
 		return txErr
 	}
+	// 阶段4 验收 A10 纯信息模式强杀点（仅 LIBSQ_TEST_FAULT=crash_after_commit 生效，未设置
+	// 环境变量零行为差异）：纯作品信息业务事务已提交、提交后副作用/终态收口之前。
+	crashPointAfterCommit()
 	sess.workId = savedID
 	if sess.deps.WorkInfoTx != nil && sess.workResp != nil {
 		sess.deps.WorkInfoTx.AfterWorkInfoCommit(sess.workTask, sess.workResp, savedID)
