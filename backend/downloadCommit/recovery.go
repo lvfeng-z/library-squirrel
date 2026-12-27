@@ -171,6 +171,13 @@ func (s *Service) RecoverStartup(ctx context.Context) (RecoveryReport, error) {
 	if workDir == "" {
 		return report, nil
 	}
+	// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=commit_query_fail_once 生效，一次性）：
+	// 记录清单查询失败——整轮恢复跳过，记录保留、继续保护，下次启动重试。
+	if commitQueryFaultTake() {
+		logger.Log.Warnw("[DownloadCommit] 注入命中：启动恢复记录查询失败（记录保留待下次启动重试）",
+			"point", commitQueryFailOnce)
+		return report, fmt.Errorf("注入：查询下载提交记录失败")
+	}
 	rows, err := s.repo.ListAll(ctx)
 	if err != nil {
 		return report, fmt.Errorf("查询下载提交记录失败: %w", err)

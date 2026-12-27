@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/library-squirrel/backend/base/logger"
 )
@@ -75,4 +76,20 @@ func crashPointDuringRecovery(ordinal int) {
 	logger.Log.Warnw("[ResourceMutation] 阶段6补验故障注入命中：恢复已开始、目标操作收口前进程退出",
 		"point", faultCrashDuringRecovery, "ordinal", ordinal, "exitCode", faultExitCode)
 	os.Exit(faultExitCode)
+}
+
+// faultRestoreFailOnce 注入点名（阶段4 验收 A11「备份恢复失败」）：补偿复原动作失败一次
+// （记录保留继续保护，文件与备份不动），下次启动（未注入）重试复原收敛。
+const faultRestoreFailOnce = "restore_fail_once"
+
+// restoreFailUsed 一次性消费标记
+var restoreFailUsed atomic.Bool
+
+// restoreFaultTake 备份复原失败注入门（仅 LIBSQ_TEST_FAULT=restore_fail_once 生效，
+// 一次性消费）：true=本次复原动作应失败返回。未设置/其余取值/已消费返回 false。
+func restoreFaultTake() bool {
+	if os.Getenv(faultInjectEnvVar) != faultRestoreFailOnce {
+		return false
+	}
+	return !restoreFailUsed.Swap(true)
 }

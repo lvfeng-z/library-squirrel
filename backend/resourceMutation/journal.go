@@ -703,6 +703,13 @@ func (s *JournalService) resolveCompensating(ctx context.Context, row *entity.Re
 		return false, nil
 	}
 	targetAbs := filepath.Join(workDir, filepath.FromSlash(victimPath))
+	// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=restore_fail_once 生效，一次性）：备份复原
+	// 动作失败返回——记录保留继续保护，两边文件与备份账不动，下次启动重试复原。
+	if restoreFaultTake() {
+		logger.Log.Warnw("[ResourceMutation] 注入命中：备份复原失败一次（记录保留继续保护）",
+			"opId", row.OpID, "backupId", backupID, "point", faultRestoreFailOnce)
+		return false, fmt.Errorf("注入：备份复原失败一次")
+	}
 	restored, err := s.backupClaims.RestoreBackupByIdIfTargetFree(ctx, backupID, targetAbs)
 	if err != nil {
 		return false, fmt.Errorf("补偿复原失败: %w", err)

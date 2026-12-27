@@ -3551,6 +3551,15 @@ func (m *Manager) addToPendingOwned(taskId int64, status task.TaskStatusEnum, er
 		gen := m.persistGenSeq.Add(1)
 		var writeErr error
 		if m.deps != nil && m.deps.DownloadCommits != nil && execID != "" {
+			// 阶段4 验收 A11 注入探针（仅 LIBSQ_TEST_FAULT=stale_terminal_probe_once 生效，
+			// 一次性）：以伪旧轮执行编号先行条件写——按编号核对的条件更新 0 命中被拒绝，
+			// 不产生任何行变更；探针结果仅记日志，随后真实终态写照常执行。
+			if stale := staleTerminalProbeOnce(); stale != "" {
+				perr := m.deps.DownloadCommits.CommitTaskTerminal(context.Background(),
+					downloadCommit.TerminalParams{TaskID: taskId, ExecutionID: stale, Status: int(status), ErrorMessage: errMsg})
+				logger.Log.Warnw("[TaskManager] 迟到状态写探针结果（旧轮执行编号条件写）",
+					"taskId", taskId, "staleExecID", stale, "rejected", perr != nil, "err", perr)
+			}
 			// 叶终态与提交记录同事务：核对执行编号（旧轮迟到写回被拒绝）、写终态并删除已提交记录
 			writeErr = m.deps.DownloadCommits.CommitTaskTerminal(context.Background(),
 				downloadCommit.TerminalParams{TaskID: taskId, ExecutionID: execID, Status: int(status), ErrorMessage: errMsg})

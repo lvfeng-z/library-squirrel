@@ -214,6 +214,10 @@ func (sess *execSession) startDownload(specs []*sdkdto.StoreSpec) comboResult {
 // finishDownloadedTracks 全部轨道写满并关流后的公共提交前入口（新下载与续传共用）：
 // 需要作品信息的交给 CreateWorkInfo（元数据只留在会话内存），随后进入提交窗。
 func (sess *execSession) finishDownloadedTracks() comboResult {
+	// 阶段4 验收 A4 实机屏障（仅 LIBSQ_TEST_PRE_INFO_BARRIER 设置时生效，未设置零行为
+	// 差异）：全部轨道写满关流之后、调用插件 CreateWorkInfo 之前暂停——「先取流后取
+	// 信息」顺序的确定性观测点，供驱动在该窗口变更规则或注入插件故障。
+	waitPreInfoTestBarrier(sess.taskId)
 	if sess.mode.hasWorkInfo() {
 		if err := sess.fetchWorkInfo(); err != nil {
 			if sess.runAborted() {
@@ -262,6 +266,9 @@ func (sess *execSession) commitAndFinish() comboResult {
 	// 未设置环境变量时本行零行为差异
 	crashPointAfterCommit()
 	sess.markResourceComplete(sess.runCtx(), sess.currentResourceId)
+	// 阶段4 验收 A10 强杀点（仅 LIBSQ_TEST_FAULT=crash_after_recompute 生效，未设置
+	// 环境变量零行为差异）：完整度重算已补、叶终态发布（Finish→控制面终态事务）之前。
+	crashPoint(faultCrashAfterRecompute)
 	sess.handle.Finish()
 	return comboFinished
 }
@@ -705,6 +712,13 @@ func (sess *execSession) commitStaged() error {
 	var actualWorkID int64
 	var savedWorkID int64
 	txErr := sess.inTransaction(func(txCtx context.Context) error {
+		// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=tx_unknown_skip_once 生效，一次性）：
+		// 业务事务真实失败返回错误（行全回滚、登记删除一并撤销——持久状态不变），
+		// 配合复核查询一并失败构造「结果未知」分支。
+		if txUnknownSkipTxGate.take() {
+			logger.Log.Warnf("[Download] 任务 %d 注入命中：业务事务真实失败（结果未知分支）", sess.taskId)
+			return fmt.Errorf("注入：业务事务失败（结果未知分支）")
+		}
 		workIDForResource := sess.workId
 		if sess.mode.hasWorkInfo() {
 			id, werr := sess.saveWorkInfoInTx(txCtx)
@@ -758,6 +772,13 @@ func (sess *execSession) commitStaged() error {
 	})
 	if txErr != nil {
 		// 事务结果未知时先按编号复核持久状态：已提交则按记录继续成功收口，不得撤回文件。
+		// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=tx_unknown_committed_once 生效，一次性）：
+		// 业务事务已实际提交成功，此处把返回值伪造成错误——驱动「复核已提交→继续成功收口」
+		// 分支（同进程不撤回文件、不重复入库、记录正常销记）。
+		if txUnknownCommittedGate.take() {
+			logger.Log.Warnf("[Download] 任务 %d 注入命中：事务已提交、返回值伪造成错误（复核分支）", sess.taskId)
+			txErr = fmt.Errorf("注入：提交事务返回错误（实际已提交）")
+		}
 		rec, committed, verifyErr := sess.recheckCommittedAfterTxError(execID)
 		if committed {
 			actualWorkID = rec.ActualWorkID
@@ -958,6 +979,12 @@ func (sess *execSession) commitWorkInfoTxOnly() error {
 func (sess *execSession) recheckCommittedAfterTxError(execID string) (*entity.DownloadCommitJournal, bool, error) {
 	if !sess.commitRegistered || sess.deps.DownloadCommits == nil {
 		return nil, false, nil
+	}
+	// 阶段4 验收 A11 注入（仅 LIBSQ_TEST_FAULT=tx_unknown_skip_once 生效，一次性）：复核
+	// 查询失败——事务返回错误 + 复核失败 = 结果未知，保留记录交启动恢复核实。
+	if txUnknownSkipRecheck.take() {
+		logger.Log.Warnf("[Download] 任务 %d 注入命中：提交记录复核查询失败（结果未知分支）", sess.taskId)
+		return nil, false, fmt.Errorf("注入：提交记录复核失败（结果未知分支）")
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {

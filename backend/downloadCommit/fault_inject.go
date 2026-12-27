@@ -13,6 +13,7 @@ package downloadCommit
 
 import (
 	"os"
+	"sync/atomic"
 
 	"github.com/library-squirrel/backend/base/logger"
 )
@@ -35,4 +36,20 @@ func crashPointAfterOutboxDeliver(eventKey string) {
 	logger.Log.Warnw("[DownloadCommit] 阶段4验收故障注入命中：事件已消费、待发行删除前进程退出",
 		"point", outboxCrashAfterDeliver, "eventKey", eventKey, "exitCode", outboxFaultExitCode)
 	os.Exit(outboxFaultExitCode)
+}
+
+// commitQueryFailOnce 注入点名（阶段4 验收 A11「记录查询失败」）：启动恢复的记录清单
+// 查询失败一次——记录保留、继续保护，下次启动（未注入）重试恢复。
+const commitQueryFailOnce = "commit_query_fail_once"
+
+// commitQueryFailUsed 一次性消费标记
+var commitQueryFailUsed atomic.Bool
+
+// commitQueryFaultTake 记录查询失败注入门（仅 LIBSQ_TEST_FAULT=commit_query_fail_once
+// 生效，一次性消费）：true=本次应返回查询失败。未设置/其余取值/已消费返回 false。
+func commitQueryFaultTake() bool {
+	if os.Getenv(outboxFaultEnvVar) != commitQueryFailOnce {
+		return false
+	}
+	return !commitQueryFailUsed.Swap(true)
 }

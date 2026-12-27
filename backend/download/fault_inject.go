@@ -10,6 +10,7 @@ package download
 
 import (
 	"os"
+	"sync/atomic"
 
 	"github.com/library-squirrel/backend/base/logger"
 )
@@ -28,6 +29,17 @@ const (
 	faultCrashAfterCommit   = "crash_after_commit"
 	faultCrashAfterOldMoved = "crash_after_old_moved"
 	faultCrashAfterPlaced   = "crash_after_placed"
+	// crash_after_recompute：完整度重算已补、叶终态发布之前（计划 A10「完整度重算后」
+	// 强杀点的确定性屏障；仅混合/含资源模式命中——纯信息无完整度重算段）
+	faultCrashAfterRecompute = "crash_after_recompute"
+	// tx_unknown_committed_once / tx_unknown_skip_once：A11「事务返回结果不明」两个分支的
+	// 一次性注入（只伪造返回边界，不伪造持久状态——事务真实提交/真实回滚）：
+	//   - tx_unknown_committed_once：业务事务已实际提交后把返回值伪造成错误，驱动
+	//     「按执行编号复核→已提交→继续成功收口」分支（同进程内不撤回文件不重复入库）。
+	//   - tx_unknown_skip_once：业务事务真实失败返回错误 + 首次复核查询一并失败——
+	//     结果未知 → Skip 收口保留记录交启动恢复核实（不重复提交、不误撤回）。
+	faultTxUnknownCommittedOnce = "tx_unknown_committed_once"
+	faultTxUnknownSkipOnce      = "tx_unknown_skip_once"
 )
 
 // faultExitCode 注入崩溃的进程退出码（非 0/1 约定值，便于与常规失败区分；单测按此断言）
@@ -49,3 +61,25 @@ func crashPoint(name string) {
 	logger.Log.Warnw("[Download] 阶段终验故障注入命中：进程退出", "point", name, "exitCode", faultExitCode)
 	os.Exit(faultExitCode)
 }
+
+// faultGateOnce 一次性消费故障门（阶段4 验收 A11 注入，仅测试门控）：环境取值等于
+// 注入点名且尚未消费时返回 true 并标记消费；未设置/其余取值/已消费均返回 false
+// （每次判定一次环境变量读取与原子交换，生产零行为差异）
+type faultGateOnce struct {
+	name string
+	used atomic.Bool
+}
+
+func (g *faultGateOnce) take() bool {
+	if os.Getenv(faultInjectEnvVar) != g.name {
+		return false
+	}
+	return !g.used.Swap(true)
+}
+
+// 注入门实例（包级单例：每进程各消费一次）
+var (
+	txUnknownCommittedGate = faultGateOnce{name: faultTxUnknownCommittedOnce}
+	txUnknownSkipTxGate    = faultGateOnce{name: faultTxUnknownSkipOnce}
+	txUnknownSkipRecheck   = faultGateOnce{name: faultTxUnknownSkipOnce}
+)

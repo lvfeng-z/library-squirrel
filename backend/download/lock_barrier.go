@@ -36,6 +36,12 @@ const commitRightBarrierEnvVar = "LIBSQ_TEST_COMMIT_RIGHT_BARRIER"
 // 强杀出「仅登记、无正式改动」的 pending 记录，验证重启恢复先收口该意图再允许人工重试。
 const afterRegisterBarrierEnvVar = "LIBSQ_TEST_AFTER_REGISTER_BARRIER"
 
+// preInfoBarrierEnvVar 全部轨道写满关流之后、调用插件 CreateWorkInfo 之前的测试屏障文件
+// （值=屏障文件绝对路径）：文件不存在时在该两相间隙轮询等待。用于实机验证「先取流后取
+// 信息」顺序（屏障到达=流已完成、信息未取）并在该窗口注入规则变更/插件故障（A4 规则
+// 变更三时点）。支持 `.target` 文件限定只拦指定任务（内容=叶任务 ID）。
+const preInfoBarrierEnvVar = "LIBSQ_TEST_PRE_INFO_BARRIER"
+
 // 屏障轮询间隔与长上限（超时仅保护测试退出，不改变提交语义——到点记日志后继续照常提交）
 const (
 	lockBarrierPollInterval = 200 * time.Millisecond
@@ -151,5 +157,26 @@ func waitAfterRegisterTestBarrier(taskID int64) {
 		return
 	}
 	logger.Log.Warnw("[Download] 登记后测试屏障超时（仅保护测试退出，继续提交）",
+		"path", path, "maxWait", lockBarrierMaxWait.String())
+}
+
+// waitPreInfoTestBarrier 信息前测试屏障入口（仅 LIBSQ_TEST_PRE_INFO_BARRIER 设置时生效）：
+// 调用点位于全部轨道写满关流之后、fetchWorkInfo（CreateWorkInfo）之前。等待期间零数据库
+// 连接、零正式业务变更；文件出现即继续，10 分钟保护上限后照常继续（仅保护测试退出）。
+func waitPreInfoTestBarrier(taskID int64) {
+	path := os.Getenv(preInfoBarrierEnvVar)
+	if path == "" {
+		return
+	}
+	if target, err := os.ReadFile(path + ".target"); err == nil && string(target) != strconv.FormatInt(taskID, 10) {
+		return
+	}
+	if err := os.WriteFile(path+".reached", []byte(strconv.FormatInt(taskID, 10)), 0600); err != nil {
+		logger.Log.Warnw("信息前屏障观测写入失败", "error", err)
+	}
+	if waitLockBarrierFile(path, lockBarrierPollInterval, lockBarrierMaxWait) {
+		return
+	}
+	logger.Log.Warnw("[Download] 信息前测试屏障超时（仅保护测试退出，继续提交）",
 		"path", path, "maxWait", lockBarrierMaxWait.String())
 }
